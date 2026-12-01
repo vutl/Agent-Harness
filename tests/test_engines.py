@@ -98,3 +98,17 @@ def test_lean_claude_flags(settings, monkeypatch):
     assert "--strict-mcp-config" in plain and "--bare" not in plain and "json" in plain
     gateway = engines.claude_command(settings, {**settings.role("scout"), "gateway": "router"})
     assert "--bare" in gateway
+
+
+def test_codex_usage_from_json_events():
+    events = "\n".join([
+        '{"type":"thread.started","thread_id":"t"}',
+        '{"type":"turn.completed","usage":{"input_tokens":15904,"cached_input_tokens":11648,'
+        '"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}',
+        '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":7,'
+        '"reasoning_output_tokens":3}}',
+    ])
+    assert engines.codex_usage(events) == {"input_tokens": 4356, "cache_read_tokens": 11648,
+                                           "cache_write_tokens": 0, "output_tokens": 12, "reasoning_tokens": 3}
+    assert engines.codex_usage("tokens used\n1,234") == {"total_tokens": 1234}
+    assert engines.codex_usage("") == {}
