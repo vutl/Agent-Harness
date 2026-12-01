@@ -113,6 +113,7 @@ def test_claude_call_is_recorded_with_billing(repo, isolated_home, monkeypatch):
     settings = config.load(repo)
     raw = json.dumps({"result": "fine " * 100, "is_error": False, "total_cost_usd": 0.3,
                       "usage": {"input_tokens": 20, "cache_read_input_tokens": 80, "output_tokens": 5}})
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")   # CI has no claude CLI
     monkeypatch.setattr(engines, "run_cli", lambda *a, **k: (raw, "", 0))
     engines.run_claude(settings, "gw", "p", cwd=repo, log_dir=repo / "runs" / "r1")
     row = engines.ledger(settings).rows()[-1]

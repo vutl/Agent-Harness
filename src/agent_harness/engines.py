@@ -422,13 +422,13 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
     config = settings.role(role)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{role}-{time.strftime('%Y%m%d-%H%M%S')}-claude.log"
-    command = claude_command(settings, config)
     gateway = config.get("gateway")
     account = f"gateway:{gateway}" if gateway else "claude"
     identity = _call_identity(settings, role, "claude", config["model"], account)
     budget = over_budget(settings, identity)
     if budget:
         raise QuotaExhausted(f"budget reached: {usage.budget_label(budget)}")
+    command = claude_command(settings, config)
     env = gateway_env(settings, gateway) if gateway else None
     started = time.time()
     raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env)
