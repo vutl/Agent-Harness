@@ -1,0 +1,256 @@
+# Agent-Harness design: from pipeline runner to a complete agent system
+
+Status: proposal (2026-12-01). It describes where the project goes after v0.1 (`ah do`/`ah ship`
+driving the Codex and Claude CLIs). Every phase ends with something usable on its own.
+
+## 1. What it should be
+
+A small, complete agent system for software work that people can install in a minute:
+
+- **Use it from anywhere.** The `ah` CLI, a local web chat, Claude Code (VS Code or terminal),
+  Codex, or any MCP client.
+- **Use any model access.** Supported routes:
+  - subscription CLIs (Codex, Claude Code);
+  - OpenAI- or Anthropic-compatible gateways (a local router in front of OAuth accounts,
+    OpenRouter, Ollama);
+  - paid API keys for Anthropic, OpenAI and Google.
+- **Do the whole job.** Research, plan, review the plan, code in an isolated worktree, test,
+  review, push, PR, CI fix rounds, and merge by policy. Also chat and small edits.
+- **Run unattended when asked.** React to CI failures, review comments and schedules, ask for
+  approval when needed, and spend nothing while idle.
+- **Be a library.** The core (providers, agent loop, events, memory, approvals) is importable.
+  Larger applications build on it; the reference user is a personal research assistant that
+  adds document RAG on top of the same core.
+
+Non-goals:
+- **Re-implementing Claude Code or Codex.** When a subscription CLI is available, the harness
+  delegates whole agent sessions to it, as it does today.
+- **Shipping OAuth token handling for third-party accounts.** Gateways are supported only as
+  generic OpenAI- or Anthropic-compatible endpoints the user runs themselves.
+
+## 2. Architecture
+
+```
+ surfaces   ah CLI · ah chat (TUI) · web chat · MCP server · Claude Code plugin · Codex skill · other apps
+               │            all talk to one local service (or import the library)
+ service    ah serve: HTTP + SSE API, inbox worker, timers, outbox, approvals
+               │
+ code       roles & pipeline · gitops (worktrees, safe staging, guarded merge) · ship (PR, CI, review)
+ product    code tools (repo map, edit, test runner) · prompts · CI templates
+               │
+ core       providers · agent loop · tools & permissions · sessions & compaction · memory
+ library    events (inbox / timers / outbox) · cost & cache accounting · config
+```
+
+The layout is one repository and one package, with optional extras so the library stays light:
+
+| Module | Contents | Extra |
+|---|---|---|
+| `agent_harness.core` | providers, loop, tools, permissions, memory, events, accounting | — |
+| `agent_harness.code` | the current pipeline, gitops, ship, code tools | — |
+| `agent_harness.server` | `ah serve`, API, worker, MCP server | `[server]` |
+| `agent_harness.ui` | built web chat assets | `[ui]` |
+| provider SDKs | `anthropic`, `openai`, `google-genai` | `[anthropic]`, `[openai]`, `[google]`, `[all]` |
+
+## 3. Providers: two kinds of engine
+
+**Agent engines** run a whole agent session themselves. They exist today:
+- `codex exec`, with account rotation and cooldowns;
+- `claude -p`, optionally through a gateway.
+
+They are the cheapest route for subscription users. The harness only gives them a prompt, a
+worktree and a schema.
+
+**Model providers** are called by the harness's own agent loop (§4). Each is a thin adapter:
+
+| Provider | Transport | Caching the adapter must do |
+|---|---|---|
+| Anthropic | Messages API | explicit `cache_control` breakpoints: after tools+system, after the memory index, rolling on the last turn; report cache read/write tokens |
+| OpenAI | Responses API | automatic prefix caching: keep the prefix byte-stable, send `prompt_cache_key` per session |
+| Google | Gemini API | implicit caching on stable prefixes; explicit cached content for long fixed context |
+| OpenAI-compatible | `/v1/chat/completions` (routers, OpenRouter, Ollama) | stable prefix; read `cached_tokens` when returned |
+| Anthropic-compatible | `/v1/messages` (routers) | as Anthropic |
+
+The adapters are hand-written over the official SDKs (plus `httpx` for compatible endpoints)
+rather than a general proxy library. Tool-call formats, streaming and cache controls differ in
+details that matter for cost and correctness, and three adapters are small.
+
+The adapters share one internal format: messages, tool calls and results, usage (input, output,
+cache read, cache write and cost).
+
+Roles name a provider and a model in config. Fallback chains work across both kinds of engine.
+
+## 4. The agent loop
+
+- **Turn.** Send the stable prefix (tools, then system prompt, then memory index), then the
+  history and the new input. Stream the reply and run the tool calls. Repeat until done, out of
+  budget or cancelled.
+- **Built-in tools:**
+  - read, glob, grep;
+  - edit (exact replace), write;
+  - bash (permission-checked, scrubbed environment, timeout);
+  - web search and web fetch (providers configurable; free and local first);
+  - MCP tools from configured servers;
+  - `task`, which starts a subagent.
+- **Subagents** answer a narrow question with a cheap model and return a conclusion, not file
+  dumps, so the main context stays small.
+- **Budgets.** Each session has caps on turns, tokens and money. Hitting one ends the session
+  cleanly with a summary, not an error.
+- **Compaction.** Near the context limit, older turns are summarised. The loop writes durable
+  facts to memory first, because compaction loses detail.
+
+Prefix rules, enforced by tests:
+- nothing volatile (time, run id, random order) before the history;
+- tools sorted;
+- the memory index loaded whole, with notes fetched by a tool.
+
+## 5. Always-on service (`ah serve`)
+
+This follows the pattern in Anthropic's *Building always-on agents*. Agents sleep and wake for
+runs on events.
+
+- **Inbox**, a SQLite table:
+  - Every source writes events here instead of calling the agent: chat messages, GitHub webhooks
+    (PR opened, review comment, CI finished), timers and approval answers.
+  - Each event has a dedupe key and a status.
+  - One worker per inbox holds a lease.
+  - Pending events for the same session are batched into one run.
+  - An event that arrives mid-run is queued, folded in, or interrupts the run, by event type.
+- **Timers**, a table of follow-ups (one-off deadlines) and schedules (cron). Each is due →
+  inbox event. Examples: nightly dependency check; "re-run CI on flaky failure in 30 min".
+- **Outbox**, for messages to the user: web UI notifications, PR comments, and later chat
+  integrations. Default is quiet: report outcomes and approval requests, not progress chatter.
+- **Deferred approvals.** A tool call with policy `ask` saves the session and ends the run. An
+  approval request goes to the outbox. The answer comes back as an inbox event and resumes the
+  session. Other work continues meanwhile.
+- **Local GitHub events** come through `gh webhook forward` or polling (`gh run list`,
+  `gh pr view`). Polling needs no public endpoint.
+
+## 6. Memory
+
+Per project, under `.agent-harness/memory/` (git-ignored by default; committing it is opt-in):
+- `INDEX.md`: one line per note, loaded every run;
+- `notes/*.md`: one fact each, read on demand with a tool;
+- `progress/<task>.md`: what a long task has done, so a resumed or new session continues.
+
+Memory holds only what cannot be looked up again: decisions, user preferences, gotchas. For
+code and history it stores pointers (file, commit, PR), not copies. A periodic "consolidate"
+timer merges duplicates and drops stale notes.
+
+## 7. Permissions and credentials
+
+- **Tool policy.** `allow`, `ask` or `deny` per tool, with patterns (for example
+  `bash(git push:*) = ask`). Defaults: read and edit are allowed; `ask` covers network writes,
+  `git push` and package installs.
+- **Existing safety stays.** Safe staging, protected paths, no symlinks or submodules, and the
+  guarded local merge.
+- **Credentials.** API keys live only in the service process. Tool subprocesses get a scrubbed
+  environment. A later option is a credential-injecting proxy for agents that must call
+  authenticated APIs.
+- **Sandbox.** Bash runs in the worktree. An optional sandbox uses Seatbelt on macOS,
+  bubblewrap on Linux, or a container.
+
+## 8. Surfaces
+
+- **CLI.** Today's commands, plus:
+  - `ah chat` (terminal chat on the agent loop);
+  - `ah serve`;
+  - `ah approve`;
+  - `ah timers`.
+- **Web chat**, a local SPA served by `ah serve`:
+  - sessions;
+  - streaming chat with tool-call cards;
+  - approval buttons;
+  - diff viewer;
+  - pipeline runs;
+  - cost and cache meter;
+  - API-key setup.
+  It is built with Vite/React and ships prebuilt inside the `[ui]` extra, so users need no Node.
+- **MCP server** (`ah mcp`). Exposes `harness_do`, `harness_status`, `harness_review`,
+  `harness_research` and `harness_approve`, so any MCP client can drive the harness.
+- **Claude Code plugin.** A plugin manifest in this repo bundling:
+  - the skill;
+  - the MCP server;
+  - slash commands (`/ah-do`, `/ah-ship`, `/ah-review`).
+  Installed from the repo as a marketplace.
+- **Codex.** The skill plus `codex mcp add ah -- ah mcp`.
+- **Extensions.** MCP servers in config; custom roles and prompts per project; hooks
+  (pre/post tool, on event); Python entry points for custom tools and providers.
+
+## 9. Setup
+
+- **Install.** `uv tool install agent-harness`, then `ah init`.
+- **Interactive wizard.** Detects:
+  - installed `codex` and `claude` CLIs;
+  - a local router on common ports;
+  - API keys in the environment.
+  It writes the user config, sets up the project (rules, test command, CI template) and runs
+  `ah doctor`.
+- **One-line test.** `ah chat "hello"` works with any single configured route.
+
+## 10. Token cost principles
+
+1. Idle costs nothing: work starts only from inbox events.
+2. A stable, cacheable prefix. Measure it in the usage ledger (§11): cache hit rate per role and
+   provider.
+3. Small fixed context: short rules files, a memory index instead of whole notes, plans under
+   about 150 lines.
+4. Search with subagents on cheap models; conclusions, not file dumps, enter the main context.
+5. Delta reviews on fix rounds. Baseline test failures don't trigger work (done in v0.1).
+6. Batch events. Budget every session. Pick the model per role.
+
+## 11. Usage tracking
+
+Every model call, from any engine or surface, writes one row to a usage ledger: a SQLite table in
+the user state directory, shared by all projects.
+
+- **Each row records:**
+  - who made the call: time, surface (CLI, chat, service, MCP, library), project, session or run, role;
+  - the route: engine or provider, model, account or route (a name, never a secret);
+  - tokens: input, output, cache read, cache write, reasoning;
+  - estimated cost, duration and outcome (ok, error, rate-limited, cancelled).
+- **Token sources.** API providers and compatible gateways report usage directly. `claude -p`
+  usage comes from its JSON output. Codex usage comes from session totals.
+- **Cost.**
+  - Cost is estimated from a price table in config; the user can override prices.
+  - Subscription and OAuth routes are marked as subscription with no cost, and their tokens are
+    still counted.
+  - Rows whose price is unknown are marked unknown, never counted as zero.
+- **Views.** `ah usage` filters by `--today`, `--week`, `--project`, `--role`, `--model` and
+  `--route`. It shows calls, tokens, cache hit rate (cache read ÷ input) and cost. There is also
+  a CSV/JSON export, and the web chat has a usage page with the same data.
+- **Quota state.** Subscription accounts show cooldowns, the last rate-limit message and the
+  expected reset time. Router accounts show their last error. `ah status` reads this.
+- **Budgets.**
+  - Daily or monthly limits per route, provider or project.
+  - At 80% the outbox warns. At 100% new runs on that route stop, or fall back if a fallback is
+    configured, and running sessions end cleanly at their next turn.
+  - Session budgets (§4) sit inside these limits.
+- **Library use.** An application that imports the core gets the same ledger with its own
+  surface name. It can then see its spending next to the coding agents' spending on the same
+  routes.
+
+## 12. How a larger application uses the core
+
+The reference application (a desktop research assistant with document RAG) keeps its own
+retrieval and answer pipeline. It takes from the core only what it would otherwise build again:
+- providers with caching and accounting;
+- the agent loop and tools for its upcoming tool use;
+- deferred approvals;
+- timers and inbox for scheduled work, such as weekly research on a topic;
+- memory.
+
+Its coding work uses the code product as today. Migration is opt-in per feature; working code
+is not rewritten for the sake of it.
+
+## 13. Phases
+
+| Phase | Delivers | Done when |
+|---|---|---|
+| **1. Core + setup + plugins** | providers (Anthropic, OpenAI, Google, compatible), agent loop with tools, permissions and budgets; `ah chat`; `ah init` wizard; `ah mcp`; Claude Code plugin manifest; usage ledger, `ah usage` and budgets | `ah chat` edits a file through each provider in a test repo; cache-prefix tests pass; the plugin installs in Claude Code; the MCP server drives `ah do` from Codex; `ah usage` shows calls from every engine with cache hit rate |
+| **2. Always-on** | `ah serve`, inbox/timers/outbox, GitHub events by polling, deferred approvals, memory, compaction | a failing CI run on a PR leads, with no command typed, to a fix pushed after one approval; idle service makes no model calls |
+| **3. Web chat** | the SPA over the service API | a user with only an API key installs, chats, approves and ships a PR from the browser |
+| **4. Library adoption** | stable `core` API, docs and examples | the reference application runs a scheduled research task through core timers |
+
+Each phase is planned in small jobs. One job runs at a time. The cost estimate (sessions or
+calls) is written down before starting.
