@@ -139,6 +139,21 @@ engine = "claude"
 model = "haiku"
 permission_mode = "plan"
 
+# Model providers for the harness's own agent loop (API keys or compatible gateways).
+# kind = "anthropic" | "openai" | "gemini"; base_url for gateways; the key comes from
+# api_key_env (a name or a list) or token_file + token_key. billing = "api" | "subscription".
+[providers.anthropic]
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.openai]
+kind = "openai"
+api_key_env = "OPENAI_API_KEY"
+
+[providers.google]
+kind = "gemini"
+api_key_env = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+
 [claude_tool_sets]
 # Tools a gateway role (dontAsk mode) may use; everything else is refused.
 read = ["Read", "Glob", "Grep", "Bash(ls:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)",
