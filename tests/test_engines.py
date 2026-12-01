@@ -88,7 +88,7 @@ def test_claude_json_result_and_usage():
            '"usage":{"input_tokens":10,"cache_read_input_tokens":900,"output_tokens":50}}')
     text, usage, is_error = engines.parse_claude_json(raw)
     assert (text, is_error) == ("done", False)
-    assert usage == {"input_tokens": 10, "cache_read_input_tokens": 900, "output_tokens": 50, "cost_usd": 0.12}
+    assert usage == {"input_tokens": 10, "cache_read_tokens": 900, "output_tokens": 50, "cost_usd": 0.12}
     assert engines.parse_claude_json("plain text") == ("plain text", {}, False)
 
 

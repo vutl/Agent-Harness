@@ -115,8 +115,30 @@ Agent sessions re-send their context every turn, so the harness keeps it small:
 - Tests run once on the base branch first; failures already there do not block the run, so agents
   don't spend rounds rewriting unrelated tests (`[tests] baseline = false` turns this off).
 - Point `[project] rules` at short files; long history documents cost tokens in every session.
-- `ah status` shows today's calls and tokens per role (Codex session totals; Claude input,
-  cache and output tokens and cost when the CLI reports them).
+- Every call goes to a usage ledger (`usage.db` in the user state directory). Each row has
+  tokens, cache reads and writes, cost and outcome, from every engine and project.
+  `ah usage --since week --by project,model` shows totals, failures, cache hit rate and cost.
+  Rows can also be exported with `--format csv|json` or listed one by one with `--calls`.
+- Costs:
+  - Subscription and OAuth routes count tokens at zero cost. Set
+    `billing = "subscription"` on a gateway or account.
+  - API routes use the cost the engine reports, or a `[prices]` table in USD per million tokens.
+  - Unpriced calls show as unknown, never as zero.
+- Budgets stop a route before it overspends; at 80% the harness warns:
+
+  ```toml
+  [prices]
+  "claude-sonnet-*" = { input = 3.0, output = 15.0, cache_read = 0.3, cache_write = 3.75 }
+
+  [[budgets]]
+  route = "gateway:router"   # also: engine, model, role, project, surface (globs)
+  period = "day"             # day | week | month
+  tokens = 5_000_000         # and/or usd = 10.0
+  ```
+
+  An exhausted budget makes the role's fallback take over (a Codex account cools down until the
+  period ends).
+- Other applications can record into the same ledger: `agent_harness.core.usage.Ledger().record(...)`.
 
 ## Development
 
