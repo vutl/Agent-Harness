@@ -1,0 +1,243 @@
+"""``ah mcp``: the harness as an MCP server (stdio, JSON-RPC 2.0, standard library only).
+
+Any MCP client can use it, for example Claude Code (through the plugin in this repository) or
+Codex (``codex mcp add agent-harness -- ah mcp``).
+
+- Quick tools answer directly: status, usage, runs, run.
+- Long work starts as a background job and returns a run id: do, review, research. The client
+  checks it later with ``harness_run``.
+- One job per project runs at a time (``[mcp] max_jobs``), because runs spend shared model quota.
+- Shipping and merging are left to the CLI, because they push or change the main branch.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from . import __version__, jobs
+from .config import ConfigError, Settings, load
+
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+INSTRUCTIONS = """agent-harness runs coding work through several models: plan → plan review → execute in an
+isolated git worktree → tests → review. Long runs return a run id at once; poll harness_run (every few
+minutes, not seconds). Read the report and the diff before shipping; shipping and merging are done with
+the `ah` CLI after the user agrees. Runs spend the user's model quota: start one only when the task
+needs it, and say so."""
+
+_REPO = {"type": "string", "description": "repository path (default: the project the client opened)"}
+TOOLS: list[dict[str, Any]] = [
+    {"name": "harness_status", "description": "Accounts, cooldowns, roles, budgets and today's usage.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO}}},
+    {"name": "harness_usage", "description": "Model calls, tokens, cache hit rate and cost from the usage ledger.",
+     "inputSchema": {"type": "object", "properties": {
+         "repo": _REPO, "since": {"type": "string", "description": "today | week | month | 7d | YYYY-MM-DD | all"},
+         "by": {"type": "string", "description": "comma list: project, role, engine, model, route, day"}}}},
+    {"name": "harness_runs", "description": "Recent harness runs and background jobs in this repository.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "limit": {"type": "integer"}}}},
+    {"name": "harness_run", "description": "Status of one run or job: state, report, review findings, log tail.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "run_id": {"type": "string"}},
+                     "required": ["run_id"]}},
+    {"name": "harness_do",
+     "description": "Start a multi-model change in the background: plan, plan review, execute in a git worktree, "
+                    "tests, code review and fix rounds. It costs many model calls. Returns a run id at once.",
+     "inputSchema": {"type": "object", "properties": {
+         "repo": _REPO,
+         "task": {"type": "string", "description": "the task, written like a ticket: goal, behaviour, constraints, "
+                                                   "files, how to test"},
+         "plan": {"type": "string", "description": "an approved plan; skips planning"},
+         "executor": {"type": "string", "description": "role that writes the code (default executor)"},
+         "research": {"type": "boolean", "description": "research the web before planning"}},
+         "required": ["task"]}},
+    {"name": "harness_review", "description": "Start a code review of a PR or of the current branch against its "
+                                              "base, in the background. Returns a run id.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "pr": {"type": "string"},
+                                                      "base": {"type": "string"}}}},
+    {"name": "harness_research", "description": "Start a web research brief with sources, in the background. "
+                                                "Returns a run id.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "question": {"type": "string"}},
+                     "required": ["question"]}},
+    {"name": "harness_cancel", "description": "Stop a running background job.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "run_id": {"type": "string"}},
+                     "required": ["run_id"]}},
+]
+
+
+class ToolFailure(Exception):
+    pass
+
+
+def _settings(arguments: dict[str, Any]) -> Settings:
+    repo = arguments.get("repo") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    path = Path(repo).expanduser()
+    if not path.is_dir():
+        raise ToolFailure(f"no such directory: {repo}")
+    return load(path)
+
+
+def _cli(settings: Settings, *argv: str) -> str:
+    """Run a quick ``ah`` command in-process and return its output."""
+    from . import cli
+
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+        try:
+            args = cli.build_parser().parse_args(list(argv))
+            args.func(args, settings)
+        except SystemExit as exc:
+            if exc.code not in (0, None):
+                buffer.write(f"\n(exit {exc.code})")
+    return buffer.getvalue().strip("\n") or "(no output)"
+
+
+def _run_id(kind: str) -> str:
+    return f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}"
+
+
+def _start(settings: Settings, kind: str, argv: list[str], run_id: str) -> str:
+    if settings.root is None:
+        raise ToolFailure("not inside a git repository; pass repo")
+    limit = int(settings.section("mcp").get("max_jobs", 1))
+    busy = jobs.running(settings)
+    if len(busy) >= limit:
+        raise ToolFailure(f"{len(busy)} harness job(s) already running ({', '.join(j['id'] for j in busy)}); "
+                          f"wait for it or cancel it (limit [mcp] max_jobs = {limit})")
+    jobs.start(settings, run_id, kind, [sys.executable, "-m", "agent_harness.cli", *argv], cwd=settings.root)
+    return (f"started {kind} run {run_id} in {settings.root}.\n"
+            f"Check it with harness_run(run_id={run_id!r}) every few minutes; it can take a long time.")
+
+
+def _run_report(settings: Settings, run_id: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", run_id):
+        raise ToolFailure("invalid run id")
+    parts = []
+    job = jobs.status(settings, run_id)
+    if job:
+        line = f"job: {job['state']}"
+        if "exit_code" in job:
+            line += f" (exit {job['exit_code']})"
+        parts.append(line + f", started {time.strftime('%Y-%m-%d %H:%M', time.localtime(job['started']))}")
+    run_dir = settings.state_dir / "runs" / run_id
+    meta_path = run_dir / "run.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        parts.append("run: " + json.dumps({k: meta.get(k) for k in ("status", "branch", "worktree", "base", "pr")
+                                           if meta.get(k)}))
+    for name in ("report.md", "research.md"):
+        if (run_dir / name).exists():
+            parts.append(f"--- {name}\n" + (run_dir / name).read_text(encoding="utf-8")[-6000:])
+    reviews = sorted(run_dir.glob("review*.json"), key=lambda path: path.stat().st_mtime)
+    if reviews:
+        parts.append(f"--- latest review ({reviews[-1].name})\n" + reviews[-1].read_text(encoding="utf-8")[-4000:])
+    if job and job["log_tail"] and job["state"] != "running":
+        parts.append("--- log tail\n" + job["log_tail"][-2500:])
+    elif job:
+        lines = [line for line in job["log_tail"].splitlines() if line.strip()]
+        parts.append("--- progress\n" + "\n".join(lines[-15:]))
+    if not parts:
+        raise ToolFailure(f"no run or job {run_id!r}")
+    return "\n\n".join(parts)
+
+
+def call_tool(name: str, arguments: dict[str, Any]) -> str:
+    settings = _settings(arguments)
+    if name == "harness_status":
+        return _cli(settings, "status")
+    if name == "harness_usage":
+        return _cli(settings, "usage", "--since", str(arguments.get("since") or "today"),
+                    "--by", str(arguments.get("by") or "role"))
+    if name == "harness_runs":
+        listing = _cli(settings, "runs", "--limit", str(int(arguments.get("limit") or 20)))
+        busy = jobs.running(settings)
+        return listing + ("\n\nrunning jobs: " + ", ".join(f"{j['id']} ({j['kind']})" for j in busy) if busy else "")
+    if name == "harness_run":
+        return _run_report(settings, str(arguments["run_id"]))
+    if name == "harness_cancel":
+        return "cancelled" if jobs.cancel(settings, str(arguments["run_id"])) else "not running"
+    if name == "harness_do":
+        run_id = _run_id("do")
+        task_file = settings.state_dir / "tasks" / f"{run_id}.md"
+        task_file.parent.mkdir(parents=True, exist_ok=True)
+        task_file.write_text(str(arguments["task"]), encoding="utf-8")
+        argv = ["do", "--task", str(task_file), "--run-id", run_id]
+        if arguments.get("plan"):
+            plan_file = task_file.with_suffix(".plan.md")
+            plan_file.write_text(str(arguments["plan"]), encoding="utf-8")
+            argv += ["--plan", str(plan_file)]
+        if arguments.get("executor"):
+            argv += ["--executor", str(arguments["executor"])]
+        if arguments.get("research") is not None:
+            argv.append("--research" if arguments["research"] else "--no-research")
+        return _start(settings, "do", argv, run_id)
+    if name == "harness_review":
+        run_id = _run_id("review")
+        argv = ["review", "--run-id", run_id]
+        if arguments.get("pr"):
+            argv += ["--pr", str(arguments["pr"])]
+        if arguments.get("base"):
+            argv += ["--base", str(arguments["base"])]
+        return _start(settings, "review", argv, run_id)
+    if name == "harness_research":
+        run_id = _run_id("research")
+        return _start(settings, "research", ["research", str(arguments["question"]), "--run-id", run_id], run_id)
+    raise ToolFailure(f"unknown tool {name!r}")
+
+
+def handle(message: dict[str, Any]) -> dict[str, Any] | None:
+    """One JSON-RPC message in, one response out (None for notifications)."""
+    method, params, msg_id = message.get("method"), message.get("params") or {}, message.get("id")
+    if msg_id is None:
+        return None                                    # notifications (initialized, cancelled, ...)
+
+    def ok(result: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+    def error(code: int, text: str) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": text}}
+
+    if method == "initialize":
+        requested = params.get("protocolVersion")
+        version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+        return ok({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
+                   "serverInfo": {"name": "agent-harness", "version": __version__}, "instructions": INSTRUCTIONS})
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": TOOLS})
+    if method == "tools/call":
+        name, arguments = params.get("name"), params.get("arguments") or {}
+        if name not in {tool["name"] for tool in TOOLS}:
+            return error(-32602, f"unknown tool {name!r}")
+        try:
+            text, failed = call_tool(name, arguments), False
+        except (ToolFailure, ConfigError, KeyError, ValueError, OSError) as exc:
+            text, failed = f"{type(exc).__name__}: {exc}" if not isinstance(exc, ToolFailure) else str(exc), True
+        return ok({"content": [{"type": "text", "text": text}], "isError": failed})
+    return error(-32601, f"method not found: {method}")
+
+
+def serve(stdin: Any = None, stdout: Any = None) -> int:
+    stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    for line in stdin:
+        if not line.strip():
+            continue
+        try:
+            message = json.loads(line)
+        except ValueError:
+            response: dict[str, Any] | None = {"jsonrpc": "2.0", "id": None,
+                                               "error": {"code": -32700, "message": "parse error"}}
+        else:
+            batch = message if isinstance(message, list) else [message]
+            replies = [r for r in (handle(m) for m in batch if isinstance(m, dict)) if r is not None]
+            response = (replies if isinstance(message, list) else replies[0]) if replies else None
+        if response is not None:
+            stdout.write(json.dumps(response) + "\n")
+            stdout.flush()
+    return 0

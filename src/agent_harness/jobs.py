@@ -1,0 +1,119 @@
+"""Background harness jobs (``ah do``, ``ah review``, ``ah research``) started by the MCP server.
+
+Each job gets ``<state>/jobs/<id>.json`` (argv, pid, start time), ``<id>.log`` (its output) and
+``<id>.exit`` (its exit code, written by the runner when it ends). A job survives the client that
+started it. Its status is read from these files, so another session can check it later.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .config import Settings
+
+
+def jobs_dir(settings: Settings) -> Path:
+    path = settings.state_dir / "jobs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: Path) -> dict[str, Any]:
+    directory = jobs_dir(settings)
+    if (directory / f"{job_id}.json").exists():
+        raise ValueError(f"job {job_id!r} already exists")
+    log = open(directory / f"{job_id}.log", "w", encoding="utf-8")  # noqa: SIM115 (handed to the child)
+    command = [sys.executable, "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
+    env = {**os.environ, "AGENT_HARNESS_SURFACE": "mcp"}
+    process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                               env=env, start_new_session=True)
+    log.close()
+    meta = {"id": job_id, "kind": kind, "argv": argv, "pid": process.pid, "cwd": str(cwd), "started": time.time()}
+    (directory / f"{job_id}.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    _children[job_id] = process
+    return meta
+
+
+_children: dict[str, subprocess.Popen] = {}
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def status(settings: Settings, job_id: str) -> dict[str, Any] | None:
+    directory = jobs_dir(settings)
+    path = directory / f"{job_id}.json"
+    if not path.exists():
+        return None
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    exit_file = directory / f"{job_id}.exit"
+    child = _children.get(job_id)
+    if child is not None:
+        child.poll()          # reap our own child so it does not linger as a zombie
+    if exit_file.exists():
+        meta["state"], meta["exit_code"] = "finished", int(exit_file.read_text().strip() or -1)
+    elif meta.get("cancelled"):
+        meta["state"] = "cancelled"
+    elif _alive(meta["pid"]) and not (child is not None and child.returncode is not None):
+        meta["state"] = "running"
+    else:
+        meta["state"] = "lost"   # killed without writing an exit code
+    log = directory / f"{job_id}.log"
+    meta["log"] = str(log)
+    meta["log_tail"] = log.read_text(encoding="utf-8", errors="replace")[-3000:] if log.exists() else ""
+    return meta
+
+
+def running(settings: Settings, kinds: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    result = []
+    for path in sorted(jobs_dir(settings).glob("*.json")):
+        meta = status(settings, path.stem)
+        if meta and meta["state"] == "running" and (not kinds or meta["kind"] in kinds):
+            result.append(meta)
+    return result
+
+
+def cancel(settings: Settings, job_id: str) -> bool:
+    meta = status(settings, job_id)
+    if not meta or meta["state"] != "running":
+        return False
+    try:
+        os.killpg(meta["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    path = jobs_dir(settings) / f"{job_id}.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored["cancelled"] = time.time()
+    path.write_text(json.dumps(stored, indent=1), encoding="utf-8")
+    return True
+
+
+def _run(exit_file: str, argv: list[str]) -> int:
+    """Runner: run the command, then record its exit code (also on SIGTERM)."""
+    child = subprocess.Popen(argv)
+
+    def forward(signum: int, _frame: Any) -> None:
+        child.send_signal(signum)
+
+    signal.signal(signal.SIGTERM, forward)
+    code = child.wait()
+    Path(exit_file).write_text(str(code), encoding="utf-8")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run(sys.argv[1], sys.argv[2:]))

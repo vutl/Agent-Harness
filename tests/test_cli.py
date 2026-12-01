@@ -36,3 +36,19 @@ def test_help_lists_commands(capsys):
     out = capsys.readouterr().out
     for command in ("init", "doctor", "research", "do", "ship", "review", "merge", "clean"):
         assert command in out
+
+
+def test_plugin_files_are_valid_and_the_skill_copy_is_current():
+    import json
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    plugin = json.loads((repo / ".claude-plugin" / "plugin.json").read_text())
+    market = json.loads((repo / ".claude-plugin" / "marketplace.json").read_text())
+    assert market["plugins"][0]["name"] == plugin["name"] and market["plugins"][0]["source"] == "./"
+    assert plugin["mcpServers"]["agent-harness"]["args"] == ["${CLAUDE_PLUGIN_ROOT}/scripts/mcp.sh"]
+    assert (repo / "scripts" / "mcp.sh").stat().st_mode & 0o111
+    template = repo / "src" / "agent_harness" / "templates" / "SKILL.md"
+    assert (repo / "skills" / "agent-harness" / "SKILL.md").read_text() == template.read_text()
+    for skill in (repo / "skills").glob("*/SKILL.md"):
+        assert skill.read_text().startswith("---\n") and "description:" in skill.read_text().split("---")[1]

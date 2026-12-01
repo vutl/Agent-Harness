@@ -1,0 +1,29 @@
+{
+  "name": "ah",
+  "displayName": "Agent Harness",
+  "version": "0.1.0",
+  "description": "Delegate coding work to several models: plan, plan review, execute in a git worktree, tests, review, then ship. Adds the ah MCP server and /ah:do, /ah:review, /ah:ship, /ah:run and /ah:usage.",
+  "author": {
+    "name": "vutl",
+    "url": "https://github.com/vutl"
+  },
+  "homepage": "https://github.com/vutl/Agent-Harness",
+  "repository": "https://github.com/vutl/Agent-Harness",
+  "license": "MIT",
+  "keywords": [
+    "agents",
+    "codex",
+    "code-review",
+    "ci",
+    "worktree",
+    "mcp"
+  ],
+  "mcpServers": {
+    "agent-harness": {
+      "command": "sh",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/mcp.sh"
+      ]
+    }
+  }
+}

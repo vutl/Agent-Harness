@@ -23,8 +23,16 @@ ah review                             # review the current branch/working tree a
 ah merge <run>                        # guarded local merge (no remote, or the user asked)
 ah clean <run> | --all [--force]      # remove finished worktrees (logs kept); skips uncommitted or unmerged/unpushed work unless --force
 ah run <role> "prompt"                # one call: scout, coder, reviewer, researcher, ...
-ah status                             # account cooldowns, roles, recent calls
+ah chat "task"                        # the harness's own agent on an API key or gateway (no CLI needed)
+ah status                             # account cooldowns, roles, budgets, recent calls
+ah usage --since week --by model      # calls, tokens, cache hit rate, cost
 ```
+
+With the MCP server (`ah mcp`; the Claude Code plugin adds it), call tools instead of the shell:
+`harness_do`, `harness_review` and `harness_research` start background runs and return a run id at
+once. `harness_run` checks a run (poll every few minutes, not seconds). `harness_runs`,
+`harness_status`, `harness_usage` and `harness_cancel` are also available. Only one run per project
+runs at a time. Shipping and merging stay on the CLI, after the user agrees.
 
 Run artifacts: `.agent-harness/state/runs/<run>/` (task, research, plan, plan
 reviews, execute notes, test logs, reviews, report.md). The branch lives in
@@ -55,4 +63,6 @@ you already know matter, how to test.
   reports "unsafe branch", fix it, do not override it.
 - `ah merge` refuses a branch that would overwrite untracked or ignored local
   files (e.g. a data directory). Do not work around that refusal.
+- Runs spend the user's model quota. Start one only when the work needs it, never speculatively,
+  and don't start a second while one is running.
 - Report results faithfully: failing tests, skipped steps, open review issues.
