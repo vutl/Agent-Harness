@@ -7,7 +7,7 @@ cache reads and writes are separate. So, for every provider:
 
 Cost kinds:
 
-- ``subscription``: subscription or OAuth route; cost 0, tokens still counted.
+- ``subscription`` / ``local``: subscription, OAuth route or local model; cost 0, tokens still counted.
 - ``reported``: cost given by the engine.
 - ``estimated``: cost from the price table.
 - ``unknown``: no price; cost is NULL, never 0.
@@ -52,6 +52,8 @@ CREATE INDEX IF NOT EXISTS calls_day ON calls(day);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 PERIODS = ("day", "week", "month")
+# Billing kinds with no per-call cost: subscription/OAuth routes and local models.
+FREE_BILLING = ("subscription", "local")
 
 
 def default_path() -> Path:
@@ -148,8 +150,8 @@ class Ledger:
             if any(part is not None for part in parts):
                 row["total_tokens"] = sum(part or 0 for part in parts)
         listed = estimate(row, price_for(row["model"], prices))
-        if row["billing"] == "subscription":
-            row.update(cost_usd=0.0, cost_kind="subscription", list_cost_usd=reported_cost_usd or listed)
+        if row["billing"] in FREE_BILLING:
+            row.update(cost_usd=0.0, cost_kind=row["billing"], list_cost_usd=reported_cost_usd or listed)
         elif reported_cost_usd is not None:
             row.update(cost_usd=reported_cost_usd, cost_kind="reported", list_cost_usd=reported_cost_usd)
         elif listed is not None:
@@ -202,8 +204,8 @@ class Ledger:
                 if row["total_tokens"] is None and row["input_tokens"] is not None:
                     row["total_tokens"] = sum(row[k] or 0 for k in ("input_tokens", "output_tokens",
                                                                    "cache_read_tokens", "cache_write_tokens"))
-                if billing == "subscription":
-                    row.update(cost_usd=0.0, cost_kind="subscription", list_cost_usd=reported)
+                if billing in FREE_BILLING:
+                    row.update(cost_usd=0.0, cost_kind=billing, list_cost_usd=reported)
                 elif reported is not None:
                     row.update(cost_usd=reported, cost_kind="reported", list_cost_usd=reported)
                 else:

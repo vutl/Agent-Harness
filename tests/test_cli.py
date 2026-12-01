@@ -5,7 +5,7 @@ from agent_harness import cli, config
 
 def test_init_writes_config_gitignore_agents_and_ci(repo, capsys):
     (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
-    assert cli.main(["init", "--ci"]) == 0
+    assert cli.main(["init", "--ci", "--project"]) == 0
     text = (repo / ".agent-harness" / "config.toml").read_text()
     assert 'command = "python -m pytest -q"' in text and f'name = "{repo.name}"' in text
     assert "/.agent-harness/state/" in (repo / ".gitignore").read_text()
