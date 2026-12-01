@@ -28,7 +28,7 @@ from . import __version__, gitops
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
 from .core import usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
-from .core.providers import Message, ProviderError, ToolCall
+from .core.providers import Message, ProviderError, ToolCall, resolve_key
 from .core.tools import Context, tool_set
 from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
 from .pipeline import Run, load_run, pipeline, research
@@ -63,7 +63,47 @@ def detect_tests(root: Path) -> tuple[str, str]:
     return "", "generic"
 
 
+def _init_machine(args: argparse.Namespace) -> None:
+    from . import setup
+
+    interactive = sys.stdin.isatty() and not args.yes
+
+    def ask(question: str, default: str) -> str:
+        if not interactive:
+            return default
+        answer = input(f"{question}" + (f" [{default}]" if default else "") + ": ").strip()
+        return answer or default
+
+    def confirm(body: str) -> bool:
+        print("\nProposed machine settings:\n\n" + body)
+        return True if not interactive else ask(f"Write these to {target}?", "y").lower() in ("y", "yes")
+
+    target = user_dir() / "config.toml"
+    print("Detecting model access on this machine…")
+    detected = setup.detect(which=lambda name: _has_cli(name))
+    print(f"  codex logins: {', '.join(n for n, _ in detected.codex_homes) or 'none'}; "
+          f"codex CLI: {'yes' if detected.codex_cli else 'no'}; claude CLI: {'yes' if detected.claude_cli else 'no'}")
+    for provider in detected.providers:
+        print(f"  {provider.name}: {provider.base_url or 'API key'} ({len(provider.models)} models)")
+    written = setup.write_user_config(target, setup.propose(detected, ask), confirm)
+    print(f"wrote {', '.join(written)} to {target}" if written else f"machine settings: nothing to add ({target})")
+
+
+def _has_cli(name: str) -> bool:
+    try:
+        binary(load(), name)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def cmd_init(args: argparse.Namespace, settings: Settings) -> int:
+    if not args.project:
+        _init_machine(args)
+        if args.machine:
+            print("next: `ah doctor`; `ah chat \"hello\"` to try the agent")
+            return 0
+        settings = load()
     root = _need_root(settings)
     config = root / PROJECT_DIR / "config.toml"
     command, flavour = detect_tests(root)
@@ -90,7 +130,8 @@ def cmd_init(args: argparse.Namespace, settings: Settings) -> int:
         (root / "AGENTS.md").write_text((TEMPLATES / "AGENTS.md").read_text(encoding="utf-8")
                                         .replace("{name}", root.name), encoding="utf-8")
         print("wrote AGENTS.md (project rules every agent reads; fill it in)")
-    print("next: `ah doctor`, then `ah skills install` once per machine")
+    print("next: `ah doctor`. In Claude Code: /plugin marketplace add vutl/Agent-Harness, then /plugin install "
+          "ah@agent-harness. For Codex: `ah skills install` and `codex mcp add agent-harness -- ah mcp`.")
     return 0
 
 
@@ -102,6 +143,18 @@ def _version(path: str) -> str:
         return (completed.stdout or completed.stderr).strip().splitlines()[0]
     except (OSError, subprocess.TimeoutExpired, IndexError):
         return "?"
+
+
+def _used_providers(settings: Settings) -> set[str]:
+    """Providers the config actually uses ([chat] and engine = "api" roles), plus any with a key."""
+    used = {str(settings.section("chat").get("provider"))} if settings.section("chat").get("provider") else set()
+    for config in (settings.data.get("roles") or {}).values():
+        if config.get("engine") == "api" and config.get("provider"):
+            used.add(str(config["provider"]))
+    for name, config in (settings.data.get("providers") or {}).items():
+        if resolve_key(config, settings.root):
+            used.add(name)
+    return used
 
 
 def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
@@ -116,14 +169,37 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
     print(f"agent-harness {__version__}; config layers: " + ", ".join(str(p) for p in settings.sources))
     line(sys.version_info >= (3, 11), f"python {sys.version.split()[0]}")
     line(bool(shutil.which("git")), "git")
+    used = _used_providers(settings)
     for name in ("codex", "claude"):
         try:
             path = binary(settings, name)
             line(True, f"{name}: {_version(path)} ({path})")
         except FileNotFoundError as exc:
-            line(False, str(exc))
+            line(None if used else False, str(exc) if not used else f"{name} CLI not installed (optional: API "
+                                                                     "providers are configured)")
     logged = accounts(settings)
-    line(bool(logged), f"codex accounts logged in: {', '.join(a['name'] for a in logged) or 'none (codex login)'}")
+    line(bool(logged) or (None if used else False),
+         f"codex accounts logged in: {', '.join(a['name'] for a in logged) or 'none (codex login)'}")
+    for name in sorted(used):
+        config = (settings.data.get("providers") or {}).get(name)
+        if not config:
+            line(False, f"provider {name}: used by [chat] or a role but not defined in [providers.{name}]")
+            continue
+        key = resolve_key(config, settings.root)
+        where = config.get("base_url") or config.get("kind")
+        reachable = None
+        if str(config.get("base_url") or "").startswith(("http://127.0.0.1", "http://localhost")):
+            from urllib.parse import urlsplit
+
+            from .setup import gateway_reachable
+            parts = urlsplit(config["base_url"])
+            reachable = gateway_reachable(parts.port or 80, parts.path.rstrip("/"))
+        needs_key = config.get("billing") != "local"
+        ok = (bool(key) or not needs_key) and reachable is not False
+        detail = ("key found" if key else "no key needed" if not needs_key else "NO KEY (api_key_env or token_file)")
+        if reachable is False:
+            detail += "; NOT REACHABLE (is the gateway running?)"
+        line(ok, f"provider {name} ({where}): {detail}")
     ok, detail = gh_ready(settings.root or Path.cwd())
     line(ok, f"gh: {detail}")
     if settings.root is None:
@@ -470,9 +546,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"agent-harness {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("init", help="set up this repository")
+    p = sub.add_parser("init", help="set up this machine (model access) and this repository")
     p.add_argument("--ci", action="store_true", help="also write .github/workflows/ci.yml")
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--force", action="store_true", help="rewrite the project config")
+    p.add_argument("--yes", action="store_true", help="accept the detected defaults without asking")
+    scope = p.add_mutually_exclusive_group()
+    scope.add_argument("--machine", action="store_true", help="only the machine settings")
+    scope.add_argument("--project", action="store_true", help="only this repository")
     p.set_defaults(func=cmd_init)
 
     sub.add_parser("doctor", help="check the setup").set_defaults(func=cmd_doctor)

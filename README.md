@@ -63,7 +63,10 @@ Only one run per project at a time (`[mcp] max_jobs`). Shipping and merging stay
 
 ```bash
 cd your-repo
-ah init --ci       # .agent-harness/config.toml, .gitignore entry, AGENTS.md, CI workflow
+ah init --ci       # this machine: detects Codex logins, the claude CLI, local gateways
+                   # (9router, CLIProxyAPI, LiteLLM, Ollama) and API keys, and proposes your
+                   # user config (an existing one is only appended to, after asking).
+                   # This repository: .agent-harness/config.toml, .gitignore entry, AGENTS.md, CI
 ah doctor          # check everything is wired
 
 ah research "How do I stream responses with FastAPI and SSE in 2026?"
