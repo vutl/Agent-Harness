@@ -46,6 +46,50 @@ ah review --pr 42 --post           # review any PR and comment on it
 Inside Claude Code or Codex you can simply ask: *"use the harness to add rate
 limiting to the API"*; the installed skill tells the head agent how.
 
+## Chat and API-key roles
+
+Without the Codex or Claude CLIs, the harness runs its own agent loop. The loop has read, glob,
+grep, edit, write and bash tools, and a permission policy. It runs on any provider:
+- Anthropic, OpenAI or Gemini, with an API key;
+- an OpenAI- or Anthropic-compatible gateway, such as a local router, OpenRouter or Ollama.
+
+```toml
+# ~/.config/agent-harness/config.toml
+[providers.router]                 # anthropic, openai and google are predefined (API keys from env)
+kind = "openai"                    # "anthropic" | "openai" | "gemini"
+base_url = "http://127.0.0.1:20128/v1"
+api_key_env = "ROUTER_API_KEY"
+billing = "subscription"
+
+[chat]
+provider = "router"
+model = "some-model"
+
+[roles.coder_api]                  # any pipeline role can use it too
+engine = "api"
+provider = "anthropic"
+model = "claude-sonnet-5-5"
+tools = "edit"                     # or "read"
+
+[permissions]                      # allow | ask | deny; patterns match the command or path
+"bash(make test*)" = "allow"
+"bash(*deploy*)" = "deny"
+```
+
+```bash
+ah chat "the test fails; find the bug and fix it"    # one task, then exit
+ah chat                                               # interactive
+```
+
+- **Defaults.** Reading and editing inside the repository are allowed. Read-only git commands and
+  test runners are allowed. Other shell commands are asked about. `git push`, package installs and
+  `rm -rf` are always asked about.
+- **Roles.** Unattended pipeline roles refuse anything that would be asked about.
+- **Secrets.** Shell commands get an environment without secrets.
+- **Caching.** Prompts keep a cache-stable prefix: Anthropic cache breakpoints, and
+  `prompt_cache_key` on OpenAI.
+- **Accounting.** Every call goes to the usage ledger.
+
 ## Configuration
 
 Three layers, later wins (tables merge key by key, lists replace):
