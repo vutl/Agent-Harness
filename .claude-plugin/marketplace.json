@@ -1,0 +1,13 @@
+{
+  "name": "agent-harness",
+  "description": "The Agent Harness plugin for Claude Code.",
+  "owner": { "name": "vutl", "url": "https://github.com/vutl" },
+  "plugins": [
+    {
+      "name": "ah",
+      "source": "./",
+      "description": "Delegate coding work to several models through the ah harness (MCP server, skill and slash commands).",
+      "category": "development"
+    }
+  ]
+}

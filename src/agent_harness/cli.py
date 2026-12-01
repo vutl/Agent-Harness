@@ -373,7 +373,8 @@ def cmd_ship(args: argparse.Namespace, settings: Settings) -> int:
 
 def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
     root = _need_root(settings)
-    run = Run.new(settings, f"review-{time.strftime('%Y%m%d-%H%M%S')}")
+    run = Run.new(settings, args.run_id or f"review-{time.strftime('%Y%m%d-%H%M%S')}")
+    run.meta(id=run.id, kind="review", pr=args.pr)
     if args.pr:
         try:
             verdict = review_pr(settings, args.pr, cwd=root, log_dir=run.dir, post=args.post)
@@ -390,6 +391,7 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
             cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False).text)
     from .ship import format_review
 
+    run.save("review.json", json.dumps(verdict, indent=1))
     print(format_review(verdict))
     return 0 if verdict.get("verdict") == "approve" else 1
 
@@ -452,6 +454,12 @@ def cmd_skills(args: argparse.Namespace, settings: Settings) -> int:
         shutil.copy(source, target)
         print(f"installed {target}")
     return 0
+
+
+def cmd_mcp(args: argparse.Namespace, settings: Settings) -> int:
+    from .mcp import serve
+
+    return serve()
 
 
 # --- parser ------------------------------------------------------------------------
@@ -529,6 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pr")
     p.add_argument("--base")
     p.add_argument("--post", action="store_true", help="post the review on the PR")
+    p.add_argument("--run-id")
     p.set_defaults(func=cmd_review)
 
     p = sub.add_parser("merge", help="guarded local merge of a run's branch")
@@ -546,6 +555,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="remove even with uncommitted changes or commits that are not merged or pushed")
     p.set_defaults(func=cmd_clean)
+
+    p = sub.add_parser("mcp", help="serve the harness as an MCP server on stdio (for Claude Code, Codex, ...)")
+    p.set_defaults(func=cmd_mcp)
 
     p = sub.add_parser("skills", help="install the head-agent skill")
     p.add_argument("action", choices=["install"])

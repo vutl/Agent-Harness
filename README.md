@@ -29,6 +29,36 @@ Requirements: Python 3.11+, git, and at least one of the
 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude` logged in).
 For PRs and CI: the GitHub CLI (`brew install gh && gh auth login`).
 
+## Use it from Claude Code, Codex or any MCP client
+
+**Claude Code plugin** (VS Code or terminal):
+
+```
+/plugin marketplace add vutl/Agent-Harness
+/plugin install ah@agent-harness
+```
+
+The plugin adds:
+- the `agent-harness` MCP server;
+- the head-agent skill;
+- slash commands:
+  - `/ah:do <task>` starts a run;
+  - `/ah:run [id]` checks a run;
+  - `/ah:review [PR]` reviews a PR or the current branch;
+  - `/ah:ship <id>` pushes, opens the PR, watches CI and runs the agent review;
+  - `/ah:usage [week]` shows tokens and cost.
+
+The server uses your installed `ah`. Without one, it runs from GitHub with `uvx`.
+
+**Codex:** `ah skills install`, then `codex mcp add agent-harness -- ah mcp`.
+
+**Any MCP client:** run `ah mcp` (stdio). Its tools:
+- `harness_do`, `harness_review` and `harness_research` start background runs and return a run id;
+- `harness_run`, `harness_runs`, `harness_status` and `harness_usage` report on them;
+- `harness_cancel` stops a run.
+
+Only one run per project at a time (`[mcp] max_jobs`). Shipping and merging stay on the CLI.
+
 ## Use in a project
 
 ```bash
