@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import shutil
 import subprocess
@@ -25,7 +26,8 @@ from pathlib import Path
 
 from . import __version__, gitops
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
-from .engines import accounts, binary, call_log_path, read_state, run_role
+from .core import usage
+from .engines import accounts, binary, ledger, read_state, run_role
 from .pipeline import Run, load_run, pipeline, research
 from .ship import ShipError, gh_ready, review_pr, ship
 
@@ -156,30 +158,83 @@ def cmd_status(args: argparse.Namespace, settings: Settings) -> int:
                                      "web" if config.get("web") else "",
                                      f"→ {config['fallback']}" if config.get("fallback") else "") if x)
         print(f"  {role:18s} {config.get('engine', 'codex'):6s} {config.get('model', ''):28s} {extra}")
-    log = call_log_path(settings)
-    if log.exists():
-        today = time.strftime("%Y-%m-%d")
-        totals: dict[tuple[str, str], list[float]] = {}
-        for raw in log.read_text(encoding="utf-8").splitlines():
-            e = json.loads(raw)
-            if not e["ts"].startswith(today):
-                continue
-            tokens = e.get("tokens") or sum(e.get(k) or 0 for k in (
-                "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
-            row = totals.setdefault((e["engine"], e["role"]), [0, 0, 0.0])
-            row[0] += 1
-            row[1] += tokens or 0
-            row[2] += e.get("cost_usd") or 0
-        if totals:
-            print("today (calls, tokens):")
-            for (engine, role), (calls, tokens, cost) in sorted(totals.items(), key=lambda x: -x[1][1]):
-                print(f"  {engine:6s} {role:18s} {calls:4d} calls {tokens:>12,} tokens"
-                      + (f"  ${cost:.2f}" if cost else ""))
+    book = ledger(settings)
+    today = book.summary(by=("engine", "role"), since=usage.since_timestamp("today"))
+    if today:
+        print("today:")
+        print(_usage_table(today, ["engine", "role"]))
+    budgets = settings.data.get("budgets") or []
+    if budgets:
+        print("budgets:")
+        for budget in budgets:
+            scope = {key: budget[key] for key in usage.BUDGET_KEYS if key in budget}
+            tokens, cost = book.spent(since=usage.period_start(budget.get("period", "day")), **scope)
+            used = max(tokens / budget["tokens"] if budget.get("tokens") else 0.0,
+                       cost / budget["usd"] if budget.get("usd") else 0.0)
+            print(f"  {used:5.0%}  {usage.budget_label(budget)}")
+    recent = book.rows(limit=8)
+    if recent:
         print("recent calls:")
-        for raw in log.read_text(encoding="utf-8").splitlines()[-8:]:
-            e = json.loads(raw)
-            print(f"  {e['ts']} {str(e.get('project')):14s} {e['role']:16s} {e['model']:20s} {e['account']:14s} "
-                  f"{e['seconds']:>6}s ok={e['ok']} limited={e['rate_limited']}")
+        for e in reversed(recent):
+            print(f"  {time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(e['ts']))} {str(e['project']):14s} "
+                  f"{str(e['role']):16s} {str(e['model']):20s} {str(e['route']):14s} "
+                  f"{e['seconds'] or 0:>6}s {e['outcome']} {e['total_tokens'] or 0:,} tokens")
+    return 0
+
+
+def _number(value: object) -> str:
+    return "-" if value is None else f"{int(value):,}"
+
+
+def _usage_table(rows: list[dict], groups: list[str]) -> str:
+    header = groups + ["calls", "failed", "input", "cache rd", "cache wr", "output", "total", "hit", "cost",
+                       "list cost"]
+    lines = []
+    for row in rows:
+        unknown = row["unknown_cost_calls"] or 0
+        cost = "-" if row["cost_usd"] is None and unknown else f"${row['cost_usd'] or 0:.2f}"
+        if unknown and row["cost_usd"] is not None:
+            cost += "+?"
+        lines.append([str(row[group]) for group in groups] + [
+            str(row["calls"]), str(row["failed_calls"] or 0), _number(row["input_tokens"]),
+            _number(row["cache_read_tokens"]),
+            _number(row["cache_write_tokens"]), _number(row["output_tokens"]), _number(row["total_tokens"]),
+            "-" if row["cache_hit_rate"] is None else f"{row['cache_hit_rate']:.0%}", cost,
+            "-" if row["list_cost_usd"] is None else f"${row['list_cost_usd']:.2f}"])
+    widths = [max(len(item) for item in column) for column in zip(header, *lines, strict=True)]
+    left = len(groups)
+
+    def fmt(cells: list[str]) -> str:
+        return "  " + "  ".join(cell.ljust(width) if index < left else cell.rjust(width)
+                                for index, (cell, width) in enumerate(zip(cells, widths, strict=True)))
+    return "\n".join([fmt(header)] + [fmt(line) for line in lines])
+
+
+def cmd_usage(args: argparse.Namespace, settings: Settings) -> int:
+    book = ledger(settings)
+    since = usage.since_timestamp(args.since)
+    filters = {key: getattr(args, key) for key in ("project", "role", "model", "route", "engine", "surface")}
+    if args.calls:
+        rows = book.rows(since=since, **filters)
+    else:
+        groups = [group.strip() for group in args.by.split(",") if group.strip()]
+        rows = book.summary(by=groups, since=since, **filters)
+    if args.format == "json":
+        print(json.dumps(rows, indent=1))
+    elif args.format == "csv":
+        if rows:
+            writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    elif args.calls:
+        for e in rows:
+            cost = "" if e["cost_usd"] is None else f"${e['cost_usd']:.4f}"
+            print(f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(e['ts']))} {e['project']} {e['role']} "
+                  f"{e['model']} {e['route']} {e['outcome']} {e['total_tokens'] or 0:,} tokens {e['cost_kind']} {cost}")
+    elif not rows:
+        print("no calls recorded in this period")
+    else:
+        print(_usage_table(rows, groups))
     return 0
 
 
@@ -338,7 +393,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_init)
 
     sub.add_parser("doctor", help="check the setup").set_defaults(func=cmd_doctor)
-    sub.add_parser("status", help="accounts, roles, recent calls").set_defaults(func=cmd_status)
+    sub.add_parser("status", help="accounts, roles, budgets, recent calls").set_defaults(func=cmd_status)
+
+    p = sub.add_parser("usage", help="calls, tokens, cache hit rate and cost from the usage ledger")
+    p.add_argument("--since", default="today", help="today | week | month | 7d | YYYY-MM-DD | all")
+    p.add_argument("--by", default="role", help="comma list of: surface, project, session, role, engine, "
+                                                 "model, route, billing, day")
+    for key in ("project", "role", "model", "route", "engine", "surface"):
+        p.add_argument(f"--{key}", help=f"filter by {key} (glob)")
+    p.add_argument("--calls", action="store_true", help="list individual calls instead of totals")
+    p.add_argument("--format", choices=("table", "csv", "json"), default="table")
+    p.set_defaults(func=cmd_usage)
 
     p = sub.add_parser("run", help="one role call")
     p.add_argument("role")

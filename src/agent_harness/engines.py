@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .core import usage
 
 DEFAULT_COOLDOWN_SECONDS = 20 * 60
 NO_CREDITS_COOLDOWN_SECONDS = 6 * 3600
@@ -148,15 +150,57 @@ def _update_state(settings: Settings, mutator) -> dict[str, Any]:
 
 
 def call_log_path(settings: Settings) -> Path:
+    """The v0.1 JSONL call log; read once into the usage ledger."""
     return settings.user_state_dir / "calls.jsonl"
 
 
-def _log_call(settings: Settings, entry: dict[str, Any]) -> None:
-    settings.user_state_dir.mkdir(parents=True, exist_ok=True)
-    entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-             "project": settings.root.name if settings.root else None, **entry}
-    with _lock, open(call_log_path(settings), "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+def billing(settings: Settings, engine: str, route: str | None) -> str:
+    """"subscription" for CLI logins and gateways declared so; otherwise the configured kind or "api"."""
+    if engine == "codex":
+        account = next((a for a in settings.data.get("accounts") or [] if a.get("name") == route), {})
+        return str(account.get("billing", "subscription"))
+    if route and route.startswith("gateway:"):
+        gateway = (settings.data.get("gateways") or {}).get(route.split(":", 1)[1]) or {}
+        return str(gateway.get("billing", "api"))
+    return "subscription"
+
+
+def ledger(settings: Settings) -> usage.Ledger:
+    book = usage.Ledger(settings.user_state_dir / "usage.db")
+    book.import_jsonl(call_log_path(settings),
+                      billing_for=lambda old: billing(settings, old.get("engine", ""), old.get("account")))
+    return book
+
+
+def _call_identity(settings: Settings, role: str, engine: str, model: str, route: str) -> dict[str, Any]:
+    return {"surface": os.environ.get("AGENT_HARNESS_SURFACE", "cli"),
+            "project": settings.root.name if settings.root else None,
+            "role": role, "engine": engine, "model": model, "route": route}
+
+
+def record_call(settings: Settings, identity: dict[str, Any], *, session: str | None, seconds: float,
+                outcome: str, reported_cost_usd: float | None = None, **tokens: Any) -> None:
+    ledger(settings).record(prices=settings.section("prices"), reported_cost_usd=reported_cost_usd,
+                            billing=billing(settings, identity["engine"], identity["route"]),
+                            session=session, seconds=seconds, outcome=outcome, **identity, **tokens)
+
+
+_warned: set[str] = set()
+
+
+def over_budget(settings: Settings, identity: dict[str, Any]) -> dict[str, Any] | None:
+    """The first exhausted budget covering this call; warns once per budget at 80%."""
+    budgets = settings.data.get("budgets") or []
+    if not budgets:
+        return None
+    for budget, used in usage.budget_usage(ledger(settings), budgets, identity):
+        label = usage.budget_label(budget)
+        if used >= 1:
+            return budget
+        if used >= 0.8 and label not in _warned:
+            _warned.add(label)
+            print(f"budget warning: {used:.0%} of {label}", file=sys.stderr, flush=True)
+    return None
 
 
 def pick_account(settings: Settings) -> dict[str, str]:
@@ -225,10 +269,10 @@ def parse_claude_json(raw: str) -> tuple[str, dict[str, Any], bool]:
         data = None
     if not isinstance(data, dict) or "result" not in data:
         return raw, {}, False
-    usage = data.get("usage") or {}
-    summary = {key: usage.get(key) for key in ("input_tokens", "cache_read_input_tokens",
-                                                "cache_creation_input_tokens", "output_tokens")
-               if usage.get(key) is not None}
+    counts = data.get("usage") or {}
+    names = {"input_tokens": "input_tokens", "cache_read_input_tokens": "cache_read_tokens",
+             "cache_creation_input_tokens": "cache_write_tokens", "output_tokens": "output_tokens"}
+    summary = {name: counts[key] for key, name in names.items() if counts.get(key) is not None}
     if data.get("total_cost_usd") is not None:
         summary["cost_usd"] = data["total_cost_usd"]
     return str(data.get("result") or ""), summary, bool(data.get("is_error"))
@@ -287,6 +331,12 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
                 raise
             time.sleep(120)
             continue
+        identity = _call_identity(settings, role, "codex", config["model"], account["name"])
+        budget = over_budget(settings, identity)
+        if budget:
+            mark_cooldown(settings, account["name"], "", int(usage.period_end(budget.get("period", "day"))
+                                                              - time.time()) + 1)
+            continue
         stamp = time.strftime("%Y%m%d-%H%M%S")
         out_file = log_dir / f"{role}-{stamp}-{account['name']}.last.md"
         log_path = log_dir / f"{role}-{stamp}-{account['name']}.log"
@@ -300,10 +350,10 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
         seconds = round(time.time() - started, 1)
         limited = code != 0 and bool(_RATE_LIMIT_RE.search(output))
         auth_failed = not text.strip() and bool(_AUTH_ERROR_RE.search(output))
-        _log_call(settings, {"role": role, "engine": "codex", "model": config["model"], "account": account["name"],
-                             "seconds": seconds, "ok": code == 0 and bool(text.strip()),
-                             "rate_limited": limited, "auth_failed": auth_failed,
-                             "tokens": codex_tokens(output)})
+        record_call(settings, identity, session=log_dir.name, seconds=seconds,
+                    outcome=("rate_limited" if limited else "auth_failed" if auth_failed
+                             else "ok" if code == 0 and text.strip() else "error"),
+                    total_tokens=codex_tokens(output))
         if auth_failed:
             mark_cooldown(settings, account["name"], output, AUTH_COOLDOWN_SECONDS)
             continue
@@ -375,17 +425,22 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
     command = claude_command(settings, config)
     gateway = config.get("gateway")
     account = f"gateway:{gateway}" if gateway else "claude"
+    identity = _call_identity(settings, role, "claude", config["model"], account)
+    budget = over_budget(settings, identity)
+    if budget:
+        raise QuotaExhausted(f"budget reached: {usage.budget_label(budget)}")
     env = gateway_env(settings, gateway) if gateway else None
     started = time.time()
     raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env)
     log_path.write_text(f"{err}\n---\n{raw}", encoding="utf-8")
-    text, usage, is_error = parse_claude_json(raw)
+    text, reported, is_error = parse_claude_json(raw)
     seconds = round(time.time() - started, 1)
     # Some limits arrive as a normal short reply with exit code 0.
     limited = bool(_RATE_LIMIT_RE.search(err + text)) and (code != 0 or is_error or len(text) < 400)
     ok = code == 0 and not is_error and bool(text.strip())
-    _log_call(settings, {"role": role, "engine": "claude", "model": config["model"], "account": account,
-                         "seconds": seconds, "ok": ok, "rate_limited": limited, **usage})
+    record_call(settings, identity, session=log_dir.name, seconds=seconds,
+                outcome="rate_limited" if limited else "ok" if ok else "error",
+                reported_cost_usd=reported.pop("cost_usd", None), **reported)
     if limited or (gateway and not ok):
         raise QuotaExhausted(f"{account} {config['model']}: {(err or text)[:200]}")
     return CallResult(ok=ok, text=text, role=role, model=config["model"], account=account,
