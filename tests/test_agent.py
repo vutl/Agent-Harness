@@ -1,0 +1,136 @@
+import os
+
+import pytest
+
+from agent_harness import cli, config, engines
+from agent_harness.core import tools as t
+from agent_harness.core.agent import Agent, Budget
+from agent_harness.core.providers import Message, Reply, ToolCall, Usage
+
+
+def call(name, **arguments):
+    return ToolCall(f"id-{name}", name, arguments)
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n")
+    (tmp_path / "README.md").write_text("hello\n")
+    return t.Context(root=tmp_path)
+
+
+def test_file_tools_stay_inside_the_root(ctx, tmp_path):
+    tools = t.tool_set("edit")
+    assert t.run_tool(ctx, call("read", path="src/app.py"), tools) == ("1\tdef add(a, b):\n2\t    return a - b", False)
+    assert t.run_tool(ctx, call("glob", pattern="*.py"), tools)[0] == "src/app.py"
+    assert "src/app.py:2:" in t.run_tool(ctx, call("grep", pattern="a - b"), tools)[0]
+    out, error = t.run_tool(ctx, call("read", path="../outside.txt"), tools)
+    assert error and "outside the working directory" in out
+    (tmp_path / "link").symlink_to("/etc")
+    assert t.run_tool(ctx, call("read", path="link/hosts"), tools)[1] is True
+    assert t.run_tool(ctx, call("edit", path="src/app.py", old_string="a - b", new_string="a + b"), tools)[1] is False
+    assert "a + b" in (tmp_path / "src" / "app.py").read_text()
+    out, error = t.run_tool(ctx, call("edit", path="src/app.py", old_string="nope", new_string="x"), tools)
+    assert error and "not found" in out
+    assert t.run_tool(ctx, call("write", path="new/file.txt", content="x\n"), tools)[1] is False
+    assert t.run_tool(ctx, call("read", oops=1), tools)[1] is True        # bad arguments are a tool error
+    assert t.run_tool(ctx, call("bash", command="ls"), t.tool_set("read"))[0].startswith("unknown tool")
+
+
+def test_policy_decisions():
+    policy = dict(t.DEFAULT_POLICY)
+    assert t.decide(policy, call("read", path="x")) == "allow"
+    assert t.decide(policy, call("bash", command="git status")) == "allow"
+    assert t.decide(policy, call("bash", command="make deploy")) == "ask"
+    assert t.decide(policy, call("bash", command="git status && git push origin main")) == "ask"
+    assert t.decide({**policy, "bash(*rm -rf /*)": "deny"}, call("bash", command="ls; rm -rf /")) == "deny"
+    assert t.decide(policy, call("mystery")) == "ask"
+
+
+def test_bash_asks_and_hides_secrets(ctx, monkeypatch):
+    monkeypatch.setenv("MY_API_KEY", "secret-value")
+    tools = t.tool_set("edit")
+    out, error = t.run_tool(ctx, call("bash", command="echo hi"), tools)
+    assert error and out.startswith("not approved")                     # unattended: ask means no
+    ctx.approve = lambda c, subject: True
+    out, error = t.run_tool(ctx, call("bash", command="echo $MY_API_KEY-done; exit 3"), tools)
+    assert not error and "secret-value" not in out and "-done" in out and "[exit code 3]" in out
+    ctx.policy["bash"] = "allow"
+    assert "timed out" in t.run_tool(ctx, call("bash", command="sleep 5", timeout=1), tools)[0]
+
+
+class ScriptedProvider:
+    """Replies in order; records the messages it saw."""
+    name, kind = "fake", "fake"
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.seen = []
+
+    def complete(self, *, model, system, messages, tools=(), max_tokens=0, role=None, session=None):
+        self.seen.append([m.role for m in messages])
+        return self.replies.pop(0)
+
+
+def reply(text="", *calls, tokens=10):
+    return Reply(text, list(calls), Usage(input_tokens=tokens, output_tokens=1), "tool_use" if calls else "end", "m")
+
+
+def test_agent_loop_runs_tools_until_done(ctx, tmp_path):
+    provider = ScriptedProvider(reply("", call("read", path="src/app.py")),
+                                reply("", call("edit", path="src/app.py", old_string="a - b", new_string="a + b")),
+                                reply("Fixed add()."))
+    events = []
+    agent = Agent(provider, "m", "sys", t.tool_set("edit"), ctx, on_event=lambda kind, *a: events.append(kind))
+    result = agent.run([Message("user", "fix add")])
+    assert result.stop == "done" and result.text == "Fixed add()." and result.turns == 3
+    assert "a + b" in (tmp_path / "src" / "app.py").read_text()
+    assert provider.seen[-1] == ["user", "assistant", "tool", "assistant", "tool"]
+    assert events.count("tool_call") == 2 and result.usage.input_tokens == 30
+
+
+def test_agent_budgets(ctx):
+    looping = ScriptedProvider(*[reply("", call("glob", pattern="*")) for _ in range(5)])
+    assert Agent(looping, "m", "s", t.tool_set("read"), ctx, budget=Budget(max_turns=2)).run(
+        [Message("user", "x")]).stop == "max_turns"
+    heavy = ScriptedProvider(*[reply("", call("glob", pattern="*"), tokens=600) for _ in range(5)])
+    assert Agent(heavy, "m", "s", t.tool_set("read"), ctx, budget=Budget(max_tokens=1000)).run(
+        [Message("user", "x")]).turns == 2
+
+
+def test_api_role_runs_the_loop_and_falls_back_on_provider_errors(repo, isolated_home, monkeypatch):
+    (isolated_home).mkdir(parents=True, exist_ok=True)
+    (isolated_home / "config.toml").write_text(
+        '[providers.fake]\nkind = "openai"\nbase_url = "http://x/v1"\n'
+        '[roles.api_coder]\nengine = "api"\nprovider = "fake"\nmodel = "m"\ntools = "edit"\nfallback = "api_two"\n'
+        '[roles.api_two]\nengine = "api"\nprovider = "fake"\nmodel = "m2"\n')
+    settings = config.load(repo)
+    scripted = ScriptedProvider(reply("", call("write", path="hello.txt", content="hi\n")), reply("Wrote it."))
+    monkeypatch.setattr(engines, "api_provider", lambda s, name: scripted)
+    result = engines.run_role(settings, "api_coder", "write hello", log_dir=repo / "logs")
+    assert result.ok and result.text == "Wrote it." and (repo / "hello.txt").read_text() == "hi\n"
+    assert "> write" in result.log_path.read_text()
+
+    from agent_harness.core.providers import ProviderError
+
+    class Failing(ScriptedProvider):
+        def complete(self, *, model, **kwargs):
+            if model == "m":
+                raise ProviderError("HTTP 429", status=429, rate_limited=True)
+            return reply("from fallback")
+    monkeypatch.setattr(engines, "api_provider", lambda s, name: Failing())
+    assert engines.run_role(settings, "api_coder", "x", log_dir=repo / "logs").text == "from fallback"
+
+
+def test_chat_one_shot(repo, isolated_home, monkeypatch, capsys):
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "config.toml").write_text('[chat]\nprovider = "openai"\nmodel = "m"\n')
+    scripted = ScriptedProvider(reply("", call("bash", command="make deploy")), reply("I could not deploy."))
+    monkeypatch.setattr(cli, "api_provider", lambda s, name: scripted)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert cli.main(["chat", "deploy it"]) == 0
+    captured = capsys.readouterr()
+    assert "→ bash make deploy" in captured.out and "✗ not approved" in captured.out
+    assert "I could not deploy." in captured.out and "[done, 2 turns" in captured.err
+    assert os.environ.get("AGENT_HARNESS_SURFACE") is None

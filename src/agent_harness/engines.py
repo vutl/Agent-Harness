@@ -23,8 +23,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import Settings
-from .core import usage
+from .config import ConfigError, Settings
+from .core import providers, usage
+from .core.agent import CODING_SYSTEM, Agent, Budget
+from .core.tools import DEFAULT_POLICY, Context, tool_set
 
 DEFAULT_COOLDOWN_SECONDS = 20 * 60
 NO_CREDITS_COOLDOWN_SECONDS = 6 * 3600
@@ -475,6 +477,63 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
                       seconds=seconds, log_path=log_path, rate_limited=limited)
 
 
+# --- api (the harness's own agent loop) -------------------------------------------
+
+def surface() -> str:
+    return os.environ.get("AGENT_HARNESS_SURFACE", "cli")
+
+
+def api_provider(settings: Settings, name: str) -> providers.Provider:
+    config = (settings.data.get("providers") or {}).get(name)
+    if not config:
+        raise ConfigError(f"unknown provider {name!r}; add [providers.{name}] to your config")
+    return providers.make_provider(name, config, root=settings.root, ledger=ledger(settings),
+                                   prices=settings.section("prices"), surface=surface(),
+                                   project=settings.root.name if settings.root else None)
+
+
+def policy(settings: Settings, config: dict[str, Any] | None = None) -> dict[str, str]:
+    return {**DEFAULT_POLICY, **settings.section("permissions"), **((config or {}).get("permissions") or {})}
+
+
+def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path) -> CallResult:
+    """A role on ``engine = "api"``: provider + model + tools ("read" or "edit"), unattended
+    (policy "ask" decisions are refused). Provider failures raise QuotaExhausted so the fallback runs."""
+    config = settings.role(role)
+    provider = api_provider(settings, config["provider"])
+    identity = _call_identity(settings, role, provider.kind, config["model"], provider.name)
+    budget = over_budget(settings, identity)
+    if budget:
+        raise QuotaExhausted(f"budget reached: {usage.budget_label(budget)}")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"{role}-{time.strftime('%Y%m%d-%H%M%S')}-api.log"
+    transcript: list[str] = []
+
+    def on_event(kind: str, *args: Any) -> None:
+        if kind == "tool_call":
+            transcript.append(f"> {args[0].name} {json.dumps(args[0].arguments)[:500]}")
+        elif kind == "tool_result":
+            transcript.append(("! " if args[2] else "< ") + args[1][:2000])
+        elif kind == "reply" and args[0].text:
+            transcript.append(args[0].text)
+
+    agent = Agent(provider, config["model"], CODING_SYSTEM.format(root=cwd, rules=settings.rules_text()),
+                  tool_set(config.get("tools", "read")), Context(root=cwd, policy=policy(settings, config)),
+                  role=role, session=log_dir.name, budget=Budget(max_turns=int(config.get("max_turns", 60))),
+                  on_event=on_event)
+    started = time.time()
+    try:
+        result = agent.run([providers.Message("user", prompt)])
+    except providers.ProviderError as error:
+        log_path.write_text("\n".join(transcript + [f"ERROR {error}"]), encoding="utf-8")
+        raise QuotaExhausted(str(error)) from error
+    finally:
+        seconds = round(time.time() - started, 1)
+    log_path.write_text("\n".join(transcript + [f"[{result.stop} after {result.turns} turns]"]), encoding="utf-8")
+    return CallResult(ok=result.stop == "done" and bool(result.text.strip()), text=result.text, role=role,
+                      model=config["model"], account=provider.name, seconds=seconds, log_path=log_path)
+
+
 # --- roles -------------------------------------------------------------------
 
 def extract_json(text: str) -> str:
@@ -493,6 +552,14 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
     cwd = Path(cwd or settings.root or Path.cwd())
     log_dir = Path(log_dir or settings.state_dir / "logs")
     try:
+        if config.get("engine", "codex") == "api":
+            if schema:
+                prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"
+                           + Path(schema).read_text(encoding="utf-8"))
+            result = run_api(settings, role, prompt, cwd=cwd, log_dir=log_dir)
+            if schema:
+                result.text = extract_json(result.text)
+            return result
         if config.get("engine", "codex") == "claude":
             if schema:
                 prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"

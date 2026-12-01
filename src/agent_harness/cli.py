@@ -27,7 +27,10 @@ from pathlib import Path
 from . import __version__, gitops
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
 from .core import usage
-from .engines import accounts, binary, ledger, read_state, run_role
+from .core.agent import CODING_SYSTEM, Agent, Budget
+from .core.providers import Message, ProviderError, ToolCall
+from .core.tools import Context, tool_set
+from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
 from .pipeline import Run, load_run, pipeline, research
 from .ship import ShipError, gh_ready, review_pr, ship
 
@@ -238,6 +241,78 @@ def cmd_usage(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+# --- chat ----------------------------------------------------------------------------
+
+def _chat_target(args: argparse.Namespace, settings: Settings) -> tuple[str, str]:
+    chat = settings.section("chat")
+    provider = args.provider or chat.get("provider")
+    model = args.model or chat.get("model")
+    if not provider or not model:
+        sys.exit("ah chat: set [chat] provider and model in your config, or pass --provider and --model\n"
+                 "  providers: " + ", ".join(sorted(settings.data.get("providers") or {})))
+    return provider, model
+
+
+def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
+    import uuid
+
+    provider_name, model = _chat_target(args, settings)
+    provider = api_provider(settings, provider_name)
+    root = (settings.root or Path.cwd()).resolve()
+    rules = policy(settings, settings.section("chat"))
+    session = f"chat-{uuid.uuid4().hex[:10]}"
+    interactive = args.prompt is None and sys.stdin.isatty()
+
+    def approve(call: ToolCall, subject: str) -> bool:
+        if args.yes:
+            return True
+        if not sys.stdin.isatty():
+            return False
+        answer = input(f"  allow {call.name}: {subject[:200]}? [y/N/a=always this] ").strip().lower()
+        if answer == "a":
+            rules[f"{call.name}({subject})"] = "allow"
+        return answer in ("y", "yes", "a")
+
+    def on_event(kind: str, *event: object) -> None:
+        if kind == "reply" and event[0].text:
+            print(event[0].text, flush=True)
+        elif kind == "tool_call":
+            call = event[0]
+            detail = call.arguments.get("command") or call.arguments.get("path") or call.arguments.get("pattern") or ""
+            print(f"  → {call.name} {str(detail)[:160]}", flush=True)
+        elif kind == "tool_result" and event[2]:
+            print(f"  ✗ {str(event[1]).splitlines()[0][:200] if event[1] else 'failed'}", flush=True)
+
+    tools = tool_set(args.tools or settings.section("chat").get("tools", "edit"))
+    agent = Agent(provider, model, CODING_SYSTEM.format(root=root, rules=settings.rules_text()), tools,
+                  Context(root=root, policy=rules, approve=approve), role="chat", session=session,
+                  budget=Budget(max_turns=args.max_turns), on_event=on_event)
+    messages: list[Message] = []
+    print(f"[{provider_name} {model} in {root}; session {session}]", file=sys.stderr)
+    while True:
+        prompt = args.prompt if args.prompt is not None else (input("you> ") if interactive else sys.stdin.read())
+        if not prompt.strip():
+            if interactive:
+                continue
+            return 0
+        if prompt.strip() in ("/exit", "/quit"):
+            return 0
+        messages.append(Message("user", prompt))
+        try:
+            result = agent.run(messages)
+        except ProviderError as error:
+            print(f"ah chat: {error}", file=sys.stderr)
+            messages.pop()
+            if not interactive:
+                return 1
+            continue
+        u = result.usage
+        print(f"[{result.stop}, {result.turns} turns; input {u.input_tokens:,} + cached {u.cache_read_tokens:,}"
+              f" + cache write {u.cache_write_tokens:,}, output {u.output_tokens:,}]", file=sys.stderr)
+        if not interactive:
+            return 0 if result.stop == "done" else 1
+
+
 # --- run / research / do ---------------------------------------------------------
 
 def _read_prompt(args: argparse.Namespace) -> str:
@@ -404,6 +479,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--calls", action="store_true", help="list individual calls instead of totals")
     p.add_argument("--format", choices=("table", "csv", "json"), default="table")
     p.set_defaults(func=cmd_usage)
+
+    p = sub.add_parser("chat", help="chat with a coding agent on any configured provider (API key or gateway)")
+    p.add_argument("prompt", nargs="?", help="one message, then exit; omit for an interactive chat")
+    p.add_argument("--provider", help="a [providers.<name>] entry")
+    p.add_argument("--model")
+    p.add_argument("--tools", choices=("read", "edit"), help="read-only or editing tools (default edit)")
+    p.add_argument("--yes", action="store_true", help="approve every 'ask' action (use with care)")
+    p.add_argument("--max-turns", type=int, default=40)
+    p.set_defaults(func=cmd_chat)
 
     p = sub.add_parser("run", help="one role call")
     p.add_argument("role")

@@ -1,0 +1,250 @@
+"""Built-in tools and the permission policy for the harness's own agent loop.
+
+Tools act inside one root directory. Paths that escape it, including through symlinks, are
+refused. Every call passes the policy first.
+
+Policy entries map ``tool`` or ``tool(pattern)`` to ``allow``, ``ask`` or ``deny``. The pattern is a
+glob on the call's subject: the command for bash, the path for file tools. When several entries
+match, the strictest wins (deny > ask > allow). Built-in defaults:
+
+- reading, searching and editing inside the root: allowed;
+- bash: ask, except read-only git and listing commands;
+- ``git push``, ``rm -rf`` and package installs: ask.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import shutil
+import signal
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .providers import ToolCall, ToolSpec
+
+MAX_OUTPUT = 20_000
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist",
+             "build", ".agent-harness"}
+SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH", re.IGNORECASE)
+
+DEFAULT_POLICY = {
+    "read": "allow", "glob": "allow", "grep": "allow", "edit": "allow", "write": "allow",
+    "bash": "ask",
+    **{f"bash({prefix}*)": "allow" for prefix in (
+        "git status", "git diff", "git log", "git show", "git branch", "ls", "pwd", "cat ", "head ", "tail ", "wc ",
+        "python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test")},
+    **{f"bash({pattern})": "ask" for pattern in (
+        "*git push*", "*rm -rf*", "*pip install*", "*npm install*", "*brew install*", "*curl*|*sh*", "*sudo *")},
+}
+ORDER = {"allow": 0, "ask": 1, "deny": 2}
+
+Approver = Callable[[ToolCall, str], bool]
+
+
+class ToolError(Exception):
+    """A tool failure the model should see and recover from."""
+
+
+@dataclass
+class Context:
+    root: Path
+    policy: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_POLICY))
+    approve: Approver | None = None          # None: "ask" decisions are refused (unattended runs)
+    bash_timeout: int = 120
+
+    def path(self, value: str) -> Path:
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(self.root.resolve()):
+            raise ToolError(f"{value}: outside the working directory {self.root}")
+        return resolved
+
+    def relative(self, path: Path) -> str:
+        return str(path.relative_to(self.root.resolve()))
+
+
+def subject(call: ToolCall) -> str:
+    args = call.arguments
+    return str(args.get("command") or args.get("path") or args.get("pattern") or "")
+
+
+def decide(policy: dict[str, str], call: ToolCall) -> str:
+    """allow / ask / deny. Rules with a pattern beat the tool-wide rule; among matching pattern rules
+    the strictest wins (so "git status && git push" is asked about). Unknown tools are asked about."""
+    text = subject(call)
+    prefix = call.name + "("
+    specific = [decision for rule, decision in policy.items()
+                if rule.startswith(prefix) and rule.endswith(")") and fnmatch.fnmatchcase(text, rule[len(prefix):-1])]
+    if specific:
+        return max(specific, key=lambda decision: ORDER.get(decision, 1))
+    return policy.get(call.name, "ask")
+
+
+def _clip(text: str, limit: int = MAX_OUTPUT) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit // 2] + f"\n... [{len(text) - limit:,} characters cut] ...\n" + text[-limit // 2:]
+
+
+def _walk(root: Path):
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(files):
+            yield Path(directory) / name
+
+
+# --- tools ---------------------------------------------------------------------
+
+def tool_read(ctx: Context, path: str, offset: int = 1, limit: int = 2000) -> str:
+    target = ctx.path(path)
+    if not target.is_file():
+        raise ToolError(f"{path}: not a file")
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    start = max(1, int(offset))
+    chunk = lines[start - 1:start - 1 + int(limit)]
+    body = "\n".join(f"{start + i}\t{line[:2000]}" for i, line in enumerate(chunk))
+    more = len(lines) - (start - 1 + len(chunk))
+    return _clip(body + (f"\n[{more} more lines; read with offset={start + len(chunk)}]" if more > 0 else ""))
+
+
+def tool_glob(ctx: Context, pattern: str) -> str:
+    root = ctx.root.resolve()
+    found = [p for p in _walk(root) if fnmatch.fnmatch(ctx.relative(p), pattern)
+             or fnmatch.fnmatch(p.name, pattern)]
+    found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    names = [ctx.relative(p) for p in found[:200]]
+    return "\n".join(names) + (f"\n[{len(found) - 200} more]" if len(found) > 200 else "") if names else "no matches"
+
+
+def tool_grep(ctx: Context, pattern: str, path: str = ".", glob: str = "") -> str:
+    target = ctx.path(path)
+    rg = shutil.which("rg")
+    if rg:
+        command = [rg, "--line-number", "--no-heading", "--color", "never", "--max-columns", "400", "-e", pattern]
+        if glob:
+            command += ["--glob", glob]
+        completed = subprocess.run([*command, str(target)], cwd=ctx.root, capture_output=True, text=True, timeout=60)
+        if completed.returncode > 1:
+            raise ToolError(completed.stderr.strip()[:500])
+        lines = [line.replace(str(ctx.root.resolve()) + os.sep, "") for line in completed.stdout.splitlines()]
+    else:
+        try:
+            regex = re.compile(pattern)
+        except re.error as error:
+            raise ToolError(f"bad pattern: {error}") from error
+        lines = []
+        files = [target] if target.is_file() else _walk(target)
+        for file in files:
+            if glob and not fnmatch.fnmatch(file.name, glob):
+                continue
+            try:
+                text = file.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            lines += [f"{ctx.relative(file)}:{n}:{line[:400]}" for n, line in enumerate(text.splitlines(), 1)
+                      if regex.search(line)]
+    if not lines:
+        return "no matches"
+    return "\n".join(lines[:300]) + (f"\n[{len(lines) - 300} more matches]" if len(lines) > 300 else "")
+
+
+def tool_edit(ctx: Context, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+    target = ctx.path(path)
+    if not target.is_file():
+        raise ToolError(f"{path}: not a file")
+    text = target.read_text(encoding="utf-8")
+    count = text.count(old_string)
+    if not old_string or count == 0:
+        raise ToolError("old_string not found; read the file and copy the exact text")
+    if count > 1 and not replace_all:
+        raise ToolError(f"old_string occurs {count} times; add context or set replace_all")
+    target.write_text(text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1),
+                      encoding="utf-8")
+    return f"edited {ctx.relative(target)} ({count if replace_all else 1} replacement)"
+
+
+def tool_write(ctx: Context, path: str, content: str) -> str:
+    target = ctx.path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return f"wrote {ctx.relative(target)} ({len(content.splitlines())} lines)"
+
+
+def tool_bash(ctx: Context, command: str, timeout: int | None = None) -> str:
+    seconds = min(int(timeout or ctx.bash_timeout), 600)
+    env = {key: value for key, value in os.environ.items() if not SECRET_ENV.search(key)}
+    process = subprocess.Popen(command, shell=True, cwd=ctx.root, env=env, stdout=subprocess.PIPE,  # noqa: S602
+                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
+                               start_new_session=True)
+    try:
+        output, _ = process.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        output, _ = process.communicate()
+        return _clip(output or "") + f"\n[timed out after {seconds}s]"
+    return _clip(output or "") + (f"\n[exit code {process.returncode}]" if process.returncode else "")
+
+
+_PATH = {"type": "string", "description": "path relative to the working directory"}
+BUILTINS: dict[str, tuple[ToolSpec, Callable[..., str]]] = {
+    "read": (ToolSpec("read", "Read a text file with line numbers.", {
+        "type": "object", "properties": {"path": _PATH, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+        "required": ["path"]}), tool_read),
+    "glob": (ToolSpec("glob", "Find files by glob pattern (e.g. src/**/*.py), newest first.", {
+        "type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}), tool_glob),
+    "grep": (ToolSpec("grep", "Search file contents with a regular expression; returns path:line:text.", {
+        "type": "object", "properties": {"pattern": {"type": "string"}, "path": _PATH,
+                                         "glob": {"type": "string", "description": "file name filter"}},
+        "required": ["pattern"]}), tool_grep),
+    "edit": (ToolSpec("edit", "Replace an exact, unique string in a file (read it first).", {
+        "type": "object", "properties": {"path": _PATH, "old_string": {"type": "string"},
+                                         "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}},
+        "required": ["path", "old_string", "new_string"]}), tool_edit),
+    "write": (ToolSpec("write", "Create or overwrite a file.", {
+        "type": "object", "properties": {"path": _PATH, "content": {"type": "string"}},
+        "required": ["path", "content"]}), tool_write),
+    "bash": (ToolSpec("bash", "Run a shell command in the working directory (no secrets in its environment).", {
+        "type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}},
+        "required": ["command"]}), tool_bash),
+}
+TOOL_SETS = {"read": ["read", "glob", "grep"], "edit": ["read", "glob", "grep", "edit", "write", "bash"]}
+
+
+def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, Callable[..., str]]]
+             ) -> tuple[str, bool]:
+    """(output, is_error) after the permission check."""
+    if call.name not in available:
+        return f"unknown tool {call.name!r}", True
+    decision = decide(ctx.policy, call)
+    if decision == "deny":
+        return f"denied by policy: {call.name} {subject(call)}", True
+    if decision == "ask" and not (ctx.approve and ctx.approve(call, subject(call))):
+        return f"not approved: {call.name} {subject(call)} (ask the user or choose another way)", True
+    _spec, handler = available[call.name]
+    try:
+        return handler(ctx, **call.arguments), False
+    except ToolError as error:
+        return str(error), True
+    except TypeError as error:
+        return f"bad arguments for {call.name}: {error}", True
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        return f"{call.name} failed: {error}", True
+
+
+def tool_set(names: list[str] | str) -> dict[str, tuple[ToolSpec, Callable[..., str]]]:
+    chosen = TOOL_SETS[names] if isinstance(names, str) else names
+    unknown = [name for name in chosen if name not in BUILTINS]
+    if unknown:
+        raise ValueError(f"unknown tools: {', '.join(unknown)}")
+    return {name: BUILTINS[name] for name in chosen}
+
+
+def describe(tools: dict[str, Any]) -> list[ToolSpec]:
+    return [spec for spec, _handler in tools.values()]
