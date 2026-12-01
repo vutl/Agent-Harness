@@ -260,6 +260,33 @@ def codex_tokens(output: str) -> int | None:
     return int(matches[-1].replace(",", "")) if matches else None
 
 
+def codex_usage(output: str) -> dict[str, int]:
+    """Ledger token fields from ``codex exec --json`` events, summed over turns.
+
+    Codex reports input including cached tokens (OpenAI convention); the ledger counts
+    uncached input separately. Falls back to the plain "tokens used" total.
+    """
+    totals: dict[str, int] = {}
+    for line in (output or "").splitlines():
+        if not line.startswith("{") or '"turn.completed"' not in line:
+            continue
+        try:
+            counts = json.loads(line).get("usage") or {}
+        except ValueError:
+            continue
+        cached = int(counts.get("cached_input_tokens") or 0)
+        written = int(counts.get("cache_write_input_tokens") or 0)
+        for field, value in (("input_tokens", int(counts.get("input_tokens") or 0) - cached - written),
+                             ("cache_read_tokens", cached), ("cache_write_tokens", written),
+                             ("output_tokens", int(counts.get("output_tokens") or 0)),
+                             ("reasoning_tokens", int(counts.get("reasoning_output_tokens") or 0))):
+            totals[field] = totals.get(field, 0) + max(value, 0)
+    if not totals:
+        total = codex_tokens(output)
+        return {"total_tokens": total} if total is not None else {}
+    return totals
+
+
 def parse_claude_json(raw: str) -> tuple[str, dict[str, Any], bool]:
     """(result text, usage, is_error) from ``claude -p --output-format json``.
     Falls back to the raw text when the output is not that JSON."""
@@ -301,6 +328,7 @@ def codex_command(settings: Settings, config: dict[str, Any], *, cwd: Path, out_
         "exec", "-m", config["model"], "-s", sandbox,
         "-c", f'model_reasoning_effort="{config.get("effort", "medium")}"',
         "-C", str(cwd), "-o", str(out_file), "--skip-git-repo-check",
+        "--json",   # events carry per-turn token usage, including cached input
     ]
     if sandbox == "read-only":
         command.append("--ephemeral")
@@ -353,7 +381,7 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
         record_call(settings, identity, session=log_dir.name, seconds=seconds,
                     outcome=("rate_limited" if limited else "auth_failed" if auth_failed
                              else "ok" if code == 0 and text.strip() else "error"),
-                    total_tokens=codex_tokens(output))
+                    **codex_usage(out))
         if auth_failed:
             mark_cooldown(settings, account["name"], output, AUTH_COOLDOWN_SECONDS)
             continue
