@@ -142,13 +142,36 @@ ah memory list                  # what the agent keeps between sessions (.agent-
   it checks out the PR head in a worktree, lets the fixer role (`[serve] fixer`, default `executor`)
   fix it, runs the tests and commits safely. Then it asks once: approve, and the fix is pushed on
   top of the PR (never forced; if someone pushed meanwhile, it stops).
-- **Chat sessions.** `ah send` runs the harness's own agent with project memory. A tool call that
-  needs approval pauses the session; your answer resumes it. Long sessions are compacted.
+- **Chat sessions.** `ah send` runs the harness's own agent with project memory. Each session works
+  in its own worktree on a `harness/chat-…` branch, so your checkout is never touched
+  (`[chat] workspace = "checkout"` works in the repository instead). A tool call that needs approval
+  pauses the session; your answer resumes it. Long sessions are compacted. `ah ship-session <id>`
+  commits a session's changes, runs the tests and asks once before it pushes and opens a PR.
 - **Quiet by default.** The outbox holds outcomes and questions, not progress. On macOS they also
   appear in the notification centre (`[serve] notify = "none"` turns that off).
 
 Settings: `[serve] poll_seconds` (180), `pr_authors` (`["@me"]`), `fixer`, `tools` (`assistant`),
 `max_turns`, `compact_at_tokens`.
+
+### Web chat
+
+```bash
+ah serve --web --open           # the service plus a local web page (127.0.0.1:8765)
+ah web                          # print the page's URL again (it carries an access token)
+```
+
+The page is part of the package (plain HTML and JavaScript, no Node needed). From it you can:
+
+- **set up**: paste an API key (Anthropic, OpenAI or Google). It is checked with the provider, stored
+  in `keys.env` in your user config directory (readable by you only) and never shown again; the
+  provider's current model is chosen unless you name one;
+- **chat**: each chat works in its own worktree; tool calls appear as they run;
+- **review and ship**: view a chat's diff, press *Ship as PR*, then approve the PR under
+  *Approvals* (with its diff and test result). CI fixes found by the service wait there too;
+- **follow**: outcomes and replies under *Activity*, and today's calls, tokens and cost.
+
+It listens on 127.0.0.1 only, every API request needs the token, and requests for another host
+name are refused.
 
 ## Configuration
 

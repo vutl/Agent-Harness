@@ -562,6 +562,15 @@ def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
         print(f"installed {path}; logs in {settings.state_dir / 'serve.log'} (remove: launchctl unload {path})")
         return 0
     service = serve.Service(settings)
+    if args.web:
+        from . import web
+
+        _server, url = web.start(web.WebApp(service), port=args.port)
+        print(f"web chat: {url}", flush=True)
+        if args.open:
+            import webbrowser
+
+            webbrowser.open(url)
     if args.once:
         found = service.poll_github() if not args.no_github else 0
         handled = 0
@@ -570,6 +579,28 @@ def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
         print(f"{found} new GitHub event(s); {handled} batch(es) handled")
         return 0
     service.run_forever(poll_seconds=args.poll, github=not args.no_github)
+    return 0
+
+
+def cmd_web(args: argparse.Namespace, settings: Settings) -> int:
+    from . import web
+
+    if settings.root is None:
+        sys.exit("ah web: run it inside a git repository")
+    url = f"http://127.0.0.1:{args.port}/#token={web.token_for(settings)}"
+    print(url + "\n(the page is served by `ah serve --web`; start it if it is not running)")
+    if args.open:
+        import webbrowser
+
+        webbrowser.open(url)
+    return 0
+
+
+def cmd_ship_session(args: argparse.Namespace, settings: Settings) -> int:
+    from . import serve
+
+    serve.request_ship(settings, args.session, " ".join(args.title or []))
+    print(f"asked to ship {args.session}; `ah serve` commits it and asks your approval before pushing")
     return 0
 
 
@@ -780,7 +811,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--once", action="store_true", help="poll once, handle what is due, exit")
     p.add_argument("--no-github", action="store_true", help="do not poll GitHub")
     p.add_argument("--install", action="store_true", help="macOS: keep it running with a LaunchAgent")
+    p.add_argument("--web", action="store_true", help="also serve the web chat on 127.0.0.1")
+    p.add_argument("--port", type=int, default=8765, help="web chat port (default 8765)")
+    p.add_argument("--open", action="store_true", help="open the web chat in the browser")
     p.set_defaults(func=cmd_serve)
+    p = sub.add_parser("web", help="print (or open) the web chat URL of `ah serve --web`")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--open", action="store_true")
+    p.set_defaults(func=cmd_web)
+    p = sub.add_parser("ship-session", help="ship a chat session's changes as a PR (asks approval first)")
+    p.add_argument("session")
+    p.add_argument("title", nargs="*")
+    p.set_defaults(func=cmd_ship_session)
     p = sub.add_parser("send", help="send a message to the always-on agent (a chat session)")
     p.add_argument("text", nargs="+")
     p.add_argument("--session", help="continue this session (default: a new one)")

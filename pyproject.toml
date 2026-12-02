@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-harness"
-version = "0.2.0"
+version = "0.3.0"
 description = "Plan, code, test, review and ship changes with Codex and Claude Code agents, across any repository."
 readme = "README.md"
 requires-python = ">=3.11"

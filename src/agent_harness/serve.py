@@ -32,6 +32,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -97,6 +98,14 @@ class Service:
         self.sessions, self.memory = sessions_for(settings), memory_for(settings)
         self.config = settings.section("serve")
         self.owner = f"{platform.node()}:{os.getpid()}"
+        self.wake = threading.Event()        # set by the web chat so a new message is handled at once
+
+    def reload(self) -> None:
+        """Read the configuration again (after the web setup stored a key or chose a model)."""
+        from .config import load
+
+        self.settings = load(self.root)
+        self.config = self.settings.section("serve")
 
     # --- event sources ---------------------------------------------------------------
 
@@ -139,7 +148,7 @@ class Service:
         kind = events[0].kind
         try:
             handler = {"ci_failed": self.on_ci_failed, "message": self.on_message,
-                       "approval": self.on_approval}.get(kind)
+                       "approval": self.on_approval, "ship": self.on_ship}.get(kind)
             if handler is None:
                 raise ValueError(f"no handler for event kind {kind!r}")
             result = handler(events)
@@ -167,7 +176,7 @@ class Service:
     def run_forever(self, *, poll_seconds: float | None = None, github: bool = True) -> None:
         poll = float(poll_seconds or self.config.get("poll_seconds", 180))
         stop = {"now": False}
-        signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
+        signal.signal(signal.SIGTERM, lambda *_: (stop.update(now=True), self.wake.set()))
         next_poll = 0.0
         self.log(f"ah serve: {self.root} (poll GitHub every {poll:.0f}s; idle makes no model calls)")
         while not stop["now"]:
@@ -178,8 +187,10 @@ class Service:
                 continue
             wake = self.store.next_wake()
             deadline = min(next_poll if github else time.time() + 60, wake if wake else time.time() + 60)
-            # Short naps so `ah send`/`ah approve` (written to the inbox by other processes) are picked up quickly.
-            time.sleep(max(0.5, min(5.0, deadline - time.time())))
+            # Short naps so `ah send`/`ah approve` (written to the inbox by other processes) are picked up quickly;
+            # the web chat in this process wakes the loop at once.
+            self.wake.wait(max(0.5, min(5.0, deadline - time.time())))
+            self.wake.clear()
 
     # --- handlers ----------------------------------------------------------------------
 
@@ -243,6 +254,8 @@ class Service:
                 results.append(self._push(event.session or "", data))
             elif data.get("action") == "tool":
                 results.append(self._resume_chat(event.session or "", data))
+            elif data.get("action") == "ship":
+                results.append(self._open_pr(event.session or "", data))
         return "; ".join(results)
 
     def _push(self, session: str, data: dict[str, Any]) -> str:
@@ -276,12 +289,30 @@ class Service:
             raise ValueError("set [chat] provider and model to use `ah send`")
         return api_provider(self.settings, chat["provider"]), chat["model"]
 
+    def workspace(self, session: str, state: dict[str, Any]) -> Path:
+        """Where a chat session works. By default its own worktree on a ``harness/chat-…`` branch from the
+        base branch, so the user's checkout is never touched and the session can be shipped as a PR;
+        ``[chat] workspace = "checkout"`` works in the repository itself (no shipping)."""
+        if self.settings.section("chat").get("workspace", "worktree") == "checkout":
+            return self.root
+        if state.get("worktree") and Path(state["worktree"]).exists():
+            return Path(state["worktree"])
+        base = self.settings.section("git").get("base", "main")
+        ref = base if subprocess.run(["git", "rev-parse", "--verify", "-q", base], cwd=self.root,
+                                     capture_output=True).returncode == 0 else "HEAD"
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", session)[:60]
+        name = slug if slug.startswith("chat-") else "chat-" + slug
+        worktree, base_sha, branch = gitops.create_worktree(self.settings, name, base_ref=ref)
+        state.update(worktree=str(worktree), branch=branch, base=base_sha)
+        return worktree
+
     def _agent(self, session: str, state: dict[str, Any]) -> tuple[Agent, Context]:
         from .engines import policy
 
         provider, model = self.provider_factory()
-        ctx = Context(root=self.root, policy=policy(self.settings, self.settings.section("chat")), defer=True,
-                      memory=self.memory, approved=set(state.get("approved", [])), denied=set(state.get("denied", [])))
+        ctx = Context(root=self.workspace(session, state), policy=policy(self.settings, self.settings.section("chat")),
+                      defer=True, memory=self.memory, approved=set(state.get("approved", [])),
+                      denied=set(state.get("denied", [])))
         index = self.memory.index_text()
         system = ASSISTANT_SYSTEM.format(root=self.root, rules=self.settings.rules_text(),
                                          memory="\n" + index if index else "")
@@ -293,8 +324,12 @@ class Service:
         agent, ctx = self._agent(session, state)
         messages, _used = compact(messages, agent.provider, agent.model, role="serve", session=session,
                                   limit_tokens=int(self.config.get("compact_at_tokens", 60_000)))
+        # Saved before each tool call, so the web chat shows the work as it happens.
+        agent.on_event = lambda kind, *_args: (self.sessions.save(session, messages, state)
+                                               if kind == "tool_call" else None)
         result = agent.run(messages)
-        state = {"approved": sorted(ctx.approved), "denied": sorted(ctx.denied)}
+        state = {**{k: v for k, v in state.items() if k != "waiting"},
+                 "approved": sorted(ctx.approved), "denied": sorted(ctx.denied)}
         if result.stop == "approval":
             call = result.pending.call
             approval = self.store.request_approval(session, "tool", f"{call.name}: {result.pending.subject[:120]}",
@@ -316,6 +351,7 @@ class Service:
             return "deferred: session waits for an approval"
         text = "\n\n".join(str(event.payload.get("text", "")) for event in events).strip()
         messages.append(Message("user", text))
+        self.sessions.save(session, messages, state)       # the message shows at once, and survives a crash
         return self._continue(session, messages, state)
 
     def _resume_chat(self, session: str, data: dict[str, Any]) -> str:
@@ -325,6 +361,76 @@ class Service:
         state[bucket] = sorted(set(state.get(bucket, [])) | {call_id})
         state.pop("waiting", None)
         return self._continue(session, messages, state)
+
+
+    # --- shipping a chat session as a PR ------------------------------------------------
+
+    def session_diff(self, session: str) -> str:
+        """What a chat session changed against its base: committed and uncommitted (for review)."""
+        _messages, state = self.sessions.load(session)
+        worktree = Path(state.get("worktree") or "")
+        if not state.get("base") or not worktree.exists():
+            return ""
+        diff = gitops.git("diff", state["base"], cwd=worktree, check=False)
+        # New files the agent has not committed yet (the index is left alone).
+        for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree, check=False).splitlines():
+            added = subprocess.run(["git", "diff", "--no-index", "--", "/dev/null", path], cwd=worktree,
+                                   capture_output=True, text=True)
+            diff += ("\n" if diff else "") + added.stdout.strip()
+        return diff
+
+    def on_ship(self, events: list[Event]) -> str:
+        """Commit a chat session's changes and ask one approval to push them and open a PR."""
+        from .pipeline import Run, run_tests, stage_and_commit
+
+        session = events[-1].session or ""
+        title = str(events[-1].payload.get("title") or "").strip()
+        messages, state = self.sessions.load(session)
+        worktree = Path(state.get("worktree") or "")
+        if not state.get("base") or not worktree.exists():
+            self.tell("outcome", f"{session}: nothing to ship", "this session has no worktree of its own",
+                      session=session)
+            return "no worktree"
+        asks = [m.content for m in messages if m.role == "user" and m.content.strip()]
+        title = title or (asks[0].strip().splitlines()[0][:72] if asks else f"Changes from {session}")
+        run = Run.new(self.settings, f"ship-{session}-{time.strftime('%H%M%S')}")
+        refused = stage_and_commit(self.settings, worktree, title, run)
+        if self._git("rev-list", "--count", f"{state['base']}..HEAD", cwd=worktree) == "0":
+            self.tell("outcome", f"{session}: nothing to ship", "no changes against the base branch", session=session)
+            return "no changes"
+        problems = gitops.unsafe_changes(self.settings, worktree, state["base"])
+        if problems:
+            self.tell("outcome", f"{session}: not offered for shipping", "\n".join(problems), session=session)
+            return "unsafe"
+        passed, tests = run_tests(self.settings, worktree, run.dir / "tests.log")
+        stat = self._git("diff", "--stat", f"{state['base']}..HEAD", cwd=worktree)
+        replies = [m.content for m in messages if m.role == "assistant" and m.content.strip()]
+        body = ((replies[-1].strip()[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\nTests: "
+                + ("pass" if passed else "FAIL") + f" ({tests})"
+                + (f"\n\nNot staged: {', '.join(refused)}" if refused else ""))
+        detail = {"worktree": str(worktree), "branch": state["branch"], "base": state["base"], "title": title,
+                  "commit": self._git("rev-parse", "HEAD", cwd=worktree), "run": run.id, "tests_passed": passed,
+                  "body": body, "summary": f"{stat}\n\nTests: {'pass' if passed else 'FAIL'} ({tests})"}
+        approval = self.store.request_approval(session, "ship", f"Open a PR: {title}", detail)
+        return f"asked approval {approval}"
+
+    def _open_pr(self, session: str, data: dict[str, Any]) -> str:
+        from .pipeline import Run
+
+        detail = data["detail"]
+        if not data.get("approved"):
+            self.tell("outcome", f"{session}: PR not opened", data.get("note", "") or "declined; the session can go on",
+                      session=session)
+            return "denied"
+        worktree = Path(detail["worktree"])
+        if not worktree.exists() or self._git("rev-parse", "HEAD", cwd=worktree) != detail["commit"]:
+            self.tell("outcome", f"{session}: changed since you approved; PR not opened", session=session)
+            return "stale"
+        ship.push(self.settings, worktree, detail["branch"])
+        body = Run.new(self.settings, detail["run"]).save("pr-body.md", detail["body"])
+        url = ship.open_pr(self.settings, worktree, detail["branch"], detail["title"], body)
+        self.tell("outcome", f"PR opened: {detail['title']}", url, session=session, ref=url)
+        return url
 
 
 # --- helpers for the CLI and the MCP server ---------------------------------------------
@@ -340,6 +446,11 @@ def parse_duration(text: str) -> float:
 def send(settings: Settings, text: str, session: str | None = None) -> tuple[str, int | None]:
     session = session or f"chat-{uuid.uuid4().hex[:8]}"
     return session, store_for(settings).put("message", {"text": text}, session=session)
+
+
+def request_ship(settings: Settings, session: str, title: str = "") -> int | None:
+    """Ask the service to ship a chat session as a PR (it asks one approval before pushing)."""
+    return store_for(settings).put("ship", {"title": title}, session=session)
 
 
 LAUNCH_AGENT = """<?xml version="1.0" encoding="UTF-8"?>
