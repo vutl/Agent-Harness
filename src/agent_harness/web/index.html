@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Harness</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="icon.svg" alt="" width="22" height="22">
+        <div>
+          <div class="brand-name">Agent Harness</div>
+          <div class="project" id="project">…</div>
+        </div>
+      </div>
+      <button class="primary wide" id="new-chat" type="button">New chat</button>
+      <nav class="nav">
+        <button class="nav-item" id="nav-approvals" type="button">Approvals <span class="count" id="approval-count" hidden>0</span></button>
+        <button class="nav-item" id="nav-activity" type="button">Activity</button>
+        <button class="nav-item" id="nav-setup" type="button">Setup</button>
+      </nav>
+      <div class="section-label">Chats</div>
+      <ul class="sessions" id="sessions"></ul>
+      <div class="meter" id="meter" title="Model usage today (all engines)"></div>
+    </aside>
+
+    <main class="main">
+      <section class="view" id="view-chat">
+        <header class="chat-header">
+          <div>
+            <h1 id="chat-title">New chat</h1>
+            <div class="sub" id="chat-sub">Ask for a change; it is made in its own worktree and shipped as a PR only after you approve.</div>
+          </div>
+          <div class="actions">
+            <button type="button" id="show-diff" disabled>Changes</button>
+            <button type="button" class="primary" id="ship" disabled>Ship as PR</button>
+          </div>
+        </header>
+        <div class="messages" id="messages" aria-live="polite"></div>
+        <form class="composer" id="composer">
+          <textarea id="input" rows="3" placeholder="Message the agent (Enter to send, Shift+Enter for a new line)"></textarea>
+          <button class="primary" type="submit" id="send">Send</button>
+        </form>
+      </section>
+
+      <section class="view" id="view-approvals" hidden>
+        <header class="page-header"><h1>Approvals</h1><div class="sub">Nothing is pushed and no asked-for tool runs until you answer here.</div></header>
+        <div class="cards" id="approvals"></div>
+      </section>
+
+      <section class="view" id="view-activity" hidden>
+        <header class="page-header"><h1>Activity</h1><div class="sub">Outcomes, replies and errors from the service.</div></header>
+        <ul class="activity" id="activity"></ul>
+      </section>
+
+      <section class="view" id="view-setup" hidden>
+        <header class="page-header"><h1>Setup</h1><div class="sub">An API key is all the web chat needs. It is checked with the provider, then stored on this machine only (keys.env, readable by you alone).</div></header>
+        <form class="setup" id="setup-form">
+          <label>Provider
+            <select id="setup-provider">
+              <option value="anthropic">Anthropic</option>
+              <option value="openai">OpenAI</option>
+              <option value="google">Google</option>
+            </select>
+          </label>
+          <label>API key
+            <input type="password" id="setup-key" autocomplete="off" placeholder="paste the key (leave empty if it is already set)">
+          </label>
+          <label>Model <span class="hint">(optional; the provider's current default is chosen otherwise)</span>
+            <input type="text" id="setup-model" autocomplete="off" list="setup-models">
+            <datalist id="setup-models"></datalist>
+          </label>
+          <button class="primary" type="submit">Save</button>
+          <div class="status" id="setup-status"></div>
+        </form>
+        <div class="providers" id="providers"></div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="diff-dialog">
+    <div class="dialog-head"><strong id="diff-title">Changes</strong><button type="button" id="diff-close">Close</button></div>
+    <pre class="diff" id="diff-body"></pre>
+  </dialog>
+  <div class="toast" id="toast" hidden></div>
+  <div class="gate" id="gate" hidden>
+    <div class="gate-card">
+      <h1>Open the link from the service</h1>
+      <p>Start the service with <code>ah serve --web</code> in your repository and open the URL it prints (it carries an access token). <code>ah web</code> prints it again.</p>
+    </div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

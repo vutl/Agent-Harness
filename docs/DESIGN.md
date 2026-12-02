@@ -165,7 +165,8 @@ timer merges duplicates and drops stale notes.
   - pipeline runs;
   - cost and cache meter;
   - API-key setup.
-  It is built with Vite/React and ships prebuilt inside the `[ui]` extra, so users need no Node.
+  It is plain HTML and JavaScript served by the standard library (`agent_harness/web/`), so it
+  ships in the package itself and users need no Node.
 - **MCP server** (`ah mcp`). Exposes `harness_do`, `harness_status`, `harness_review`,
   `harness_research` and `harness_approve`, so any MCP client can drive the harness.
 - **Claude Code plugin.** A plugin manifest in this repo bundling:
@@ -245,9 +246,13 @@ is not rewritten for the sake of it.
 
 ## 13. Phases
 
-Status (2026-12-02): phase 1 done; phase 2 built (`ah serve`, `core.events`, `core.memory`,
-`core.session`, deferred approvals), with the end-to-end CI-fix test on a local remote; a live GitHub run
-is pending.
+Status (2026-12-03): phases 1 and 2 done (phase 2's live GitHub run: a failing PR in a private
+sandbox repository was fixed and pushed after one approval, and its CI passed). Phase 3 built:
+`ah serve --web` serves the web chat; chat sessions work in their own worktrees and ship as a PR
+after one approval; the API-key setup stores keys in `keys.env` (mode 600). The page is plain
+HTML/JS served by the standard library instead of a Vite/React build, so the package keeps zero
+dependencies and needs no Node; a live run chatted, reviewed the diff and queued the PR approval in
+a browser (the approval itself is the user's).
 
 | Phase | Delivers | Done when |
 |---|---|---|

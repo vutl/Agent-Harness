@@ -6,6 +6,7 @@ one approval, and an idle service makes no model calls.
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -184,3 +185,89 @@ def test_durations_and_launch_agent(settings):
         serve.parse_duration("soon")
     path, plist = serve.launch_agent(settings)
     assert path.endswith(".plist") and "<string>serve</string>" in plist and str(settings.root) in plist
+
+
+class Editor:
+    """A provider whose agent writes a file, then answers."""
+
+    def __init__(self, path="feature.txt", text="new behaviour\n"):
+        self.turn, self.path, self.text = 0, path, text
+
+    def complete(self, *, model, system, messages, tools, max_tokens, role=None, session=None):
+        self.turn += 1
+        if self.turn == 1:
+            return Reply("adding it", [ToolCall("w1", "write", {"path": self.path, "content": self.text})], Usage(),
+                         "tool_use", "m")
+        return Reply("Added feature.txt with the new behaviour.", [], Usage(), "end", "m")
+
+
+@pytest.fixture
+def chat_service(settings, remote, monkeypatch):
+    fake = FakeGh(remote)
+    created = []
+
+    def gh(*args, cwd=None, check=True, timeout=600):
+        if args[:2] == ("pr", "create"):
+            created.append(args)
+            return subprocess.CompletedProcess(args, 0, "https://github.com/o/r/pull/9\n", "")
+        if args[:2] == ("pr", "list"):
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return fake(*args, cwd=cwd, check=check, timeout=timeout)
+    monkeypatch.setattr(ship, "gh", gh)
+    settings.data["chat"] = {"permissions": {"write": "allow"}}
+    provider = Editor()
+    svc = serve.Service(settings, provider_factory=lambda: (provider, "m"), desktop=None, log=lambda _: None,
+                        gh=lambda *a, **k: subprocess.CompletedProcess(a, 0, "[]", ""))
+    svc.created = created
+    return svc
+
+
+def test_chat_works_in_its_own_worktree_and_ships_a_pr_after_one_approval(chat_service, remote, repo):
+    svc = chat_service
+    serve.send(svc.settings, "add the new behaviour", "web-1")
+    while svc.tick():
+        pass
+    assert not (repo / "feature.txt").exists()                    # the user's checkout is untouched
+    _messages, state = svc.sessions.load("web-1")
+    worktree = Path(state["worktree"])
+    assert (worktree / "feature.txt").read_text() == "new behaviour\n"
+    assert "+new behaviour" in svc.session_diff("web-1")
+    serve.request_ship(svc.settings, "web-1")
+    svc.tick()
+    [approval] = svc.store.approvals()
+    assert approval["action"] == "ship" and approval["title"] == "Open a PR: add the new behaviour"
+    assert "feature.txt" in approval["detail"]["summary"]
+    assert git(remote, "branch", "--list", state["branch"]) == ""   # nothing pushed before the approval
+    svc.store.decide(approval["id"], True)
+    svc.tick()
+    assert git(remote, "show", f"{state['branch']}:feature.txt") == "new behaviour"
+    assert svc.created and svc.created[0][svc.created[0].index("--title") + 1] == "add the new behaviour"
+    assert any(n["title"].startswith("PR opened") and "pull/9" in n["body"] for n in svc.store.notifications())
+
+
+def test_declined_ship_keeps_the_session_and_pushes_nothing(chat_service, remote):
+    svc = chat_service
+    serve.send(svc.settings, "add the new behaviour", "web-2")
+    while svc.tick():
+        pass
+    serve.request_ship(svc.settings, "web-2", "My title")
+    svc.tick()
+    approval = svc.store.approvals()[0]
+    svc.store.decide(approval["id"], False, "not yet")
+    svc.tick()
+    _messages, state = svc.sessions.load("web-2")
+    assert Path(state["worktree"]).exists() and not svc.created
+    assert git(remote, "branch", "--list", state["branch"]) == ""
+
+
+def test_nothing_to_ship_says_so(chat_service):
+    svc = chat_service
+    svc.provider_factory = lambda: (Scripted(), "m")
+    svc.settings.data["chat"]["permissions"]["bash(echo approved*)"] = "allow"
+    serve.send(svc.settings, "just look around", "web-3")
+    while svc.tick():
+        pass
+    serve.request_ship(svc.settings, "web-3")
+    svc.tick()
+    assert not svc.store.approvals()
+    assert any("nothing to ship" in n["title"] for n in svc.store.notifications())
