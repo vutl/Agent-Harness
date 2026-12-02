@@ -64,6 +64,15 @@ TOOLS: list[dict[str, Any]] = [
                                                 "Returns a run id.",
      "inputSchema": {"type": "object", "properties": {"repo": _REPO, "question": {"type": "string"}},
                      "required": ["question"]}},
+    {"name": "harness_notifications",
+     "description": "What the always-on service (ah serve) wants the user to see: approvals waiting (with the "
+                    "command the user runs to answer) and outcomes such as CI fixes and chat replies.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "all": {"type": "boolean"}}}},
+    {"name": "harness_send",
+     "description": "Queue a message for the always-on agent (ah serve) in a chat session; the reply arrives in "
+                    "harness_notifications. Approvals are answered by the user with `ah approve`, never by you.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "text": {"type": "string"},
+                                                      "session": {"type": "string"}}, "required": ["text"]}},
     {"name": "harness_cancel", "description": "Stop a running background job.",
      "inputSchema": {"type": "object", "properties": {"repo": _REPO, "run_id": {"type": "string"}},
                      "required": ["run_id"]}},
@@ -159,6 +168,13 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
         return listing + ("\n\nrunning jobs: " + ", ".join(f"{j['id']} ({j['kind']})" for j in busy) if busy else "")
     if name == "harness_run":
         return _run_report(settings, str(arguments["run_id"]))
+    if name == "harness_notifications":
+        return _cli(settings, "notifications", *(["--all"] if arguments.get("all") else []))
+    if name == "harness_send":
+        from . import serve
+
+        session, event = serve.send(settings, str(arguments["text"]), arguments.get("session"))
+        return f"queued in session {session}" + ("" if event else " (duplicate)") + "; ah serve must be running"
     if name == "harness_cancel":
         return "cancelled" if jobs.cancel(settings, str(arguments["run_id"])) else "not running"
     if name == "harness_do":

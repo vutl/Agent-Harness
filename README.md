@@ -55,7 +55,8 @@ The server uses your installed `ah`. Without one, it runs from GitHub with `uvx`
 **Any MCP client:** run `ah mcp` (stdio). Its tools:
 - `harness_do`, `harness_review` and `harness_research` start background runs and return a run id;
 - `harness_run`, `harness_runs`, `harness_status` and `harness_usage` report on them;
-- `harness_cancel` stops a run.
+- `harness_cancel` stops a run;
+- `harness_notifications` and `harness_send` talk to the always-on service (approvals stay with you).
 
 Only one run per project at a time (`[mcp] max_jobs`). Shipping and merging stay on the CLI.
 
@@ -122,6 +123,32 @@ ah chat                                               # interactive
 - **Caching.** Prompts keep a cache-stable prefix: Anthropic cache breakpoints, and
   `prompt_cache_key` on OpenAI.
 - **Accounting.** Every call goes to the usage ledger.
+
+## Always-on service
+
+`ah serve` keeps an agent on call for a repository. It sleeps until something happens and makes no
+model calls while idle.
+
+```bash
+ah serve                        # in the repository; ah serve --install keeps it running (macOS LaunchAgent)
+ah notifications                # approvals waiting for you, and outcomes
+ah approve 3f9a1c2e             # or: ah deny 3f9a1c2e --note "why"
+ah send "why is the nightly job slow?" --session perf    # a chat session; the reply shows up in notifications
+ah timer add deps --every 1d --message "check for outdated dependencies and summarise"
+ah memory list                  # what the agent keeps between sessions (.agent-harness/memory)
+```
+
+- **CI fixes.** It polls GitHub with `gh` (no public endpoint). When checks fail on one of your PRs,
+  it checks out the PR head in a worktree, lets the fixer role (`[serve] fixer`, default `executor`)
+  fix it, runs the tests and commits safely. Then it asks once: approve, and the fix is pushed on
+  top of the PR (never forced; if someone pushed meanwhile, it stops).
+- **Chat sessions.** `ah send` runs the harness's own agent with project memory. A tool call that
+  needs approval pauses the session; your answer resumes it. Long sessions are compacted.
+- **Quiet by default.** The outbox holds outcomes and questions, not progress. On macOS they also
+  appear in the notification centre (`[serve] notify = "none"` turns that off).
+
+Settings: `[serve] poll_seconds` (180), `pr_authors` (`["@me"]`), `fixer`, `tools` (`assistant`),
+`max_turns`, `compact_at_tokens`.
 
 ## Configuration
 

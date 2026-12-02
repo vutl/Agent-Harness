@@ -24,6 +24,8 @@ def test_handshake_and_tool_list():
     names = {tool["name"] for tool in mcp.handle(rpc("tools/list"))["result"]["tools"]}
     assert {"harness_do", "harness_run", "harness_usage"} <= names
     assert not names & {"harness_ship", "harness_merge"}
+    # The always-on service is reachable, but approvals stay with the user (ah approve), never another agent.
+    assert {"harness_notifications", "harness_send"} <= names and not {n for n in names if "approve" in n}
     assert mcp.handle(rpc("nope"))["error"]["code"] == -32601
     assert mcp.handle(rpc("tools/call", {"name": "harness_ship"}))["error"]["code"] == -32602
 

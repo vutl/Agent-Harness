@@ -540,6 +540,142 @@ def cmd_mcp(args: argparse.Namespace, settings: Settings) -> int:
 
 # --- parser ------------------------------------------------------------------------
 
+def _ago(stamp: float) -> str:
+    seconds = max(0, time.time() - stamp)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{seconds / size:.0f}{unit} ago"
+    return "just now"
+
+
+def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
+    from . import serve
+
+    if settings.root is None:
+        sys.exit("ah serve: run it inside a git repository")
+    if args.install:
+        path, plist = serve.launch_agent(settings)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(plist, encoding="utf-8")
+        subprocess.run(["launchctl", "unload", path], capture_output=True, check=False)
+        subprocess.run(["launchctl", "load", path], check=False)
+        print(f"installed {path}; logs in {settings.state_dir / 'serve.log'} (remove: launchctl unload {path})")
+        return 0
+    service = serve.Service(settings)
+    if args.once:
+        found = service.poll_github() if not args.no_github else 0
+        handled = 0
+        while service.tick():
+            handled += 1
+        print(f"{found} new GitHub event(s); {handled} batch(es) handled")
+        return 0
+    service.run_forever(poll_seconds=args.poll, github=not args.no_github)
+    return 0
+
+
+def cmd_send(args: argparse.Namespace, settings: Settings) -> int:
+    from . import serve
+
+    session, event = serve.send(settings, " ".join(args.text), args.session)
+    print(f"queued for session {session}" + ("" if event else " (duplicate ignored)") +
+          "; `ah serve` handles it, `ah notifications` shows the reply")
+    return 0
+
+
+def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
+    from . import serve
+
+    store = serve.store_for(settings)
+    approval = store.approval(args.id)
+    if approval is None:
+        sys.exit(f"no approval {args.id!r}; pending: " + (", ".join(a["id"] for a in store.approvals()) or "none"))
+    if not store.decide(args.id, args.func_name == "approve", args.note or ""):
+        sys.exit(f"approval {args.id} was already answered ({approval['status']})")
+    print(f"{'approved' if args.func_name == 'approve' else 'denied'}: {approval['title']} (ah serve continues)")
+    return 0
+
+
+def cmd_notifications(args: argparse.Namespace, settings: Settings) -> int:
+    from . import serve
+
+    store = serve.store_for(settings)
+    pending = store.approvals()
+    if pending:
+        print("Waiting for you:")
+        for approval in pending:
+            print(f"  [{approval['id']}] {approval['title']} ({_ago(approval['created'])})")
+            summary = approval["detail"].get("summary", "")
+            for line in summary.strip().splitlines()[:8]:
+                print(f"      {line}")
+            print(f"      ah approve {approval['id']}   ·   ah deny {approval['id']}")
+        print()
+    notes = store.notifications(unseen=not args.all, limit=args.limit, mark_seen=True)
+    for note in notes:
+        if note["kind"] == "approval":
+            continue
+        print(f"- {note['title']} ({_ago(note['created'])})")
+        if note["body"]:
+            print("  " + note["body"].strip().replace("\n", "\n  ")[:3000])
+    if not pending and not notes:
+        print("nothing new" + ("" if args.all else " (--all shows earlier ones)"))
+    return 0
+
+
+def cmd_inbox(args: argparse.Namespace, settings: Settings) -> int:
+    from . import serve
+
+    for event in serve.store_for(settings).events(limit=args.limit):
+        payload = json.dumps(event["payload"], ensure_ascii=False)[:100]
+        print(f"{event['id']:>5} {event['status']:<8} {event['kind']:<10} {event['session'] or '-':<22} "
+              f"{_ago(event['created']):>9}  {payload}")
+    return 0
+
+
+def cmd_timer(args: argparse.Namespace, settings: Settings) -> int:
+    from datetime import datetime
+
+    from . import serve
+
+    store = serve.store_for(settings)
+    if args.action == "list":
+        for timer in store.timers():
+            when = datetime.fromtimestamp(timer["next_due"]).strftime("%Y-%m-%d %H:%M")
+            repeat = f"every {timer['every']:.0f}s" if timer["kind"] == "every" else "once"
+            payload = json.dumps(timer["payload"], ensure_ascii=False)[:80]
+            print(f"{timer['name']:<20} {repeat:<14} next {when}  {payload}")
+        return 0
+    if args.action == "rm":
+        return 0 if store.cancel_timer(args.name) else (print(f"no timer {args.name!r}") or 1)
+    if not args.message or not (args.every or args.at or args.after):
+        sys.exit("ah timer add NAME --message TEXT (--every 1d | --after 30m | --at 'YYYY-MM-DD HH:MM')")
+    payload = {"text": args.message}
+    session = args.session or f"timer-{args.name}"
+    if args.every:
+        store.schedule(args.name, "message", payload, every=serve.parse_duration(args.every), session=session)
+    else:
+        at = (time.time() + serve.parse_duration(args.after)) if args.after else \
+            datetime.strptime(args.at, "%Y-%m-%d %H:%M").timestamp()
+        store.schedule(args.name, "message", payload, at=at, session=session)
+    print(f"timer {args.name} saved (session {session})")
+    return 0
+
+
+def cmd_memory(args: argparse.Namespace, settings: Settings) -> int:
+    from . import serve
+
+    memory = serve.memory_for(settings)
+    if args.action == "list":
+        print(memory.index_text() or "no notes yet")
+    elif args.action == "show":
+        print(memory.read(args.name))
+    elif args.action == "add":
+        memory.write(args.name, args.description, args.text)
+        print(f"saved {args.name}")
+    elif args.action == "forget":
+        print("forgotten" if memory.forget(args.name) else f"no note {args.name!r}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ah", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -639,6 +775,43 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("mcp", help="serve the harness as an MCP server on stdio (for Claude Code, Codex, ...)")
     p.set_defaults(func=cmd_mcp)
 
+    p = sub.add_parser("serve", help="always-on service: GitHub CI fixes, chat sessions, timers, approvals")
+    p.add_argument("--poll", type=float, help="seconds between GitHub polls (default [serve] poll_seconds or 180)")
+    p.add_argument("--once", action="store_true", help="poll once, handle what is due, exit")
+    p.add_argument("--no-github", action="store_true", help="do not poll GitHub")
+    p.add_argument("--install", action="store_true", help="macOS: keep it running with a LaunchAgent")
+    p.set_defaults(func=cmd_serve)
+    p = sub.add_parser("send", help="send a message to the always-on agent (a chat session)")
+    p.add_argument("text", nargs="+")
+    p.add_argument("--session", help="continue this session (default: a new one)")
+    p.set_defaults(func=cmd_send)
+    for name, what in (("approve", "approve"), ("deny", "deny")):
+        p = sub.add_parser(name, help=f"{what} a pending request from ah serve")
+        p.add_argument("id")
+        p.add_argument("--note", help="a note for the agent")
+        p.set_defaults(func=cmd_decide, func_name=name)
+    p = sub.add_parser("notifications", help="approvals waiting for you and outcomes from ah serve")
+    p.add_argument("--all", action="store_true", help="include ones already shown")
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_notifications)
+    p = sub.add_parser("inbox", help="recent events of the always-on service")
+    p.add_argument("--limit", type=int, default=30)
+    p.set_defaults(func=cmd_inbox)
+    p = sub.add_parser("timer", help="scheduled messages for the always-on agent")
+    p.add_argument("action", choices=["add", "list", "rm"])
+    p.add_argument("name", nargs="?", default="")
+    p.add_argument("--message")
+    p.add_argument("--every", help="repeat: 30m, 6h, 1d")
+    p.add_argument("--after", help="once, after: 30m, 2h")
+    p.add_argument("--at", help="once, at 'YYYY-MM-DD HH:MM'")
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_timer)
+    p = sub.add_parser("memory", help="project memory notes (.agent-harness/memory)")
+    p.add_argument("action", choices=["list", "show", "add", "forget"])
+    p.add_argument("name", nargs="?", default="")
+    p.add_argument("description", nargs="?", default="")
+    p.add_argument("text", nargs="?", default="")
+    p.set_defaults(func=cmd_memory)
     p = sub.add_parser("skills", help="install the head-agent skill")
     p.add_argument("action", choices=["install"])
     p.add_argument("--project", action="store_true", help="into this repository instead of your user folders")

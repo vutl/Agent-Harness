@@ -245,6 +245,10 @@ is not rewritten for the sake of it.
 
 ## 13. Phases
 
+Status (2026-12-02): phase 1 done; phase 2 built (`ah serve`, `core.events`, `core.memory`,
+`core.session`, deferred approvals), with the end-to-end CI-fix test on a local remote; a live GitHub run
+is pending.
+
 | Phase | Delivers | Done when |
 |---|---|---|
 | **1. Core + setup + plugins** | providers (Anthropic, OpenAI, Google, compatible), agent loop with tools, permissions and budgets; `ah chat`; `ah init` wizard; `ah mcp`; Claude Code plugin manifest; usage ledger, `ah usage` and budgets | `ah chat` edits a file through each provider in a test repo; cache-prefix tests pass; the plugin installs in Claude Code; the MCP server drives `ah do` from Codex; `ah usage` shows calls from every engine with cache hit rate |
