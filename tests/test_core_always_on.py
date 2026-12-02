@@ -90,6 +90,9 @@ def test_memory_index_is_sorted_and_bounded(tmp_path):
     with pytest.raises(MemoryError):
         memory.write("huge", "x", "y" * 5000)
     assert memory.forget("use-uv") and "use-uv" not in memory.entries()
+    assert (tmp_path / "memory" / ".gitignore").read_text().strip().endswith("*")     # local unless shared
+    Memory(tmp_path / "team", shared=True).write("x", "d", "t")
+    assert not (tmp_path / "team" / ".gitignore").exists()
     memory.progress("fix ci #7", "tests pass locally")
     assert memory.progress("fix ci #7") == "tests pass locally"
 
