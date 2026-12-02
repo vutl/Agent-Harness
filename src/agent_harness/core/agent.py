@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .providers import Message, Provider, Reply, ToolCall, Usage
-from .tools import Context, describe, run_tool
+from .tools import ApprovalNeeded, Context, describe, run_tool
 
 CODING_SYSTEM = """You are a careful coding agent working in {root}.
 - Read the relevant code before changing it; prefer the smallest correct change.
@@ -31,7 +31,8 @@ class Result:
     messages: list[Message]
     usage: Usage
     turns: int
-    stop: str                          # "done", "max_turns", "max_tokens"
+    stop: str                          # "done", "max_turns", "max_tokens", "approval"
+    pending: ApprovalNeeded | None = None   # stop == "approval": the call waiting for the user
 
 
 @dataclass
@@ -52,9 +53,17 @@ class Agent:
             self.on_event(kind, *args)
 
     def run(self, messages: list[Message]) -> Result:
-        """Continue the conversation in ``messages`` (mutated in place) until the model stops calling tools."""
+        """Continue the conversation in ``messages`` (mutated in place) until the model stops calling tools.
+
+        A deferred run (``ctx.defer``) stops with ``stop="approval"`` at the first ``ask`` call: the
+        caller saves ``messages`` and calls ``run`` again with the answer in ``ctx.approved`` or
+        ``ctx.denied``; the unanswered calls of that turn then run before the next model turn."""
         usage, turns, text = Usage(), 0, ""
         specs = describe(self.tools)
+        try:
+            self._answer_open_calls(messages)
+        except ApprovalNeeded as pending:
+            return Result(text, messages, usage, turns, "approval", pending)
         while True:
             if turns >= self.budget.max_turns:
                 return Result(text, messages, usage, turns, "max_turns")
@@ -68,13 +77,25 @@ class Agent:
             messages.append(Message("assistant", reply.text, tool_calls=list(reply.tool_calls)))
             if not reply.tool_calls:
                 return Result(text, messages, usage, turns, "done")
-            for call in reply.tool_calls:
-                output, is_error = self._call(call)
-                messages.append(Message("tool", output, tool_call_id=call.id, tool_name=call.name,
-                                        is_error=is_error))
+            try:
+                self._answer_open_calls(messages)
+            except ApprovalNeeded as pending:
+                return Result(text, messages, usage, turns, "approval", pending)
             spent = (usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens + usage.output_tokens)
             if self.budget.max_tokens and spent >= self.budget.max_tokens:
                 return Result(text, messages, usage, turns, "max_tokens")
+
+    def _answer_open_calls(self, messages: list[Message]) -> None:
+        """Run the last assistant turn's tool calls that have no result yet, in order."""
+        last = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "assistant"), None)
+        if last is None or not messages[last].tool_calls:
+            return
+        answered = {m.tool_call_id for m in messages[last + 1:] if m.role == "tool"}
+        for call in messages[last].tool_calls:
+            if call.id in answered:
+                continue
+            output, is_error = self._call(call)
+            messages.append(Message("tool", output, tool_call_id=call.id, tool_name=call.name, is_error=is_error))
 
     def _call(self, call: ToolCall) -> tuple[str, bool]:
         self._emit("tool_call", call)
