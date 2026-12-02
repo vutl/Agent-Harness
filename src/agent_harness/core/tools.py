@@ -34,6 +34,7 @@ SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH", re.IGNOREC
 
 DEFAULT_POLICY = {
     "read": "allow", "glob": "allow", "grep": "allow", "edit": "allow", "write": "allow",
+    "memory_read": "allow", "memory_write": "allow",
     "bash": "ask",
     **{f"bash({prefix}*)": "allow" for prefix in (
         "git status", "git diff", "git log", "git show", "git branch", "ls", "pwd", "cat ", "head ", "tail ", "wc ",
@@ -50,12 +51,26 @@ class ToolError(Exception):
     """A tool failure the model should see and recover from."""
 
 
+class ApprovalNeeded(Exception):
+    """An ``ask`` call in a deferred run: the session is saved and the run ends until the user answers."""
+
+    def __init__(self, call: ToolCall, subject: str):
+        super().__init__(f"{call.name} {subject}")
+        self.call, self.subject = call, subject
+
+
 @dataclass
 class Context:
     root: Path
     policy: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_POLICY))
     approve: Approver | None = None          # None: "ask" decisions are refused (unattended runs)
     bash_timeout: int = 120
+    # Always-on runs: an "ask" call raises ApprovalNeeded instead of being refused. The answer
+    # comes back as call ids in ``approved`` / ``denied`` when the session resumes.
+    defer: bool = False
+    approved: set[str] = field(default_factory=set)
+    denied: set[str] = field(default_factory=set)
+    memory: Any = None                        # core.memory.Memory for the memory tools
 
     def path(self, value: str) -> Path:
         candidate = Path(value).expanduser()
@@ -193,6 +208,27 @@ def tool_bash(ctx: Context, command: str, timeout: int | None = None) -> str:
 
 
 _PATH = {"type": "string", "description": "path relative to the working directory"}
+def _memory(ctx: Context):
+    if ctx.memory is None:
+        raise ToolError("no project memory in this session")
+    return ctx.memory
+
+
+def tool_memory_read(ctx: Context, name: str) -> str:
+    try:
+        return _memory(ctx).read(name)
+    except ValueError as error:
+        raise ToolError(str(error)) from None
+
+
+def tool_memory_write(ctx: Context, name: str, description: str, text: str) -> str:
+    try:
+        _memory(ctx).write(name, description, text)
+    except ValueError as error:
+        raise ToolError(str(error)) from None
+    return f"saved note {name!r}"
+
+
 BUILTINS: dict[str, tuple[ToolSpec, Callable[..., str]]] = {
     "read": (ToolSpec("read", "Read a text file with line numbers.", {
         "type": "object", "properties": {"path": _PATH, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
@@ -214,7 +250,17 @@ BUILTINS: dict[str, tuple[ToolSpec, Callable[..., str]]] = {
         "type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}},
         "required": ["command"]}), tool_bash),
 }
-TOOL_SETS = {"read": ["read", "glob", "grep"], "edit": ["read", "glob", "grep", "edit", "write", "bash"]}
+BUILTINS["memory_read"] = (ToolSpec("memory_read", "Read a project memory note listed in the memory index.", {
+    "type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}), tool_memory_read)
+BUILTINS["memory_write"] = (ToolSpec(
+    "memory_write", "Save one durable fact for later sessions (a decision, user preference or gotcha; not code or "
+    "history, which can be looked up). Same name replaces the note.", {
+        "type": "object", "properties": {"name": {"type": "string", "description": "lowercase-dashed id"},
+                                         "description": {"type": "string", "description": "one line for the index"},
+                                         "text": {"type": "string"}},
+        "required": ["name", "description", "text"]}), tool_memory_write)
+TOOL_SETS = {"read": ["read", "glob", "grep"], "edit": ["read", "glob", "grep", "edit", "write", "bash"],
+             "assistant": ["read", "glob", "grep", "edit", "write", "bash", "memory_read", "memory_write"]}
 
 
 def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, Callable[..., str]]]
@@ -225,8 +271,13 @@ def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, 
     decision = decide(ctx.policy, call)
     if decision == "deny":
         return f"denied by policy: {call.name} {subject(call)}", True
-    if decision == "ask" and not (ctx.approve and ctx.approve(call, subject(call))):
-        return f"not approved: {call.name} {subject(call)} (ask the user or choose another way)", True
+    if call.id in ctx.denied:
+        return f"the user declined: {call.name} {subject(call)} (choose another way or ask why)", True
+    if decision == "ask" and call.id not in ctx.approved:
+        if ctx.defer:
+            raise ApprovalNeeded(call, subject(call))
+        if not (ctx.approve and ctx.approve(call, subject(call))):
+            return f"not approved: {call.name} {subject(call)} (ask the user or choose another way)", True
     _spec, handler = available[call.name]
     try:
         return handler(ctx, **call.arguments), False
