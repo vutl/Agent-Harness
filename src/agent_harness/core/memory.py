@@ -25,8 +25,17 @@ class MemoryError(ValueError):
 
 
 class Memory:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, shared: bool = False) -> None:
+        """``shared``: the project commits its memory; otherwise the folder ignores itself in git."""
         self.root = Path(root)
+        self.shared = shared
+
+    def _ensure_root(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        ignore = self.root / ".gitignore"
+        if not self.shared and not ignore.exists():
+            ignore.write_text("# agent-harness memory stays local; set [memory] commit = true to share it\n*\n",
+                              encoding="utf-8")
 
     @property
     def index_path(self) -> Path:
@@ -49,7 +58,7 @@ class Memory:
         return found
 
     def _write_index(self, entries: dict[str, str]) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
+        self._ensure_root()
         lines = [f"- {name} — {description}" for name, description in sorted(entries.items())]
         self.index_path.write_text("# Memory index\n\n" + "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
@@ -77,6 +86,7 @@ class Memory:
         if name not in entries and len(entries) >= MAX_INDEX_LINES:
             raise MemoryError("memory is full; merge or forget notes first")
         path = self._note(name)
+        self._ensure_root()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(text).strip() + "\n", encoding="utf-8")
         entries[name] = description
@@ -96,6 +106,7 @@ class Memory:
         path = self.root / "progress" / f"{re.sub(r'[^A-Za-z0-9._-]+', '-', task)[:80]}.md"
         if text is None:
             return path.read_text(encoding="utf-8") if path.exists() else ""
+        self._ensure_root()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         return text

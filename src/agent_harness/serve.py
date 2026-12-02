@@ -64,7 +64,8 @@ def store_for(settings: Settings) -> EventStore:
 
 
 def memory_for(settings: Settings) -> Memory:
-    return Memory((settings.root or Path.cwd()) / ".agent-harness" / "memory")
+    return Memory((settings.root or Path.cwd()) / ".agent-harness" / "memory",
+                  shared=bool(settings.section("memory").get("commit", False)))
 
 
 def sessions_for(settings: Settings) -> SessionStore:
