@@ -17,4 +17,4 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: git config --global user.email ci@example.com && git config --global user.name CI
       - run: uv run --with pytest python -m pytest -q
-      - run: uv run --with ruff ruff check src tests
+      - run: uv run --with ruff ruff check src tests examples
