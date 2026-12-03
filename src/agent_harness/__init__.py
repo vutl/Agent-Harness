@@ -1,3 +1,3 @@
 """Agent harness: route planning, coding, review and shipping to Codex and Claude Code agents."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

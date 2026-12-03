@@ -32,9 +32,7 @@ import shlex
 import signal
 import subprocess
 import sys
-import threading
 import time
-import traceback
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -48,6 +46,7 @@ from .core.memory import Memory
 from .core.providers import Message
 from .core.session import SessionStore, compact
 from .core.tools import Context, tool_set
+from .core.worker import Worker
 
 FAILED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR", "ACTION_REQUIRED"}
 PENDING = {"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"}
@@ -98,7 +97,8 @@ class Service:
         self.sessions, self.memory = sessions_for(settings), memory_for(settings)
         self.config = settings.section("serve")
         self.owner = f"{platform.node()}:{os.getpid()}"
-        self.wake = threading.Event()        # set by the web chat so a new message is handled at once
+        self.worker = Worker(self.store, self.handlers, owner=self.owner, log=self.log)
+        self.wake = self.worker.wake         # set by the web chat so a new message is handled at once
 
     def reload(self) -> None:
         """Read the configuration again (after the web setup stored a key or chose a model)."""
@@ -139,27 +139,16 @@ class Service:
 
     # --- the worker ------------------------------------------------------------------
 
+    def handlers(self) -> dict[str, Callable[[list[Event]], str]]:
+        return {"ci_failed": self.on_ci_failed, "message": self.on_message,
+                "approval": self.on_approval, "ship": self.on_ship}
+
     def tick(self) -> bool:
         """Fire due timers and handle one batch of events. True if anything was handled."""
-        self.store.fire_due()
-        events = self.store.claim(self.owner)
-        if not events:
-            return False
-        kind = events[0].kind
-        try:
-            handler = {"ci_failed": self.on_ci_failed, "message": self.on_message,
-                       "approval": self.on_approval, "ship": self.on_ship}.get(kind)
-            if handler is None:
-                raise ValueError(f"no handler for event kind {kind!r}")
-            result = handler(events)
-            self.store.finish(events, result or "")
-        except Exception as error:  # noqa: BLE001 (one bad event must not stop the service)
-            self.log(f"{kind} failed: {error}")
-            self.store.fail(events, f"{type(error).__name__}: {error}\n{traceback.format_exc()[-2000:]}")
-            if events[0].attempts >= 3:
-                self.tell("error", f"{kind} gave up", f"{type(error).__name__}: {error}", session=events[0].session)
-        self.deliver()
-        return True
+        handled = self.worker.tick()
+        if handled:
+            self.deliver()
+        return handled
 
     def tell(self, kind: str, title: str, body: str = "", *, session: str | None = None,
              ref: str | None = None) -> None:

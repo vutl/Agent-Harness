@@ -173,6 +173,24 @@ The page is part of the package (plain HTML and JavaScript, no Node needed). Fro
 It listens on 127.0.0.1 only, every API request needs the token, and requests for another host
 name are refused.
 
+## Use as a library
+
+Applications import `agent_harness.core`: providers with usage accounting, the agent loop with
+permissioned tools, sessions, memory, and the always-on pieces (inbox, timers, outbox, approvals,
+and a `Worker` that runs handlers for due events). No dependencies beyond the standard library.
+
+```python
+from agent_harness.core import EventStore, Worker
+
+store = EventStore("data/events.db")
+store.schedule("weekly-digest", "digest", {"topic": "graph neural networks"}, every=7 * 86400)
+Worker(store, {"digest": lambda events: start_digest(events[-1].payload["topic"])}).run(stop)
+```
+
+The stable API, with examples and the compatibility promise, is in
+[docs/LIBRARY.md](docs/LIBRARY.md); a runnable example is
+[examples/scheduled_task.py](examples/scheduled_task.py).
+
 ## Configuration
 
 Three layers, later wins (tables merge key by key, lists replace):

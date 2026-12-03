@@ -173,21 +173,34 @@ class EventStore:
     # --- timers --------------------------------------------------------------------
 
     def schedule(self, name: str, event_kind: str, payload: dict[str, Any] | None = None, *,
-                 at: float | None = None, every: float | None = None, session: str | None = None) -> None:
+                 at: float | None = None, every: float | None = None, start: float | None = None,
+                 session: str | None = None) -> None:
+        """Add or replace the timer ``name``: once ``at`` a time, or ``every`` N seconds.
+
+        A repeating timer first fires at ``start`` (default: one period from now), then every period.
+        """
         if (at is None) == (every is None):
             raise ValueError("a timer needs exactly one of at= or every=")
         if every is not None and every < 60:
             raise ValueError("repeating timers run at most once a minute")
+        if start is not None and every is None:
+            raise ValueError("start= is for repeating timers; use at= for a one-off")
         now = self.clock()
         with self._db() as db:
             db.execute("INSERT OR REPLACE INTO timers "
                        "(name, kind, every, next_due, event_kind, session, payload, created) VALUES (?,?,?,?,?,?,?,?)",
-                       (name, "at" if at is not None else "every", every, at if at is not None else now + every,
+                       (name, "at" if at is not None else "every", every,
+                        at if at is not None else (start if start is not None else now + every),
                         event_kind, session, json.dumps(payload or {}), now))
 
     def cancel_timer(self, name: str) -> bool:
         with self._db() as db:
             return db.execute("DELETE FROM timers WHERE name=?", (name,)).rowcount > 0
+
+    def timer(self, name: str) -> dict[str, Any] | None:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM timers WHERE name=?", (name,)).fetchone()
+        return dict(row) | {"payload": json.loads(row["payload"])} if row else None
 
     def timers(self) -> list[dict[str, Any]]:
         with self._db() as db:
