@@ -254,6 +254,12 @@ HTML/JS served by the standard library instead of a Vite/React build, so the pac
 dependencies and needs no Node; a live run chatted, reviewed the diff and queued the PR approval in
 a browser (the approval itself is the user's).
 
+Phase 4 done (v0.4.0): `agent_harness.core.__all__` is the stable API, documented in
+[LIBRARY.md](LIBRARY.md) with a compatibility promise and a runnable example; `Worker` (shared with
+`ah serve`) runs handlers for due timers and events. The reference application pins `v0.4.0`, keeps
+its timers in its own backed-up SQLite database, and a weekly research schedule set from its chat
+fired on time and finished its research run.
+
 | Phase | Delivers | Done when |
 |---|---|---|
 | **1. Core + setup + plugins** | providers (Anthropic, OpenAI, Google, compatible), agent loop with tools, permissions and budgets; `ah chat`; `ah init` wizard; `ah mcp`; Claude Code plugin manifest; usage ledger, `ah usage` and budgets | `ah chat` edits a file through each provider in a test repo; cache-prefix tests pass; the plugin installs in Claude Code; the MCP server drives `ah do` from Codex; `ah usage` shows calls from every engine with cache hit rate |
