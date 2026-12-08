@@ -24,9 +24,10 @@ import traceback
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from .events import MAX_ATTEMPTS, Event, EventStore
+from .events import MAX_ATTEMPTS, ClaimLost, Event, EventStore
 
 Handler = Callable[[list[Event]], Any]
+HEARTBEAT_SECONDS = 60
 
 
 class Worker:
@@ -52,18 +53,52 @@ class Worker:
         if not events:
             return False
         kind = events[0].kind
+        stop = threading.Event()
+        lost = threading.Event()
+        renewal_errors: list[str] = []
+
+        def heartbeat() -> None:
+            while not stop.wait(HEARTBEAT_SECONDS):
+                try:
+                    self.store.renew(events)
+                except Exception as error:  # noqa: BLE001 (ownership cannot be assumed after a failed renewal)
+                    renewal_errors.append(str(error))
+                    lost.set()
+                    return
+
+        thread = threading.Thread(target=heartbeat, name="worker-heartbeat", daemon=True)
+        thread.start()
         try:
-            handler = self.handlers().get(kind)
-            if handler is None:
-                raise LookupError(f"no handler for event kind {kind!r}")
-            self.store.finish(events, handler(events) or "")
-        except Exception as error:  # noqa: BLE001 (one bad event must not stop the worker)
-            self.log(f"{kind} failed: {error}")
-            self.store.fail(events, f"{type(error).__name__}: {error}\n{traceback.format_exc()[-2000:]}",
-                            retry_in=self.retry_in)
-            if events[0].attempts >= MAX_ATTEMPTS:
-                self.store.notify("error", f"{kind} gave up", f"{type(error).__name__}: {error}",
-                                  session=events[0].session)
+            try:
+                handler = self.handlers().get(kind)
+                if handler is None:
+                    raise LookupError(f"no handler for event kind {kind!r}")
+                result = handler(events) or ""
+            except Exception as error:  # noqa: BLE001 (one bad event must not stop the worker)
+                if lost.is_set():
+                    self.log(f"{kind} claim renewal failed: {renewal_errors[0]}")
+                    return True
+                self.store.fail(events, f"{type(error).__name__}: {error}\n{traceback.format_exc()[-2000:]}",
+                                retry_in=self.retry_in)
+                stop.set()
+                self.log(f"{kind} failed: {error}")
+                if events[0].attempts >= MAX_ATTEMPTS:
+                    self.store.notify("error", f"{kind} gave up", f"{type(error).__name__}: {error}",
+                                      session=events[0].session)
+            else:
+                if lost.is_set():
+                    self.log(f"{kind} claim renewal failed: {renewal_errors[0]}")
+                    return True
+                # Completion is fenced by the store transaction. Keep renewing until it returns;
+                # a renewal racing with a successful completion may observe the released claim.
+                self.store.finish(events, result)
+                stop.set()
+        except ClaimLost as error:
+            self.log(f"{kind} lost claim: {error}")
+            return True
+        finally:
+            stop.set()
+            thread.join()
         if self.on_handled:
             self.on_handled(events)
         return True

@@ -52,3 +52,32 @@ def test_plugin_files_are_valid_and_the_skill_copy_is_current():
     assert (repo / "skills" / "agent-harness" / "SKILL.md").read_text() == template.read_text()
     for skill in (repo / "skills").glob("*/SKILL.md"):
         assert skill.read_text().startswith("---\n") and "description:" in skill.read_text().split("---")[1]
+
+
+def test_local_review_rejects_failed_call(settings, monkeypatch):
+    from argparse import Namespace
+
+    from agent_harness import engines
+
+    monkeypatch.setattr(cli, "run_role", lambda *a, **k: engines.CallResult(
+        False, '{"verdict":"approve","issues":[]}', "reviewer", "f", "t", 0, None))
+    assert cli.cmd_review(Namespace(run_id="local-review", pr=None, base="main", post=False), settings) == 1
+
+
+def test_status_and_runs_show_test_configuration(settings, monkeypatch, capsys):
+    from argparse import Namespace
+
+    from agent_harness.pipeline import Run
+
+    monkeypatch.setattr(cli, "accounts", lambda settings: [])
+    settings.data["tests"] = {"command": ""}
+    cli.cmd_status(Namespace(), settings)
+    assert "tests: not configured" in capsys.readouterr().out
+    settings.data["tests"]["command"] = "true"
+    cli.cmd_status(Namespace(), settings)
+    assert "tests: configured (true)" in capsys.readouterr().out
+    Run.new(settings, "old").meta(id="old", status="ready")
+    Run.new(settings, "new").meta(id="new", status="ready", tests_status="not configured")
+    cli.cmd_runs(Namespace(limit=10), settings)
+    out = capsys.readouterr().out
+    assert "tests: unknown" in out and "tests: not configured" in out

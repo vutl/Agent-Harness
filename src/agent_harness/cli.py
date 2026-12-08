@@ -221,6 +221,10 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_status(args: argparse.Namespace, settings: Settings) -> int:
+    from .pipeline import tests_command
+
+    command = tests_command(settings)
+    print(f"tests: configured ({command})" if command else "tests: not configured")
     state = read_state(settings)
     now = time.time()
     logged = {a["name"] for a in accounts(settings)}
@@ -462,14 +466,17 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
 
         base = args.base or settings.section("git").get("base", "main")
         diff = gitops.git("diff", f"{base}...HEAD", cwd=root) + "\n" + gitops.git("diff", "HEAD", cwd=root)
-        verdict = parse_verdict(run_role(settings, "reviewer", prompt(
+        call = run_role(settings, "reviewer", prompt(
             "pr_review", settings, title=f"working tree vs {base}", body="", diff=diff[:150_000]),
-            cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False).text)
+            cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False)
+        run.save("review.raw.txt", call.text)
+        verdict = parse_verdict(call.text, ok=call.ok)
+    from .pipeline import approved
     from .ship import format_review
 
     run.save("review.json", json.dumps(verdict, indent=1))
     print(format_review(verdict))
-    return 0 if verdict.get("verdict") == "approve" else 1
+    return 0 if approved(verdict) else 1
 
 
 def cmd_merge(args: argparse.Namespace, settings: Settings) -> int:
@@ -484,12 +491,15 @@ def cmd_merge(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_runs(args: argparse.Namespace, settings: Settings) -> int:
+    from .pipeline import format_tests
+
     runs_dir = settings.state_dir / "runs"
     for path in sorted(runs_dir.glob("*/run.json"))[-args.limit:]:
         meta = json.loads(path.read_text(encoding="utf-8"))
         alive = Path(meta["worktree"]).exists() if meta.get("worktree") else False
         print(f"{meta.get('id', path.parent.name):24s} {meta.get('status', meta.get('kind', '?')):10s} "
-              f"{meta.get('pr', '') or ('worktree' if alive else '')}")
+              f"{meta.get('pr', '') or ('worktree' if alive else '')} "
+              f"{format_tests(meta.get('tests_status', 'unknown'))}")
     return 0
 
 

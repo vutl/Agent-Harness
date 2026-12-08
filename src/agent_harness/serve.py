@@ -195,7 +195,7 @@ class Service:
         return result.text
 
     def on_ci_failed(self, events: list[Event]) -> str:
-        from .pipeline import Run, prompt, run_tests, stage_and_commit, tests_command
+        from .pipeline import Run, format_tests, prompt, run_tests, stage_and_commit, test_state, tests_command
 
         data = events[-1].payload
         pr, head, sha = data["pr"], data["head"], data["sha"]
@@ -214,6 +214,9 @@ class Service:
         summary = self.fixer(worktree, task)
         run.save("fix.md", summary)
         passed, tests = run_tests(self.settings, worktree, run.dir / "tests.log")
+        tests_status = test_state(self.settings, passed)
+        test_report = format_tests(tests_status, tests)
+        run.meta(tests_status=tests_status, tests_summary=tests)
         stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
         if self._git("rev-parse", "HEAD", cwd=worktree) == sha:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
@@ -229,8 +232,8 @@ class Service:
             return "unsafe"
         commit = self._git("rev-parse", "HEAD", cwd=worktree)
         detail = {"pr": pr, "head": head, "sha": sha, "commit": commit, "worktree": str(worktree), "branch": branch,
-                  "run": run.id, "tests_passed": passed,
-                  "summary": f"{stat}\n\nTests: {'pass' if passed else 'FAIL'} ({tests})\n\n{summary.strip()[:1200]}"}
+                  "run": run.id, "tests_passed": passed, "tests_status": tests_status,
+                  "summary": f"{stat}\n\n{test_report}\n\n{summary.strip()[:1200]}"}
         approval = self.store.request_approval(session, "push", f"Push the CI fix to PR #{pr} ({head})", detail)
         run.meta(pr=pr, approval=approval, worktree=str(worktree), branch=branch, base=base)
         return f"asked approval {approval}"
@@ -370,7 +373,7 @@ class Service:
 
     def on_ship(self, events: list[Event]) -> str:
         """Commit a chat session's changes and ask one approval to push them and open a PR."""
-        from .pipeline import Run, run_tests, stage_and_commit
+        from .pipeline import Run, format_tests, run_tests, stage_and_commit, test_state
 
         session = events[-1].session or ""
         title = str(events[-1].payload.get("title") or "").strip()
@@ -392,14 +395,16 @@ class Service:
             self.tell("outcome", f"{session}: not offered for shipping", "\n".join(problems), session=session)
             return "unsafe"
         passed, tests = run_tests(self.settings, worktree, run.dir / "tests.log")
+        tests_status = test_state(self.settings, passed)
+        test_report = format_tests(tests_status, tests)
+        run.meta(tests_status=tests_status, tests_summary=tests)
         stat = self._git("diff", "--stat", f"{state['base']}..HEAD", cwd=worktree)
         replies = [m.content for m in messages if m.role == "assistant" and m.content.strip()]
-        body = ((replies[-1].strip()[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\nTests: "
-                + ("pass" if passed else "FAIL") + f" ({tests})"
+        body = ((replies[-1].strip()[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
                 + (f"\n\nNot staged: {', '.join(refused)}" if refused else ""))
         detail = {"worktree": str(worktree), "branch": state["branch"], "base": state["base"], "title": title,
                   "commit": self._git("rev-parse", "HEAD", cwd=worktree), "run": run.id, "tests_passed": passed,
-                  "body": body, "summary": f"{stat}\n\nTests: {'pass' if passed else 'FAIL'} ({tests})"}
+                  "tests_status": tests_status, "body": body, "summary": f"{stat}\n\n{test_report}"}
         approval = self.store.request_approval(session, "ship", f"Open a PR: {title}", detail)
         return f"asked approval {approval}"
 
