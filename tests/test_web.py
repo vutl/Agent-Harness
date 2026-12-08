@@ -47,7 +47,7 @@ def site(settings, remote, monkeypatch):  # noqa: F811
             created.append(args)
             return serve.subprocess.CompletedProcess(args, 0, "https://github.com/o/r/pull/12\n", "")
         if args[:2] == ("pr", "list"):
-            return serve.subprocess.CompletedProcess(args, 0, "", "")
+            return serve.subprocess.CompletedProcess(args, 0, "[]", "")
         return fake(*args, cwd=cwd, check=check, timeout=timeout)
     monkeypatch.setattr(ship, "gh", gh)
     settings.data["chat"] = {"provider": "anthropic", "model": "claude-test", "permissions": {"write": "allow"}}

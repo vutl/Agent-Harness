@@ -3,6 +3,7 @@
 import inspect
 import re
 import runpy
+import sqlite3
 import sys
 import threading
 import time
@@ -227,6 +228,50 @@ def test_heartbeat_continues_during_completion(tmp_path, monkeypatch):
         thread.join(5)
     assert not thread.is_alive() and len(handled) == 1
     assert store.events()[0]["result"] == "completed"
+
+
+def test_transient_completion_failure_retries_and_stops_heartbeat(tmp_path, monkeypatch):
+    from agent_harness.core import worker as worker_module
+
+    monkeypatch.setattr(worker_module, "HEARTBEAT_SECONDS", 0.01)
+    clock = Clock()
+    store = EventStore(tmp_path / "e.db", clock=clock)
+    renewed = threading.Event()
+    threads, handled, logs = [], [], []
+    original_finish, original_renew = store.finish, store.renew
+    finishes = 0
+    def renew(events):
+        original_renew(events)
+        threads.append(threading.current_thread())
+        renewed.set()
+    def finish(events, result):
+        nonlocal finishes
+        finishes += 1
+        if finishes == 1:
+            assert renewed.wait(5)
+            raise sqlite3.OperationalError("temporary completion failure")
+        original_finish(events, result)
+    monkeypatch.setattr(store, "renew", renew)
+    monkeypatch.setattr(store, "finish", finish)
+    store.put("x")
+    worker = Worker(store, {"x": lambda events: "completed"}, retry_in=60,
+                    on_handled=handled.append, log=logs.append)
+
+    assert worker.tick()
+    [event] = store.events()
+    assert event["status"] == "pending" and event["attempts"] == 1
+    assert event["available_at"] == clock.now + 60
+    assert "OperationalError: temporary completion failure" in event["result"]
+    assert len(handled) == 1 and any("temporary completion failure" in line for line in logs)
+    assert not store.notifications()
+    assert threads and all(not thread.is_alive() for thread in threads)
+
+    clock.now += 60
+    assert worker.tick()
+    [event] = store.events()
+    assert event["status"] == "done" and event["result"] == "completed" and event["attempts"] == 2
+    assert len(handled) == 2 and finishes == 2
+    assert all(not thread.is_alive() for thread in threads)
 
 
 @pytest.mark.parametrize("raises", [False, True])

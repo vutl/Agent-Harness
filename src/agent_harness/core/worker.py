@@ -74,6 +74,15 @@ class Worker:
                 if handler is None:
                     raise LookupError(f"no handler for event kind {kind!r}")
                 result = handler(events) or ""
+                if lost.is_set():
+                    self.log(f"{kind} claim renewal failed: {renewal_errors[0]}")
+                    return True
+                # Completion is fenced by the store transaction. Keep renewing until it returns;
+                # a renewal racing with a successful completion may observe the released claim.
+                self.store.finish(events, result)
+                stop.set()
+            except ClaimLost:
+                raise
             except Exception as error:  # noqa: BLE001 (one bad event must not stop the worker)
                 if lost.is_set():
                     self.log(f"{kind} claim renewal failed: {renewal_errors[0]}")
@@ -85,14 +94,6 @@ class Worker:
                 if events[0].attempts >= MAX_ATTEMPTS:
                     self.store.notify("error", f"{kind} gave up", f"{type(error).__name__}: {error}",
                                       session=events[0].session)
-            else:
-                if lost.is_set():
-                    self.log(f"{kind} claim renewal failed: {renewal_errors[0]}")
-                    return True
-                # Completion is fenced by the store transaction. Keep renewing until it returns;
-                # a renewal racing with a successful completion may observe the released claim.
-                self.store.finish(events, result)
-                stop.set()
         except ClaimLost as error:
             self.log(f"{kind} lost claim: {error}")
             return True
