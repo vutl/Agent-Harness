@@ -50,6 +50,9 @@ file (WAL mode). It is safe to share between threads and processes.
     It returns None when an event with the same `dedupe` key exists already. `at` delays the event.
   - `claim(owner, lease=1800) -> list[Event]` leases the oldest ready event and every other ready
     event of its session.
+  - `renew(events, lease=1800)` renews an owned batch. Renewal, `finish` and `fail` atomically
+    reject the entire batch with `RuntimeError` if any claim is stale, expired, or superseded.
+    Ownership includes the worker owner and attempt generation; expiry includes the exact deadline.
   - `finish(events, result="")` and `fail(events, error, retry_in=300)` close a claim. After
     `MAX_ATTEMPTS` (3) failures the event stays `failed`.
   - `events(status=None, limit=50)` and `pending_count()` let you look at the inbox.
@@ -68,7 +71,7 @@ file (WAL mode). It is safe to share between threads and processes.
 - **Approvals.**
   - `request_approval(session, action, title, detail=None) -> id` asks the user a question.
   - `decide(id, approved, note="")` answers it once. The answer becomes an `approval` event for
-    the waiting session.
+    the waiting session. The decision and deduplicated inbox insert commit in one transaction.
   - `approval(id)` and `approvals(status="pending")` read approvals.
 
 **`Event`** is one claimed inbox row: `id`, `kind`, `session`, `payload`, `attempts` and
@@ -80,6 +83,11 @@ events to handlers by kind.
 - `handlers` maps a kind to a **`Handler`**, a function that takes `list[Event]` and returns a
   result string or None. `handlers` may also be a function returning that map, which is read on
   every tick.
+- A heartbeat renews the lease every 60 seconds during handling and completion, using a new
+  SQLite connection in its own thread. It stops and joins after success or failure. A worker
+  that loses ownership cannot complete or retry the batch, notify terminal failure, or call
+  `on_handled`. Handler side effects must remain retryable; execution is not exactly-once.
+  Stop old workers when upgrading, as older completion code does not fence stale claims.
 - `tick() -> bool` fires due timers and handles one batch. A handler that raises is retried after
   `retry_in` seconds. After the last attempt the worker writes an `error` notice
   (`"<kind> gave up"`). An event kind with no handler fails the same way.
@@ -166,6 +174,10 @@ print(result.stop, result.text)
   - file tools stay inside `root`;
   - `policy` maps a tool or `tool(pattern)` to `allow`, `ask` or `deny`; see
     **`DEFAULT_POLICY`** and **`decide(policy, call)`**.
+  - bash runs an ordinary shell subprocess with cwd set to `root`, after policy checks, with
+    secret-named environment variables scrubbed. Its timeout defaults to 120 seconds and is
+    capped at 600; timeout kills the process group. This does not provide OS isolation.
+    The separate Codex CLI engine retains its configured sandbox.
 - **Approvals.** With `approve=None`, an `ask` call is refused. With `defer=True`, it raises
   **`ApprovalNeeded`** and the run stops with `stop="approval"`. Save the messages, ask with
   `EventStore.request_approval`, and call `run` again with the call id in `ctx.approved` or

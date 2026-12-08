@@ -4,16 +4,18 @@ review the PR, and merge only when the project's policy allows it."""
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import gitops
 from .config import Settings
 from .engines import run_role
-from .pipeline import VERDICT_SCHEMA, Run, blocking, parse_verdict, prompt, stage_and_commit, tests_command
+from .pipeline import VERDICT_SCHEMA, Run, approved, blocking, parse_verdict, prompt, stage_and_commit, tests_command
 
 
 class ShipError(RuntimeError):
@@ -50,12 +52,43 @@ def push(settings: Settings, worktree: Path, branch: str) -> None:
 
 def open_pr(settings: Settings, worktree: Path, branch: str, title: str, body_file: Path) -> str:
     base_branch = settings.section("git").get("base", "main")
-    existing = gh("pr", "list", "--head", branch, "--json", "url", "--jq", ".[0].url", cwd=worktree, check=False)
-    if existing.returncode == 0 and existing.stdout.strip():
-        return existing.stdout.strip()
-    created = gh("pr", "create", "--base", base_branch, "--head", branch, "--title", title,
-                 "--body-file", str(body_file), cwd=worktree)
-    return created.stdout.strip().splitlines()[-1]
+
+    def usable_url(value: Any) -> bool:
+        if not isinstance(value, str) or any(char.isspace() for char in value):
+            return False
+        try:
+            url = urlsplit(value)
+        except ValueError:
+            return False
+        return url.scheme in ("https", "http") and bool(url.netloc) and bool(re.search(r"/pull/\d+/?$", url.path))
+
+    def lookup() -> str | None:
+        existing = gh("pr", "list", "--state", "open", "--head", branch, "--base", base_branch,
+                      "--json", "url", cwd=worktree)
+        if existing.returncode:
+            raise ShipError(f"PR lookup failed: {existing.stderr.strip()}")
+        try:
+            rows = json.loads(existing.stdout)
+            if not isinstance(rows, list) or any(not isinstance(row, dict) or not usable_url(row.get("url"))
+                                                 for row in rows):
+                raise ValueError("invalid PR list")
+        except ValueError as error:
+            raise ShipError(f"PR lookup returned invalid JSON: {error}") from error
+        return rows[0]["url"] if rows else None
+
+    if existing := lookup():
+        return existing
+    try:
+        created = gh("pr", "create", "--base", base_branch, "--head", branch, "--title", title,
+                     "--body-file", str(body_file), cwd=worktree)
+        lines = created.stdout.strip().splitlines()
+        if created.returncode or not lines or not usable_url(lines[-1]):
+            raise ShipError(f"PR creation failed or returned no usable URL: {created.stderr.strip()}")
+        return lines[-1]
+    except (ShipError, subprocess.SubprocessError, OSError):
+        if existing := lookup():
+            return existing
+        raise
 
 
 def wait_for_checks(worktree: Path, pr: str, timeout: int = 3600) -> tuple[str, str]:
@@ -91,10 +124,12 @@ def review_pr(settings: Settings, pr: str, *, cwd: Path, log_dir: Path, post: bo
     diff = gh("pr", "diff", pr, cwd=cwd).stdout
     if len(diff) > 150_000:
         diff = diff[:150_000] + "\n… (diff truncated; inspect the rest with git)"
-    verdict = parse_verdict(run_role(
+    call = run_role(
         settings, "reviewer", prompt("pr_review", settings, title=info.get("title", ""), body=info.get("body") or "",
                                      diff=diff),
-        cwd=cwd, schema=VERDICT_SCHEMA, log_dir=log_dir, wait_for_quota=False).text)
+        cwd=cwd, schema=VERDICT_SCHEMA, log_dir=log_dir, wait_for_quota=False)
+    (log_dir / "pr_review.raw.txt").write_text(call.text, encoding="utf-8")
+    verdict = parse_verdict(call.text, ok=call.ok)
     if post:
         body = format_review(verdict)
         body_file = log_dir / "pr_review.md"
@@ -128,6 +163,7 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
     report = run.dir / "report.md"
     title = (run_meta.get("task") or branch).strip().splitlines()[0][:72]
     pr = open_pr(settings, worktree, branch, title, report if report.exists() else run.dir / "task.md")
+    run.meta(pr=pr)
     run.log(f"PR: {pr}")
     rounds = int(settings.section("git").get("fix_ci_rounds", 2))
     for round_number in range(rounds + 1):
@@ -135,18 +171,25 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
         run.log(f"CI: {state}")
         if state != "fail" or round_number == rounds:
             break
+        round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
         result = run_role(settings, executor, prompt(
             "fix_ci", settings, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),
             tests=tests_command(settings) or "no test command configured"),
             cwd=worktree, log_dir=run.dir, add_dirs=[settings.root / ".git"], timeout=5400, wait_for_quota=False)
         run.save(f"fix_ci.r{round_number + 1}.md", result.text)
         stage_and_commit(settings, worktree, f"harness {run.id}: fix CI round {round_number + 1}", run)
+        if not result.ok:
+            raise ShipError(f"CI executor failed in round {round_number + 1}; inspect {result.log_path}; work kept")
+        if not gitops.branch_diff(worktree, round_start):
+            raise ShipError(f"CI round {round_number + 1} has no committed changes; implement a fix before retrying")
+        if not gitops.branch_diff(worktree, base):
+            raise ShipError("CI fix left no changes against the base; work kept")
         guard(settings, worktree, base)
         push(settings, worktree, branch)
     verdict = review_pr(settings, pr, cwd=worktree, log_dir=run.dir, post=True)
     issues = blocking(verdict)
     run.log(f"PR review: {verdict.get('verdict')}, {len(issues)} blocking")
-    if policy == "auto" and state in ("pass", "none") and not issues:
+    if policy == "auto" and state in ("pass", "none") and approved(verdict):
         gh("pr", "merge", pr, "--squash", "--delete-branch", cwd=worktree)
         run.log("merged (policy: auto)")
     else:

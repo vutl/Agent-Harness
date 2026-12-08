@@ -28,19 +28,90 @@ def prompt(name: str, settings: Settings, **values: Any) -> str:
     return (PROMPTS / f"{name}.md").read_text(encoding="utf-8").format(**{**base, **values})
 
 
-def parse_verdict(text: str) -> dict[str, Any]:
+def _check_schema(schema: dict[str, Any]) -> None:
+    supported = {"type", "enum", "required", "properties", "additionalProperties", "items"}
+    if unknown := schema.keys() - supported:
+        raise ValueError(f"unsupported schema keywords: {sorted(unknown)}")
+    for child in schema.get("properties", {}).values():
+        _check_schema(child)
+    if "items" in schema:
+        _check_schema(schema["items"])
+    if isinstance(schema.get("additionalProperties"), dict):
+        _check_schema(schema["additionalProperties"])
+
+
+def _validate(value: Any, schema: dict[str, Any], path: str = "review") -> None:
+    types = {"object": isinstance(value, dict), "array": isinstance(value, list),
+             "string": isinstance(value, str), "null": value is None,
+             "boolean": isinstance(value, bool),
+             "integer": not isinstance(value, bool) and (isinstance(value, int) or
+                        isinstance(value, float) and value.is_integer()),
+             "number": isinstance(value, (int, float)) and not isinstance(value, bool)}
+    expected = schema.get("type", [])
+    expected = [expected] if isinstance(expected, str) else expected
+    if any(kind not in types for kind in expected):
+        raise ValueError(f"{path}: unsupported schema type {expected}")
+    if expected and not any(types[kind] for kind in expected):
+        raise ValueError(f"{path}: expected {expected}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{path}: expected one of {schema['enum']}")
+    if isinstance(value, dict):
+        if missing := set(schema.get("required", [])) - value.keys():
+            raise ValueError(f"{path}: missing {sorted(missing)}")
+        properties = schema.get("properties", {})
+        for key, item in value.items():
+            if key in properties:
+                _validate(item, properties[key], f"{path}.{key}")
+            elif schema.get("additionalProperties") is False:
+                raise ValueError(f"{path}: unexpected property {key}")
+            elif isinstance(schema.get("additionalProperties"), dict):
+                _validate(item, schema["additionalProperties"], f"{path}.{key}")
+    if isinstance(value, list) and "items" in schema:
+        for index, item in enumerate(value):
+            _validate(item, schema["items"], f"{path}[{index}]")
+
+
+def finding(problem: str, fix: str) -> dict[str, Any]:
+    return {"severity": "blocking", "file": None, "line": None, "problem": problem, "fix": fix}
+
+
+def parse_verdict(text: str, *, ok: bool = True) -> dict[str, Any]:
     try:
+        if not ok:
+            raise ValueError("reviewer call failed")
         verdict = json.loads(text)
-        if isinstance(verdict, dict):
-            return verdict
-    except ValueError:
-        pass
-    return {"verdict": "revise", "issues": [{"severity": "blocking", "file": None, "line": None,
-                                             "problem": "reviewer returned no JSON", "fix": text[:500]}]}
+        schema = json.loads(VERDICT_SCHEMA.read_text(encoding="utf-8"))
+        _check_schema(schema)
+        _validate(verdict, schema)
+        return verdict
+    except ValueError as error:
+        return {"verdict": "revise", "issues": [finding(
+            f"invalid review: {error}", "rerun the reviewer successfully with valid verdict JSON; " + text[:500])]}
 
 
 def blocking(verdict: dict[str, Any]) -> list[dict[str, Any]]:
     return [issue for issue in verdict.get("issues") or [] if issue.get("severity") == "blocking"]
+
+
+def approved(verdict: dict[str, Any]) -> bool:
+    return verdict.get("verdict") == "approve" and not blocking(verdict)
+
+
+def review_findings(verdict: dict[str, Any]) -> list[dict[str, Any]]:
+    issues = blocking(verdict)
+    if not approved(verdict) and not issues:
+        issues = [finding(f"reviewer requested {verdict['verdict']}",
+                          "address the review feedback and obtain explicit approval")]
+        issues += verdict["issues"]
+    return issues
+
+
+def test_state(settings: Settings, passed: bool, override: str | None = None) -> str:
+    return ("passed" if passed else "failed") if tests_command(settings, override) else "not configured"
+
+
+def format_tests(status: str = "unknown", summary: str = "") -> str:
+    return f"tests: {status}" + (f" — {summary}" if summary and status != "not configured" else "")
 
 
 def feedback_text(issues: list[dict[str, Any]]) -> str:
@@ -168,13 +239,15 @@ def make_plan(settings: Settings, task: str, *, run: Run, planner: str, max_roun
             run.save("plan.md", plan)
             run.log(f"plan review unavailable ({exc}); plan saved unreviewed, stopping")
             return None
-        review = parse_verdict(review_call.text)
+        run.save(f"plan_review.r{round_number}.raw.txt", review_call.text)
+        review = parse_verdict(review_call.text, ok=review_call.ok)
         run.save(f"plan_review.r{round_number}.json", json.dumps(review, indent=1))
         issues = blocking(review)
         run.log(f"plan round {round_number} ({result.role}): {review.get('verdict')}, {len(issues)} blocking")
-        if review.get("verdict") == "approve" or not issues:
+        if approved(review):
             break
-        feedback = "Revise your previous plan.\nPrevious plan:\n" + plan + "\n\n" + feedback_text(issues)
+        feedback = ("Revise your previous plan.\nPrevious plan:\n" + plan + "\n\n"
+                    + feedback_text(review_findings(review)))
     else:
         run.log("plan not approved")
         return None
@@ -221,22 +294,38 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         test_log = run.dir / f"tests.r{round_number}.log"
         passed, summary = run_tests(settings, worktree, test_log, tests_override)
         passed, summary, new_failures = judge_tests(passed, summary, test_log.read_text(encoding="utf-8"), baseline)
+        tests_status = test_state(settings, passed, tests_override)
+        run.meta(tests_status=tests_status, tests_summary=summary)
+        test_report = format_tests(tests_status, summary)
         unsafe = gitops.unsafe_changes(settings, worktree, base)
         run.log(f"execute round {round_number} ({result.model} via {result.account}): "
-                f"tests {'pass' if passed else 'FAIL'} — {summary}")
+                f"{test_report}")
         if round_number == 1 or not open_issues:
-            review_prompt = prompt("review", settings, branch=branch, base=base, task=task, plan=plan, tests=summary)
+            review_prompt = prompt("review", settings, branch=branch, base=base, task=task, plan=plan,
+                                   tests=test_report)
         else:
             # Re-reviewing the whole branch every round costs the most tokens and
             # finds new nits each time; check the fixes and their side effects.
             review_prompt = prompt("review_fix", settings, branch=branch, since=round_start, task=task,
-                                   issues=feedback_text(open_issues), tests=summary)
-        review = parse_verdict(run_role(
+                                   issues=feedback_text(open_issues), tests=test_report)
+        review_call = run_role(
             settings, "reviewer", review_prompt,
-            cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False).text)
+            cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False)
+        run.save(f"review.r{round_number}.raw.txt", review_call.text)
+        review = parse_verdict(review_call.text, ok=review_call.ok)
         run.save(f"review.r{round_number}.json", json.dumps(review, indent=1))
-        issues = blocking(review)
+        issues = review_findings(review)
         run.log(f"review round {round_number}: {review.get('verdict')}, {len(issues)} blocking")
+        failures = []
+        if not result.ok:
+            failures.append(finding("executor failed", "inspect executor output and finish the implementation"))
+        if not gitops.branch_diff(worktree, round_start):
+            failures.append(finding("round has no committed changes", "implement a real change in allowed files"))
+        if not gitops.branch_diff(worktree, base):
+            failures.append(finding("branch has no changes against the base", "implement the requested change"))
+        for failure in failures:
+            run.log(f"{failure['problem']}: {failure['fix']}")
+        issues += failures
         if unsafe:
             run.log("unsafe branch: " + "; ".join(unsafe))
             fix = "remove it from the branch (git rm --cached, then amend the commit)"

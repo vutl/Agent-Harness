@@ -23,7 +23,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,10 @@ LEASE_SECONDS = 1800
 MAX_ATTEMPTS = 3
 
 
+class ClaimLost(RuntimeError):
+    """The event batch is no longer owned by this claim."""
+
+
 @dataclass
 class Event:
     id: int
@@ -88,6 +92,7 @@ class Event:
     payload: dict[str, Any]
     attempts: int
     created: float
+    _owner: str | None = field(default=None, repr=False)
 
 
 class EventStore:
@@ -123,12 +128,12 @@ class EventStore:
 
     def claim(self, owner: str, lease: float = LEASE_SECONDS) -> list[Event]:
         """The oldest ready event and the other ready events of its session, leased to ``owner``."""
-        now = self.clock()
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
             # Expired leases (a crashed worker) become claimable again.
             db.execute("UPDATE inbox SET status='pending', lease_owner=NULL, lease_until=NULL "
-                       "WHERE status='running' AND lease_until < ?", (now,))
+                       "WHERE status='running' AND lease_until <= ?", (now,))
             first = db.execute("SELECT * FROM inbox WHERE status='pending' AND available_at <= ? "
                                "ORDER BY available_at, id LIMIT 1", (now,)).fetchone()
             if first is None:
@@ -144,21 +149,44 @@ class EventStore:
                            "WHERE id=?", [(owner, now + lease, i) for i in ids])
             db.execute("COMMIT")
         return [Event(row["id"], row["kind"], row["session"], json.loads(row["payload"]), row["attempts"] + 1,
-                      row["created"]) for row in rows]
+                      row["created"], owner) for row in rows]
+
+    def _verify_claim(self, db: sqlite3.Connection, events: list[Event], now: float) -> None:
+        for event in events:
+            row = db.execute("SELECT 1 FROM inbox WHERE id=? AND status='running' AND lease_owner=? "
+                             "AND attempts=? AND lease_until > ?",
+                             (event.id, event._owner, event.attempts, now)).fetchone()
+            if row is None:
+                raise ClaimLost(f"stale or expired claim for event {event.id}")
+
+    def renew(self, events: list[Event], lease: float = LEASE_SECONDS) -> None:
+        """Renew an entire owned batch, or reject it without changing any event."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            self._verify_claim(db, events, now)
+            db.executemany("UPDATE inbox SET lease_until=? WHERE id=?", [(now + lease, e.id) for e in events])
+            db.execute("COMMIT")
 
     def finish(self, events: list[Event], result: str = "") -> None:
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._verify_claim(db, events, self.clock())
             db.executemany("UPDATE inbox SET status='done', result=?, lease_owner=NULL, lease_until=NULL "
                            "WHERE id=?", [(result[:4000], e.id) for e in events])
+            db.execute("COMMIT")
 
     def fail(self, events: list[Event], error: str, retry_in: float = 300) -> None:
         """Retry later, or give up after MAX_ATTEMPTS."""
-        now = self.clock()
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            self._verify_claim(db, events, now)
             for event in events:
                 final = event.attempts >= MAX_ATTEMPTS
                 db.execute("UPDATE inbox SET status=?, result=?, available_at=?, lease_owner=NULL, lease_until=NULL "
                            "WHERE id=?", ("failed" if final else "pending", error[:4000], now + retry_in, event.id))
+            db.execute("COMMIT")
 
     def events(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         with self._db() as db:
@@ -296,8 +324,11 @@ class EventStore:
                 return False
             db.execute("UPDATE approvals SET status=?, decided=? WHERE id=?",
                        ("approved" if approved else "denied", self.clock(), approval))
+            now = self.clock()
+            payload = {"approval": approval, "approved": approved, "action": row["action"], "note": note,
+                       "detail": json.loads(row["detail"])}
+            db.execute("INSERT OR IGNORE INTO inbox (kind, session, dedupe, payload, available_at, created) "
+                       "VALUES (?,?,?,?,?,?)",
+                       ("approval", row["session"], f"approval:{approval}", json.dumps(payload), now, now))
             db.execute("COMMIT")
-        self.put("approval", {"approval": approval, "approved": approved, "action": row["action"], "note": note,
-                              "detail": json.loads(row["detail"])},
-                 session=row["session"], dedupe=f"approval:{approval}")
         return True

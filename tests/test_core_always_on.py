@@ -158,3 +158,89 @@ def test_memory_tools_need_a_memory(tmp_path):
     assert not err and run_tool(ctx, ToolCall("2", "memory_read", {"name": "x"}), tools) == ("t\n", False)
     out, err = run_tool(Context(root=tmp_path), ToolCall("3", "memory_read", {"name": "x"}), tools)
     assert err and "no project memory" in out
+
+
+@pytest.mark.parametrize("reclaim", [None, "other", "original"])
+@pytest.mark.parametrize("operation", ["finish", "fail", "renew"])
+def test_stale_claim_cannot_finish_fail_or_renew(tmp_path, reclaim, operation):
+    clock = Clock()
+    store = EventStore(tmp_path / "e.db", clock=clock)
+    store.put("x")
+    old = store.claim("original", lease=10)
+    clock.now += 10
+    current = store.claim(reclaim) if reclaim else []
+    before = store.events()
+    with pytest.raises(RuntimeError, match="claim"):
+        if operation == "fail":
+            store.fail(old, "stale")
+        else:
+            getattr(store, operation)(old)
+    assert store.events() == before
+    if current:
+        store.finish(current)
+
+
+@pytest.mark.parametrize("operation", ["finish", "fail", "renew"])
+def test_stale_batch_is_rejected_atomically(tmp_path, operation):
+    clock = Clock()
+    store = EventStore(tmp_path / "e.db", clock=clock)
+    store.put("x")
+    expired = store.claim("owner", lease=10)
+    clock.now += 5
+    store.put("x")
+    valid = store.claim("owner")
+    clock.now += 5
+    before = store.events()
+    with pytest.raises(RuntimeError, match="claim"):
+        if operation == "fail":
+            store.fail(valid + expired, "stale")
+        else:
+            getattr(store, operation)(valid + expired)
+    assert store.events() == before
+
+
+def race(functions):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(len(functions))
+    def run(fn):
+        barrier.wait(timeout=5)
+        return fn()
+    with ThreadPoolExecutor(max_workers=len(functions)) as pool:
+        futures = [pool.submit(run, fn) for fn in functions]
+        return [f.result(timeout=10) for f in futures]
+
+
+def test_two_claimers_get_exactly_one_claim(tmp_path):
+    path = tmp_path / "e.db"
+    stores = [EventStore(path), EventStore(path)]
+    stores[0].put("x")
+    results = race([lambda: stores[0].claim("one"), lambda: stores[1].claim("two")])
+    assert sorted(map(len, results)) == [0, 1]
+    assert stores[0].events()[0]["attempts"] == 1
+
+
+def test_approve_deny_race_has_one_matching_event(tmp_path):
+    path = tmp_path / "e.db"
+    stores = [EventStore(path), EventStore(path)]
+    approval = stores[0].request_approval("session", "push", "Push?")
+    results = race([lambda: stores[0].decide(approval, True), lambda: stores[1].decide(approval, False)])
+    assert sorted(results) == [False, True]
+    [event] = stores[0].events()
+    assert event["payload"]["approved"] == results[0]
+    assert stores[0].approval(approval)["status"] == ("approved" if results[0] else "denied")
+
+
+def test_decision_and_event_roll_back_together(tmp_path):
+    import sqlite3
+
+    store = EventStore(tmp_path / "e.db")
+    approval = store.request_approval("session", "push", "Push?")
+    with store._db() as db:
+        db.execute("CREATE TRIGGER reject_approval BEFORE INSERT ON inbox "
+                   "BEGIN SELECT RAISE(ABORT, 'injected'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="injected"):
+        store.decide(approval, True)
+    assert store.approval(approval)["status"] == "pending"
+    assert store.events() == []

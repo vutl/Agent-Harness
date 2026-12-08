@@ -89,11 +89,7 @@ Roles name a provider and a model in config. Fallback chains work across both ki
   - read, glob, grep;
   - edit (exact replace), write;
   - bash (permission-checked, scrubbed environment, timeout);
-  - web search and web fetch (providers configurable; free and local first);
-  - MCP tools from configured servers;
-  - `task`, which starts a subagent.
-- **Subagents** answer a narrow question with a cheap model and return a conclusion, not file
-  dumps, so the main context stays small.
+  - memory_read and memory_write.
 - **Budgets.** Each session has caps on turns, tokens and money. Hitting one ends the session
   cleanly with a summary, not an error.
 - **Compaction.** Near the context limit, older turns are summarised. The loop writes durable
@@ -116,6 +112,11 @@ runs on events.
   - One worker per inbox holds a lease.
   - Pending events for the same session are batched into one run.
   - An event that arrives mid-run is queued, folded in, or interrupts the run, by event type.
+- **Leases.** Workers renew the claimed batch every 60 seconds while a handler runs.
+  Renew, finish and fail reject a stale or expired claim using its owner and attempt generation;
+  a batch is checked atomically. Approval decisions and their inbox events commit together.
+  Stop old workers during upgrade: older completion code does not enforce these checks.
+  Handlers must still make side effects retryable; leases do not guarantee exactly-once execution.
 - **Timers**, a table of follow-ups (one-off deadlines) and schedules (cron). Each is due →
   inbox event. Examples: nightly dependency check; "re-run CI on flaky failure in 30 min".
 - **Outbox**, for messages to the user: web UI notifications, PR comments, and later chat
@@ -147,8 +148,11 @@ timer merges duplicates and drops stale notes.
 - **Credentials.** API keys live only in the service process. Tool subprocesses get a scrubbed
   environment. A later option is a credential-injecting proxy for agents that must call
   authenticated APIs.
-- **Sandbox.** Bash runs in the worktree. An optional sandbox uses Seatbelt on macOS,
-  bubblewrap on Linux, or a container.
+- **Shell execution.** The bash tool launches an ordinary shell subprocess with its cwd set
+  to the context root (the worktree for coding sessions), after tool-policy checks. It scrubs
+  environment variables matching secret names, applies the configured timeout (120 seconds
+  by default, capped at 600), and kills the process group on timeout. Cwd and policy do not
+  provide OS isolation. The separate Codex CLI engine retains its configured Codex sandbox.
 
 ## 8. Surfaces
 
@@ -196,7 +200,7 @@ timer merges duplicates and drops stale notes.
    provider.
 3. Small fixed context: short rules files, a memory index instead of whole notes, plans under
    about 150 lines.
-4. Search with subagents on cheap models; conclusions, not file dumps, enter the main context.
+4. Keep search results focused; conclusions, not file dumps, enter the main context.
 5. Delta reviews on fix rounds. Baseline test failures don't trigger work (done in v0.1).
 6. Batch events. Budget every session. Pick the model per role.
 

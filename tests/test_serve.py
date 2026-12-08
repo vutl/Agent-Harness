@@ -89,7 +89,7 @@ def test_failed_ci_is_fixed_and_pushed_after_one_approval(service, remote):
     assert remote_sha(remote) == before                   # nothing pushed without approval
     [approval] = service.store.approvals()
     assert approval["action"] == "push" and "PR #7" in approval["title"]
-    assert "Tests: pass" in approval["detail"]["summary"] and "app.py" in approval["detail"]["summary"]
+    assert "tests: passed" in approval["detail"]["summary"] and "app.py" in approval["detail"]["summary"]
     assert service.store.decide(approval["id"], True)     # the one approval (ah approve)
     assert service.tick()
     after = remote_sha(remote)
@@ -211,7 +211,7 @@ def chat_service(settings, remote, monkeypatch):
             created.append(args)
             return subprocess.CompletedProcess(args, 0, "https://github.com/o/r/pull/9\n", "")
         if args[:2] == ("pr", "list"):
-            return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, "[]", "")
         return fake(*args, cwd=cwd, check=check, timeout=timeout)
     monkeypatch.setattr(ship, "gh", gh)
     settings.data["chat"] = {"permissions": {"write": "allow"}}
@@ -271,3 +271,31 @@ def test_nothing_to_ship_says_so(chat_service):
     svc.tick()
     assert not svc.store.approvals()
     assert any("nothing to ship" in n["title"] for n in svc.store.notifications())
+
+
+def test_ci_fix_approval_reports_unconfigured_tests(service):
+    service.settings.data["tests"] = {"command": ""}
+    service.poll_github()
+    service.tick()
+    [approval] = service.store.approvals()
+    detail = approval["detail"]
+    assert detail["tests_passed"] is True
+    assert detail["tests_status"] == "not configured"
+    assert "tests: not configured" in detail["summary"]
+    assert "Tests: pass" not in detail["summary"]
+
+
+def test_ship_approval_and_body_report_unconfigured_tests(chat_service):
+    svc = chat_service
+    svc.settings.data["tests"] = {"command": ""}
+    serve.send(svc.settings, "feature", "untested")
+    while svc.tick():
+        pass
+    serve.request_ship(svc.settings, "untested")
+    svc.tick()
+    [approval] = svc.store.approvals()
+    detail = approval["detail"]
+    assert detail["tests_passed"] is True
+    assert detail["tests_status"] == "not configured"
+    assert "tests: not configured" in detail["summary"] and "tests: not configured" in detail["body"]
+    assert "Tests: pass" not in detail["summary"] + detail["body"]
