@@ -1134,7 +1134,13 @@ def test_a_test_command_within_the_limit_is_shown_whole(gated):
     assert "cannot be approved" not in summary and "…(+" not in summary and "2| make test" in summary
     rows = [row.split("| ", 1)[-1] if "| " in row else row.split("+ ", 1)[1]
             for row in summary.splitlines() if row.startswith("      ") and row.strip()[:1] in "1+"]
-    assert rows[:3] == ["make lint && " + "x" * 287, "x" * 300, "x" * 113]          # 713 characters, all shown
+    assert rows[:8] == ["make lint && " + "x" * 87, *["x" * 100] * 6, "x" * 13]    # 713 characters, all shown
+
+
+def test_the_test_command_approval_summary_shows_tabs_trailing_spaces_and_non_ascii_as_escapes(gated):
+    summary = hostexec.approval_summary(gated.settings, "run-1", "base", "make\ttest \n\u0456 [2 spaces] x\n:   ")
+    assert "1| make\\ttest[1 space]" in summary and "2| \\u0456 \\[2 spaces] x" in summary
+    assert "3| :[3 spaces]" in summary and "\t" not in summary and "\u0456" not in summary
 
 
 def test_approval_summary_says_the_command_runs_code_the_agents_wrote(gated):
@@ -1165,7 +1171,7 @@ HIDDEN_TEST_COMMANDS = [
 def test_the_host_tests_approval_summary_shows_hidden_characters_as_escapes(gated, command):
     summary = hostexec.approval_summary(gated.settings, "run-1", "base", command)
     assert not any(char in summary for char in "\x1b\r\x07\x9b\u202e\u200b\u3164\u115f\u1160\uffa0\u2800")
-    assert f"1| {hostexec.printable(command)}" in summary               # the whole command line, nothing deleted
+    assert f"1| {hostexec.command_line(command)}" in summary            # the whole command line, nothing deleted
     assert "(1 line, " in summary
 
 

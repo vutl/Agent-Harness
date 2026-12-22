@@ -1,4 +1,5 @@
 import os
+import re
 
 import pytest
 
@@ -277,7 +278,10 @@ def test_chat_always_remembers_exactly_that_command_and_shows_the_whole_command(
     assert len(prompts) == 3  # mkdir d1 (a), mkdir d1 again: remembered, mkdir d2 (n), the long echo (n)
     assert "a=always exactly this" in prompts[0]
     assert "508 characters" in out  # the whole command, wrapped into rows, never cut
-    assert "echo " + "x" * (hostexec.LINE_SHOWN - 5) in out and "+ " + "x" * 205 + "END" in out
+    rows = [match.group(1) for line in out.splitlines() if (match := re.match(r" +(?:\d+\||\+) (.*)$", line))]
+    assert not any("…(+" in row for row in rows)    # no command row says it was cut (the subject line may be clipped)
+    first = rows.index("echo " + "x" * (hostexec.LINE_SHOWN - 5))
+    assert "".join(rows[first:first + 6]) == long_command and all(len(row) <= hostexec.LINE_SHOWN for row in rows)
 
 
 def test_chat_shows_a_protected_write_in_full_with_the_footer_before_the_question(repo, isolated_home, monkeypatch,

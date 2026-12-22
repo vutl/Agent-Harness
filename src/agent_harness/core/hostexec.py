@@ -375,24 +375,47 @@ def _multiline(text: str) -> str:
     return collapse_blank_lines(printable(text, multiline=True))
 
 
-LINE_SHOWN = 300          # characters of one displayed row; a longer command line wraps onto more rows, never cut
+LINE_SHOWN = 100          # characters of one displayed row (with the prefix an ordinary terminal does not wrap it
+                          # itself, so a row never looks like two); a longer line continues on rows marked ``+``
 _SPACE_RUN = re.compile(r" {3,}")
+_TRAILING_SPACES = re.compile(r" +$")
+_MARKER_LOOKALIKE = re.compile(r"\[(?=\d+ (?:spaces?|blank lines)\])")   # a ``[`` that would begin a padding marker
 
 
-def _show_line(line: str) -> list[str]:
-    """One already-printable command line with every run of 3+ spaces shown as ``[N spaces]``, wrapped into rows of
-    ``LINE_SHOWN`` characters. Nothing is cut: a person approves the whole command (bash over ``MAX_COMMAND_CHARS``
-    is denied before anyone is asked, so the rows are bounded)."""
-    line = _SPACE_RUN.sub(lambda match: f"[{len(match.group())} spaces]", line)
-    return [line[start:start + LINE_SHOWN] for start in range(0, len(line), LINE_SHOWN)] or [""]
+def _spaces_marker(count: int) -> str:
+    return f"[{count} space{'s' if count != 1 else ''}]"
+
+
+def command_line(line: str, *, trailing: bool = True) -> str:
+    """One line of a bash command as a person reads it in an approval: only printable ASCII is shown as itself. A tab
+    is ``\\t``, every other character (control, format, combining mark, variation selector, right-to-left letter,
+    look-alike letter, blank-looking letter) is an escape (``\\u034f``, ``\\u0456``, ``\\U000e0100``), so nothing can
+    change what is read. A literal ``[`` that would begin a padding marker is shown as ``\\[``, so only this function
+    makes ``[N spaces]``. Padding is visible: a run of 3+ spaces, and any spaces at the end of the line (``trailing``,
+    unless the line is shown cut), are ``[N spaces]``. A literal backslash is shown doubled (``\\\\``), so a typed
+    ``\\t`` or ``\\u034f`` can never look like the escape of a real tab or mark, nor ``\\`` before a padding marker
+    like the escape of a forged one."""
+    shown = "".join("\\\\" if char == "\\" else char if " " <= char <= "~" else "\\t" if char == "\t"
+                    else _escape(char) for char in line)
+    shown = _MARKER_LOOKALIKE.sub(r"\\[", shown)
+    if trailing:
+        shown = _TRAILING_SPACES.sub(lambda match: _spaces_marker(len(match.group())), shown)
+    return _SPACE_RUN.sub(lambda match: _spaces_marker(len(match.group())), shown)
+
+
+def _wrap(shown: str) -> list[str]:
+    """``shown`` as rows of ``LINE_SHOWN`` characters. Nothing is cut: a person approves the whole command (bash over
+    ``MAX_COMMAND_CHARS`` is denied before anyone is asked, so the rows are bounded)."""
+    return [shown[start:start + LINE_SHOWN] for start in range(0, len(shown), LINE_SHOWN)] or [""]
 
 
 def command_block(command: str, indent: str = "") -> str:
-    """A command made safe to show, every line numbered from 1 (``  12| ``), so a line count that does not match the
-    footer is visible. Padding is defeated: runs of 3+ spaces are shown as ``[N spaces]``, a line over
-    ``LINE_SHOWN`` characters continues on rows marked ``+`` (never cut), and a run of more than ``MAX_BLANK_RUN`` blank
-    lines becomes ``[N blank lines]`` (the next line's number still shows how many there were)."""
-    lines = printable(command, multiline=True).split("\n")
+    """A command made safe to show (``command_line``), every line numbered from 1 (``  12| ``), so a line count that
+    does not match the footer is visible. Padding is defeated: runs of 3+ spaces and trailing spaces are shown as
+    ``[N spaces]``, a line over ``LINE_SHOWN`` characters continues on rows marked ``+`` (never cut), and a run of
+    more than ``MAX_BLANK_RUN`` empty lines becomes ``[N blank lines]`` (the next line's number still shows how many
+    there were)."""
+    lines = [command_line(line) for line in command.split("\n")]
     width = max(2, len(str(len(lines))))
     out: list[str] = []
     blanks: list[str] = []
@@ -402,9 +425,9 @@ def command_block(command: str, indent: str = "") -> str:
         blanks.clear()
 
     for number, line in enumerate(lines, 1):
-        first, *rest = _show_line(line)
+        first, *rest = _wrap(line)
         shown = f"{indent}  {number:>{width}}| {first}"
-        if line.strip():
+        if line:
             flush()
             out.append(shown)
             out.extend(f"{indent}  {'':>{width}}+ {row}" for row in rest)   # the same line, continued
@@ -572,8 +595,12 @@ def tool_footer(tool: str, arguments: dict[str, Any], digest: str = "") -> str:
 def _footer(tool: str, text: str, extra: str, digest: str) -> str:
     digest = digest or hashlib.sha256(text.encode("utf-8")).hexdigest()
     first = text.split("\n", 1)[0]
-    shown = printable(first[:FIRST_LINE_SHOWN]) + (f"…(+{len(first) - FIRST_LINE_SHOWN} chars)"
-                                                    if len(first) > FIRST_LINE_SHOWN else "")
+    cut = len(first) > FIRST_LINE_SHOWN
+    head = first[:FIRST_LINE_SHOWN]
+    # a bash command's first line is escaped like the command rows (tabs, non-ASCII); a line shown cut has no
+    # "trailing" spaces to mark
+    shown = (command_line(head, trailing=not cut) if tool == "bash" else printable(head)) + (
+        f"…(+{len(first) - FIRST_LINE_SHOWN} chars)" if cut else "")
     count = text.count("\n") + 1
     return (f"Check before you answer: tool {printable(tool)}{extra} · {count} line{'s' if count != 1 else ''} · "
             f"{len(text)} characters · first line: {shown} · hash {digest[:16]}")

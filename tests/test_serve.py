@@ -565,7 +565,7 @@ def test_a_stored_bash_approval_with_hidden_characters_still_shows_them_as_escap
     shown = hostexec.describe_approval(approval)
     for text in (shown, detail["summary"], approval["title"], hostexec.approval_footer(approval)):
         assert not any(char in text for char in "\x1b\x07\x9b\r\u202e\u200b"), text
-    assert hostexec.printable(command) in shown and "a note\\x1b[2J" in shown      # the command and the note: whole
+    assert hostexec.command_line(command) in shown and "a note\\x1b[2J" in shown   # the command and the note: whole
 
 
 @pytest.mark.parametrize(("tool", "arguments"), [
@@ -659,6 +659,107 @@ def test_a_long_line_within_the_limit_wraps_and_every_character_is_shown():
     rows = [line.split("| ", 1)[1] if "| " in line else line.split("+ ", 1)[1]
             for line in text.splitlines() if line.lstrip()[:1].isdigit() or line.lstrip().startswith("+ ")]
     assert "".join(rows) == command and "…(+" not in text and len(rows) == -(-len(command) // hostexec.LINE_SHOWN)
+
+
+def command_rows(command, indent=""):
+    """(prefix, text) of every row ``command_block`` shows: the part before the command text, and the command text."""
+    rows = []
+    for line in hostexec.command_block(command, indent).splitlines():
+        prefix, bar, text = line.partition("| ")
+        if not bar or not prefix.strip().isdigit():
+            prefix, bar, text = line.partition("+ ")
+        rows.append((prefix + bar, text) if bar else ("", line))
+    return rows
+
+
+def test_a_tab_in_a_command_is_shown_as_backslash_t():
+    block = hostexec.command_block("ls\t-la\n\t\techo hi\t")
+    assert "\t" not in block
+    assert "1| ls\\t-la" in block and "2| \\t\\techo hi\\t" in block
+    text = hostexec.describe_approval(stored_bash("make\ttest"))
+    assert "1| make\\ttest" in text and "\t" not in text
+    assert "first line: make\\ttest" in hostexec.approval_footer(stored_bash("make\ttest"))
+
+
+def test_trailing_spaces_are_shown_so_a_backslash_cannot_hide_a_line_break():
+    block = hostexec.command_block("echo \\ \nrm -rf ~/work")
+    assert "1| echo \\\\[1 space]" in block and "2| rm -rf ~/work" in block        # not one continued echo
+    assert "1| echo hi[2 spaces]" in hostexec.command_block("echo hi  ")
+    assert "1| echo hi\\t" in hostexec.command_block("echo hi\t")
+    assert "1| echo hi \\t[1 space]" in hostexec.command_block("echo hi \t ")
+    assert "2| [1 space]" in hostexec.command_block("ls\n \nls")                    # a blank-looking line is not blank
+    assert "1| a b" in hostexec.command_block("a b")                                # a single inner space is plain
+    assert "[1 space]" not in hostexec.command_block("a b")
+    assert "1| echo[3 spaces]x" in hostexec.command_block("echo   x")              # a run of 3+ keeps its marker
+
+
+def test_a_typed_escape_never_looks_like_a_real_one():
+    """A backslash in the command is shown doubled, so text the command types cannot pass for the display's escapes."""
+    assert "1| ls\\t-la" in hostexec.command_block("ls\t-la")                       # a real tab
+    assert "1| ls\\\\t-la" in hostexec.command_block("ls\\t-la")                  # backslash and t, typed
+    assert "1| cd b\\u034f" in hostexec.command_block("cd b\u034f")                 # the real mark
+    assert "1| cd b\\\\u034f" in hostexec.command_block("cd b\\u034f")            # typed
+    real, typed = hostexec.command_block("echo[5 spaces]x"), hostexec.command_block("echo\\[5 spaces]x")
+    assert "1| echo\\[5 spaces]x" in real and "1| echo\\\\\\[5 spaces]x" in typed and real != typed
+
+
+NON_ASCII_COMMANDS = {
+    "combining grapheme joiner": ("cd build\u034f ; rm -rf *", "\\u034f"),
+    "cyrillic look-alike": ("bash ./scr\u0456pt.sh", "\\u0456"),
+    "variation selector": ("echo a\ufe0f; ls", "\\ufe0f"),
+    "mongolian variation selector": ("echo a\u180b; ls", "\\u180b"),
+    "khmer inherent vowel": ("echo a\u17b4\u17b5; ls", "\\u17b4\\u17b5"),
+    "ideographic variation selector": ("echo a\U000e0100; ls", "\\U000e0100"),
+    "right-to-left letters": ("echo \u05d0\u05d1\u05d2", "\\u05d0\\u05d1\\u05d2"),
+    "latin-1 letter": ("echo caf\u00e9", "caf\\xe9"),
+    "no-break space": ("echo a\u00a0b", "a\\xa0b"),
+    "emoji": ("echo \U0001f600", "\\U0001f600"),
+}
+
+
+@pytest.mark.parametrize(("command", "escape"), NON_ASCII_COMMANDS.values(), ids=NON_ASCII_COMMANDS.keys())
+def test_non_ascii_in_a_command_is_shown_as_an_escape(command, escape):
+    text = hostexec.describe_approval(stored_bash(command))
+    footer = hostexec.approval_footer(stored_bash(command))
+    assert escape in text and escape in footer and text.isascii(), text
+    assert not any(ord(char) > 126 for char in command if char in footer)
+    assert "(1 line, " in text and f"{len(command)} characters" in text           # the counts are of the stored call
+    assert "1 line · " in footer and f"{len(command)} characters" in footer
+
+
+def test_a_command_with_combining_or_look_alike_characters_is_not_denied_only_escaped():
+    """Only the display escapes these: a legitimate non-ASCII ``echo`` stays possible."""
+    from agent_harness.core import shell_policy
+
+    assert not shell_policy.unusual_characters("cd build\u034f ; echo caf\u00e9 \u05d0 scr\u0456pt \ufe0f \U000e0100")
+
+
+def test_the_padding_markers_cannot_be_forged_by_the_command():
+    real = hostexec.command_block("echo" + " " * 5 + "x")
+    forged = hostexec.command_block("echo[5 spaces]x")
+    assert "1| echo[5 spaces]x" in real and "1| echo\\[5 spaces]x" in forged and real != forged
+    assert "\\[1 space]" in hostexec.command_block("a [1 space]")
+    assert "1| \\[12 blank lines]" in hostexec.command_block("[12 blank lines]\nls")
+    block = hostexec.command_block("a\n\n\n\nb\n[3 blank lines]")
+    assert block.count("[3 blank lines]") == 2 and "\\[3 blank lines]" in block   # the real one, and the escaped one
+    assert "   1| a\n[3 blank lines]\n   5| b\n   6| \\[3 blank lines]" == block
+    assert "1| echo [ -f x ] [1m [abc] [5 x]" in hostexec.command_block("echo [ -f x ] [1m [abc] [5 x]")
+    assert "\\[" not in hostexec.command_block("echo [ -f x ] [1m [abc] [5 x]")
+
+
+def test_a_row_of_the_command_is_at_most_one_terminal_line_and_nothing_is_cut():
+    assert hostexec.LINE_SHOWN == 100
+    command = "\n".join(["echo " + "x" * 250, "\t" * 60 + "ls", "a" * 100, "b" * 101, "ls\u0456" * 40, "ok"])
+    for indent in ("", "    "):
+        rows = command_rows(command, indent)
+        assert all(len(text) <= hostexec.LINE_SHOWN and len(prefix + text) <= 120 for prefix, text in rows)
+    assert "+ " in hostexec.command_block(command) and "…(+" not in hostexec.command_block(command)
+    rows = command_rows("echo " + "x" * 250)
+    assert [prefix.strip() for prefix, _text in rows] == ["1|", "+", "+"]
+    assert "".join(text for _prefix, text in rows) == "echo " + "x" * 250
+    rows = command_rows("\t" * 60 + "ls")
+    assert "".join(text for _prefix, text in rows) == "\\t" * 60 + "ls" and len(rows) == 2
+    assert [len(text) for _prefix, text in command_rows("a" * 100 + "\n" + "b" * 101)] == [100, 100, 1]
 
 
 @pytest.mark.parametrize("command", ["echo " + "x" * 4000, "\n".join(["ls"] * 61), "ls\u3164"])
