@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from agent_harness import config, decompose
+from agent_harness import config, decompose, gitops
 from agent_harness.core.graph import GraphError
 from agent_harness.decompose import check_write_entry, glob_reaches, validate_graph
 
@@ -299,6 +299,20 @@ def test_rejects_a_literal_entry_that_covers_a_protected_path(vsettings, entry):
 def test_covering_check_leaves_unrelated_directories_alone(vsettings):
     for entry in ("src", "lib", "conf/other.py", "docs", "github", "vscode"):
         assert check_write_entry(vsettings, entry)[1] == [], entry
+
+
+@pytest.mark.parametrize("path", ["docs/CODEOWNERS", "docs/codeowners", "CODEOWNERS", "src/deep/CODEOWNERS"])
+def test_a_node_may_write_docs_but_codeowners_in_it_is_still_never_staged(vsettings, path):
+    """"docs" is not refused for containing docs/CODEOWNERS only because staging refuses that file anywhere."""
+    assert check_write_entry(vsettings, "docs")[1] == []
+    assert gitops.protected_violations(vsettings, [path])
+    assert check_write_entry(vsettings, path)[1]                      # naming the file itself is still refused
+
+
+@pytest.mark.parametrize("entry", [".github", ".vscode"])
+def test_a_directory_holding_a_protected_path_whose_name_is_not_protected_everywhere_is_still_refused(vsettings,
+                                                                                                    entry):
+    assert any("covers protected path" in problem for problem in check_write_entry(vsettings, entry)[1])
 
 
 @pytest.mark.parametrize("field", ["inputs", "verify"])

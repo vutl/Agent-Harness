@@ -667,7 +667,9 @@ def test_cli_approve_of_a_protected_write_shows_the_whole_text_not_the_preview(s
     monkeypatch.setattr(hostexec, "read_tty_line", lambda prompt: f"approve {edit['id']}")
     assert cli.main(["approve", edit["id"]]) == 0
     out = capsys.readouterr().out
-    assert "OLD-END" in out and "NEW-END" in out and "…(+" not in out
+    body, footer = out.split("Check before you answer:", 1)   # the footer clips the first line by design
+    assert "OLD-END" in body and "NEW-END" in body and "…(+" not in body
+    assert "first line: " + "n" * hostexec.FIRST_LINE_SHOWN + "…(+" in footer
 
 
 def test_the_web_page_shows_the_agents_note_once_and_cannot_approve_a_protected_write(settings):

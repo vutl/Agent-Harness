@@ -173,8 +173,13 @@ def _literal_errors(settings: Settings, path: str) -> list[str]:
     problems = gitops.protected_violations(settings, [path])
     parts = _components(path)
     links = {tuple(_components(link)) for link in _links(settings)}
+    protect = settings.protect()
     for protected in _protected_set(settings):
-        # a directory that contains a protected path would hand that path to the node (".github", ".config")
+        # a directory that contains a protected path would hand that path to the node (".github", ".config"); not
+        # when the protected path's file name is protected at any depth (`CODEOWNERS`): staging refuses that file in
+        # every directory, so "docs" hands nothing over by containing docs/CODEOWNERS
+        if len(protected) > 1 and gitops.is_protected(protected[-1], protect):
+            continue
         if tuple(protected) not in links and len(parts) < len(protected) and protected[:len(parts)] == parts:
             problems.append(f"{path}: covers protected path {'/'.join(protected)}")
             break
