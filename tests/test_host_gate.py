@@ -317,7 +317,11 @@ def test_serve_ci_fix_reports_tests_blocked(service, remote):  # noqa: F811
     store = service.store
     store.decide(store.request_approval("run:other", hostexec.ACTION, "t", {}), True, human=True)
     assert service.poll_github() == 1
-    assert service.tick()
+    ticks = 0
+    while service.tick():  # one batch per tick: the decided approval first, then ci_failed
+        ticks += 1
+        assert ticks < 10
+    assert ticks >= 2
     [approval] = [a for a in store.approvals() if a["action"] == "push"]
     assert approval["detail"]["tests_status"] == "blocked" and "tests: blocked" in approval["detail"]["summary"]
 

@@ -667,7 +667,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         review_call, review = review_with_retry(
             lambda text: run_role(settings, "reviewer", text, cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir,
                                   wait_for_quota=False, **call_kwargs()),
-            review_prompt, on_call=count_review, can_retry=lambda: (tokens_left() or 1) > 0)
+            review_prompt, on_call=count_review, can_retry=lambda: (left := tokens_left()) is None or left > 0)
         run.save(f"review.r{round_number}.raw.txt", review_call.text)
         if review_call.capped:
             run.log("reviewer call stopped at the token cap")

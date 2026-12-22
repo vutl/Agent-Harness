@@ -925,3 +925,22 @@ def test_code_review_invalid_twice_is_blocking(settings, monkeypatch):
                                executor="executor", max_rounds=0)
     assert outcome.status == "changes" and calls.count("reviewer") == 2
     assert any("invalid review" in issue["problem"] for issue in outcome.open_issues)
+
+
+def test_code_review_invalid_is_not_retried_when_the_reviewer_spent_the_whole_token_cap(settings, monkeypatch):
+    calls = []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append(role)
+        if role == "executor":
+            (cwd / "f.py").write_text("x = 1\n")
+        used = 30 if role == "executor" else 70  # the reviewer uses exactly what is left of the cap
+        usage = {"input": used, "output": 0, "cached": 0, "total": None}
+        text = "done" if role == "executor" else "{broken"
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None,
+                                  usage=usage)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "cap-exact"), task="t", plan="p",
+                               executor="executor", max_rounds=1, token_cap=100)
+    assert calls == ["executor", "reviewer"] and outcome.tokens_used == 100  # no retry past the cap
