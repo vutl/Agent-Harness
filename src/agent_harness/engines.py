@@ -697,11 +697,14 @@ def _has_codex_dir(directory: Path | None) -> bool:
 def codex_config_refusal(settings: Settings, cwd: Path | None) -> str:
     """Why a Codex worker must not start in ``cwd``, or ``""``.
 
-    ``--ignore-user-config`` (the default) keeps Codex from loading ``$CODEX_HOME/config.toml``, but a project
-    ``.codex/`` (config, hooks, MCP servers, prompts) is read from the working directory regardless. With
-    ``[codex] ignore_user_config = false`` the user has chosen to run Codex with its own configuration, and a
-    ``.codex/`` in the main checkout or in the worktree (a file the repository, or an agent, wrote) would be run
-    with it: the worker is not started."""
+    ``--ignore-user-config`` (the default) keeps Codex from loading ``$CODEX_HOME/config.toml`` and, probed on
+    codex-cli 0.179.0, from loading any project-local configuration either: Codex prints "Untrusted project-local
+    configuration is disabled" and starts no project MCP server, hook or notify program, even in a worktree of a
+    trusted repository. Without the flag a project ``.codex/`` (config, hooks, MCP servers) is loaded: a project MCP
+    server was started. With ``[codex] ignore_user_config = false`` the user has chosen to run Codex with its own
+    configuration, and a ``.codex/`` in the main checkout or in the worktree (a file the repository, or an agent,
+    wrote) would be run with it: the worker is not started. (The ``-c`` overrides ``codex_command`` adds for
+    project MCP servers and ``notify`` stay as a second layer, in case a Codex version loads more.)"""
     if settings.section("codex").get("ignore_user_config", True):
         return ""
     found = [str(root) for root in (settings.root, cwd) if _has_codex_dir(None if root is None else Path(root))]
@@ -713,15 +716,36 @@ def codex_config_refusal(settings: Settings, cwd: Path | None) -> str:
               "set ignore_user_config = true (the default)")
 
 
+PLAIN_MCP_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def codex_mcp_refusal(settings: Settings, cwd: Path | None, allowed: Iterable[str] = ()) -> str:
+    """Why a Codex worker must not start because of a project MCP server's name, or ``""``.
+
+    A server is switched off with ``-c mcp_servers.NAME={...enabled = false}``. Probed on codex-cli 0.179.0 this works
+    only with a **bare** key: ``mcp_servers."NAME"={...}`` (a quoted key) did not stop the server from starting. A bare
+    key can carry only ``[A-Za-z0-9_-]``, so a project server (not named by the role in ``mcp``) whose name has any
+    other character cannot be switched off, and the worker is not started."""
+    kept = set(allowed)
+    odd = [name for name in _project_mcp_servers(settings, cwd)
+           if name not in kept and not PLAIN_MCP_NAME.fullmatch(name)]
+    if not odd:
+        return ""
+    return ("refusing to start a Codex worker: a project .codex/config.toml declares an MCP server whose name has "
+            "characters other than letters, digits, '_' and '-' (" + ", ".join(json.dumps(name) for name in odd)
+            + "), and Codex can only be told to disable such a server with a quoted key, which it does not honour; "
+              "rename the server or remove it")
+
+
 def codex_roles_refusal(settings: Settings, cwd: Path | None, roles: Iterable[str]) -> str:
-    """``codex_config_refusal`` when any of ``roles`` runs on the Codex engine, else ``""``."""
+    """The config or MCP-name refusal when any of ``roles`` runs on the Codex engine, else ``""``."""
     for name in roles:
         try:
-            engine = settings.role(name).get("engine", "codex")
+            role = settings.role(name)
         except ConfigError:
             continue
-        if engine == "codex":
-            return codex_config_refusal(settings, cwd)
+        if role.get("engine", "codex") == "codex":
+            return codex_config_refusal(settings, cwd) or codex_mcp_refusal(settings, cwd, role.get("mcp") or [])
     return ""
 
 
@@ -791,11 +815,13 @@ def codex_command(settings: Settings, config: dict[str, Any], *, cwd: Path, out_
     if settings.section("codex").get("ignore_user_config", True):
         command.append("--ignore-user-config")
     allowed = set(config.get("mcp") or [])
+    if refusal := codex_mcp_refusal(settings, cwd, allowed):
+        raise WorkerBlocked(refusal)
     for server in _project_mcp_servers(settings, cwd):
         if server not in allowed:
-            # A quoted key: a name with a dot, a quote or a space must stay one key, and must not end the override
-            # early (json.dumps writes a TOML basic string).
-            command += ["-c", f'mcp_servers.{json.dumps(server)}={{ command = "true", enabled = false }}']
+            # A bare key: Codex ignores `mcp_servers."NAME"=...` (probed, codex-cli 0.179.0). Only names of
+            # [A-Za-z0-9_-] reach here (``codex_mcp_refusal``), so the key can neither be split nor end early.
+            command += ["-c", f'mcp_servers.{server}={{ command = "true", enabled = false }}']
     if schema:
         command += ["--output-schema", str(schema)]
     for directory in _safe_add_dirs(settings, cwd, add_dirs):
@@ -829,7 +855,7 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
               add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
               max_tokens: int | None = None) -> CallResult:
     config = settings.role(role)
-    if refusal := codex_config_refusal(settings, cwd):
+    if refusal := codex_config_refusal(settings, cwd) or codex_mcp_refusal(settings, cwd, config.get("mcp") or []):
         raise WorkerBlocked(refusal)
     identity = _call_identity(settings, role, "codex", config["model"], None)
     attempt_usages: list[dict[str, int | None]] = []

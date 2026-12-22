@@ -60,6 +60,18 @@ gotchas) with memory_write; read notes listed in the memory index with memory_re
 {memory}"""
 
 
+KEPT_IDS = 200   # approval and call ids a session's saved state remembers (the newest)
+
+INTERRUPTED = ("interrupted: the user approved this call and it started, but the harness stopped before its result "
+               "was recorded. It was NOT run again. Check the current state (read the file, list the directory) "
+               "before deciding whether to try something else.")
+
+
+def id_list(value: Any) -> list[str]:
+    """The strings of a saved list of ids (anything else is dropped)."""
+    return [item for item in value or [] if isinstance(item, str)]
+
+
 def approved_pairs(value: Any) -> set[tuple[str, str]]:
     """The (call id, call hash) pairs saved in a session's state. Anything else (an old plain call id) is dropped:
     an approval that is not bound to a call's arguments approves nothing."""
@@ -326,7 +338,7 @@ class Service:
         provider, model = self.provider_factory()
         ctx = Context(root=self.workspace(session, state), policy=policy(self.settings, self.settings.section("chat")),
                       defer=True, memory=self.memory, approved=approved_pairs(state.get("approved")),
-                      denied={str(i) for i in state.get("denied", []) if isinstance(i, str)},
+                      denied=set(id_list(state.get("denied"))), expired=set(id_list(state.get("expired"))),
                       edited=bool(state.get("edited", False)),
                       deny_runners=True)   # nobody is at a terminal: no interpreter, script or test runner (until S3)
         index = self.memory.index_text()
@@ -340,12 +352,25 @@ class Service:
         agent, ctx = self._agent(session, state)
         messages, _used = compact(messages, agent.provider, agent.model, role="serve", session=session,
                                   limit_tokens=int(self.config.get("compact_at_tokens", 60_000)))
+        started = id_list(state.get("started"))
+
         def snapshot() -> dict[str, Any]:
             # ``edited`` travels with the session: a later turn (a new run, a resume after an approval) must not
             # forget that earlier turns changed files, or test runners would look like the user's own code again.
             return {**{k: v for k, v in state.items() if k != "waiting"},
-                    "approved": sorted(ctx.approved), "denied": sorted(ctx.denied), "edited": ctx.edited}
+                    "approved": sorted(ctx.approved), "denied": sorted(ctx.denied), "expired": sorted(ctx.expired),
+                    "started": started[-KEPT_IDS:], "edited": ctx.edited}
 
+        def on_start(call: Any) -> None:
+            # An approval is used up here, before its command runs, and that is saved: the pair is gone and the call
+            # has a placeholder result ("interrupted, not re-run"). A provider error or a crash after the command ran
+            # (the event is retried) finds the call answered and never runs it again; the real result replaces the
+            # placeholder when the call finishes. If this cannot be saved, the call does not run.
+            started.append(call.id)
+            messages.append(Message("tool", INTERRUPTED, tool_call_id=call.id, tool_name=call.name, is_error=True))
+            self.sessions.save(session, messages, snapshot())
+
+        ctx.on_start = on_start
         # Saved before each tool call, so the web chat shows the work as it happens.
         agent.on_event = lambda kind, *_args: (self.sessions.save(session, messages, snapshot())
                                                if kind == "tool_call" else None)
@@ -385,13 +410,26 @@ class Service:
         messages, state = self.sessions.load(session)
         detail = data["detail"]
         call_id, digest = detail["call_id"], detail.get("call_hash")
-        if data.get("approved") and isinstance(digest, str) and digest:
-            # The approval covers this call id with exactly these arguments, once (see ``Context.approved``). A row
-            # without a ``call_hash`` (an older one) cannot be bound to a call, so it approves nothing.
-            state["approved"] = sorted(approved_pairs(state.get("approved")) | {(call_id, digest)})
-        else:
-            state["denied"] = sorted({str(i) for i in state.get("denied", []) if isinstance(i, str)} | {call_id})
-        state.pop("waiting", None)
+        approval = str(data.get("approval") or "")
+        answered = id_list(state.get("answered"))
+        if not approval or approval not in answered:
+            if data.get("approved") and isinstance(digest, str) and digest:
+                # The approval covers this call id with exactly these arguments, once (see ``Context.approved``).
+                state["approved"] = sorted(approved_pairs(state.get("approved")) | {(call_id, digest)})
+            elif data.get("approved"):
+                # A row without a ``call_hash`` (an older one) cannot be bound to a call, so it approves nothing:
+                # the model is told the approval expired and may ask again (not that the user declined).
+                state["expired"] = sorted(set(id_list(state.get("expired"))) | {call_id})
+            else:
+                state["denied"] = sorted(set(id_list(state.get("denied"))) | {call_id})
+            # Idempotent per approval id: the answer is applied and saved once, before anything runs. A retry of
+            # this event (the handler failed after the command ran) finds the id here, adds no second approval, and
+            # the call, already started, is reported as interrupted instead of being run again.
+            state["answered"] = ([*answered, approval] if approval else answered)[-KEPT_IDS:]
+            state.pop("waiting", None)
+            self.sessions.save(session, messages, state)
+        elif messages and messages[-1].role == "assistant" and not messages[-1].tool_calls:
+            return f"approval {approval} was already applied and the run it resumed has finished"
         return self._continue(session, messages, state)
 
 

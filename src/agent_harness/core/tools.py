@@ -101,6 +101,13 @@ class Context:
     defer: bool = False
     approved: set[tuple[str, str]] = field(default_factory=set)
     denied: set[str] = field(default_factory=set)
+    # Call ids whose approval cannot be used (a row that was not bound to the call's arguments): the model is told
+    # the approval expired and may ask again; it is never told the user declined.
+    expired: set[str] = field(default_factory=set)
+    # Called once an approval has been used up, before the approved call runs: the caller saves that fact (the pair
+    # gone, a "started" placeholder as the call's result), so an error or a crash after the command ran cannot make
+    # a retry run it again. If it raises, the call does not run.
+    on_start: Callable[[ToolCall], None] | None = None
     memory: Any = None                        # core.memory.Memory for the memory tools
     edited: bool = False                      # the session changed files: test runners need an answer
     # Unattended sessions (``ah serve``): interpreters, script runners and test runners are denied, not asked
@@ -159,6 +166,8 @@ def decide_with_reason(policy: dict[str, str], call: ToolCall, root: Path | None
     config, the harness's own config) and deny credential stores. Unknown tools are asked about."""
     text = subject(call)
     if call.name == "bash":
+        if shell_policy.unusual_characters(text):    # first: whatever else would apply, this one is never asked
+            return "deny", shell_policy.HIDDEN_COMMAND_REASON
         if deny_runners and (runner := shell_policy.runner_in_command(text)):
             return "deny", (f"{runner} runs code on the host and nobody is at a terminal to vouch for it "
                             "(unattended sessions cannot run interpreters, script runners or tests until the "
@@ -353,10 +362,15 @@ def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, 
         return f"denied by policy: {call.name} {subject(call)}{because}", True
     if call.id in ctx.denied:
         return f"the user declined: {call.name} {subject(call)} (choose another way or ask why)", True
+    if call.id in ctx.expired:
+        return (f"the approval for {call.name} {subject(call)} expired before it could be used (it was not bound to "
+                "this call); it was not run: ask again"), True
+    used_approval = False
     if decision == "ask":
         key = (call.id, call_hash(call))
         if key in ctx.approved:
             ctx.approved.discard(key)          # one approval, one call
+            used_approval = True
         elif ctx.defer:
             raise ApprovalNeeded(call, subject(call), reason)
         elif not (ctx.approve and ctx.approve(call, subject(call) + because)):
@@ -364,6 +378,8 @@ def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, 
     _spec, handler = available[call.name]
     if call.name in ("edit", "write") or (call.name == "bash" and decision != "allow"):
         ctx.edited = True             # an approved command may change files too
+    if used_approval and ctx.on_start is not None:
+        ctx.on_start(call)            # saved before the command runs: the approval is gone, the call has started
     try:
         return handler(ctx, **call.arguments), False
     except ToolError as error:

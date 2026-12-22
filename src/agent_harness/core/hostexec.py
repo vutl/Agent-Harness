@@ -10,13 +10,17 @@ the user's privileges and no sandbox. It therefore needs one of two things:
   Orchestrate, goal resume, ``ah serve``, MCP jobs, background processes, threads and every other caller are
   ``blocked`` with the opt-in set or not. The opt-in is **bound to the command**: with a user-layer
   ``[projects."<project id>".tests] command`` the effective ``[tests] command`` must equal it; without one, the
-  hash of the command is recorded in the state directory (``host-tests-optin.json``) the first time the opt-in is
-  used and a changed command is refused (the run then asks for its per-run approval, below). Or
+  hash of the command is recorded in the **user config directory** (next to the user config, where a repository
+  and the agents in its worktrees do not write) the first time the opt-in is used and a changed command is refused
+  (the run then asks for its per-run approval, below). Or
 - a **per-run approval** that a foreground ``ah do`` asks for before any model call and the user gives with
   ``ah approve <id>`` from a terminal (never from the web page). The approval is bound to the run, the base
   commit and the exact command. It is held in a ``ContextVar`` set by ``ah do`` only: threads, subprocesses,
   ``ah serve`` and the orchestrate path never inherit it, so they end ``blocked`` instead of running host code.
   An MCP job (``AGENT_HARNESS_SURFACE=mcp``) never asks: ``request_run_approval`` refuses at once.
+
+A test command with control, invisible or format characters (an escape sequence, a zero-width or bidi character)
+is never run and never asked about: what the approval would show is not what would run.
 
 This is a stop-gap, not a sandbox: an agent that can run code as the same user can write the approval
 store too. A real sandbox (S3) is the fix; see docs/DESIGN.md.
@@ -28,7 +32,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import shlex
 import signal
 import sqlite3
@@ -43,7 +46,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..config import user_dir
 from .events import EventStore
+from .shell_policy import HIDDEN_CATEGORIES, unusual_characters
 from .tools import scrub_env
 
 ACTION = "host_tests"
@@ -56,6 +61,11 @@ SURFACE_ENV = "AGENT_HARNESS_SURFACE"
 POLICY_LINE = ("host tests run unsandboxed: they need your approval for each `ah do` run "
                "(ah approve <id> from a terminal) or, in a foreground `ah do` only, the user-layer opt-in "
                '[projects."<project id>".tests] unsandboxed = true')
+
+
+UNUSUAL_COMMAND = ("the test command ([tests] command) has control, invisible or format characters (an escape "
+                   "sequence, a zero-width or bidi character): an approval could not show what would run, so it is "
+                   "never run or asked about; write the command with plain characters")
 
 
 class HostTestsRefused(RuntimeError):
@@ -134,7 +144,15 @@ def opt_in(settings: Any) -> bool:
     return isinstance(tests, dict) and tests.get("unsandboxed") is True
 
 
-OPT_IN_RECORD = "host-tests-optin.json"
+OPT_IN_RECORDS = "host-tests-optin"
+
+
+def opt_in_record_path(settings: Any) -> Path:
+    """Where the command the opt-in was first used with is recorded: in the **user config directory** (one file per
+    project, next to the user config that holds the opt-in), not in the project's state directory, which the
+    repository's worktrees and the agents working in them sit beside."""
+    name = hashlib.sha256(project_id(settings).encode("utf-8")).hexdigest()[:16]
+    return user_dir() / OPT_IN_RECORDS / f"{name}.json"
 
 
 def _expand(settings: Any, template: str) -> str:
@@ -162,9 +180,9 @@ def opt_in_command_refusal(settings: Any, command: str, *, record: bool = True) 
     The opt-in is for one command, not for whatever the repository's config says today:
 
     - with a user-layer ``[projects."<id>".tests] command``, the effective command must equal it;
-    - without one, the hash of the command is recorded in the state directory the first time the opt-in is used
-      (``record=True``) and a different command is refused from then on: the run asks for its per-run approval
-      instead, until the user sets the command in their config or deletes the record."""
+    - without one, the hash of the command is recorded in the user config directory (``opt_in_record_path``) the first
+      time the opt-in is used (``record=True``) and a different command is refused from then on: the run asks for
+      its per-run approval instead, until the user sets the command in their config or deletes the record."""
     pinned = opt_in_pin(settings)
     if pinned is not None:
         if _expand(settings, pinned) != command:
@@ -172,7 +190,7 @@ def opt_in_command_refusal(settings: Any, command: str, *, record: bool = True) 
                     '[projects."<id>".tests] command')
         return ""
     digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
-    path = settings.state_dir / OPT_IN_RECORD
+    path = opt_in_record_path(settings)
     try:
         recorded = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
     except (OSError, ValueError):
@@ -197,9 +215,10 @@ def opt_in_command_refusal(settings: Any, command: str, *, record: bool = True) 
     return ""
 
 
-def opt_in_honoured(settings: Any, command: str = "") -> bool:
+def opt_in_honoured(settings: Any, command: str) -> bool:
     """The opt-in counts only in a foreground ``ah do`` run, and only for the command it is bound to
-    (``opt_in_command_refusal``); anywhere else it is set and still refused."""
+    (``opt_in_command_refusal``); anywhere else it is set and still refused. ``command`` has no default: an opt-in is
+    never judged without the command it would run."""
     return opt_in(settings) and foreground() and not opt_in_command_refusal(settings, command)
 
 
@@ -254,6 +273,8 @@ def permission(settings: Any, command: str, cwd: Path) -> Permission:
     """May ``command`` run on the host in ``cwd`` now?"""
     if not command:
         return Permission(True, "not_needed")
+    if unusual_characters(command):
+        return Permission(False, "blocked", UNUSUAL_COMMAND)
     if opt_in_honoured(settings, command):
         return Permission(True, "opt_in")
     grant = current_grant()
@@ -294,33 +315,27 @@ def scrubbed_env(env: dict[str, str] | None = None) -> dict[str, str]:
     return scrub_env(dict(os.environ if env is None else env))
 
 
-_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]"          # CSI
-                   r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"                      # OSC (title, hyperlinks, ...)
-                   r"|\x1b[P^_X][^\x1b]*(?:\x1b\\)?"                           # DCS, PM, APC, SOS
-                   r"|\x1b[ -/]*[0-~]")                                        # any other two-byte escape
-_BIDI = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
-# Invisible characters that would hide or reshape part of a command: line/paragraph separators (U+2028/2029) and
-# zero-width / format characters (U+200B-U+200D, U+2060, U+FEFF). The Unicode categories Zl, Zp and Cf cover these
-# (and bidi controls, tag characters, soft hyphens) without listing them one by one.
-_INVISIBLE = frozenset("\u2028\u2029\u200b\u200c\u200d\u2060\ufeff")
-_INVISIBLE_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
+def _escape(char: str) -> str:
+    code = ord(char)
+    return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
 
 
 def printable(text: Any, *, multiline: bool = False) -> str:
-    """``text`` made safe to show in an approval prompt (terminal or web): ANSI escape sequences, control
-    characters, bidi overrides, zero-width and other format characters and Unicode line/paragraph separators
-    are removed so a command cannot redraw the screen, hide part of itself or look like a different command.
-    Newlines become a visible ``\\n`` (kept as real line breaks with ``multiline=True``, for the harness's own
-    multi-line summary); tabs become a space."""
-    text = _ANSI.sub("", str(text))
+    """``text`` made safe to show in an approval prompt (terminal or web), **without deleting anything**: every
+    control character (C0, DEL and C1, so the ESC that starts an ANSI/OSC/DCS/APC/PM/SOS sequence and the 8-bit
+    CSI too), every format character (zero-width, bidi controls, tag characters, soft hyphen), every line and
+    paragraph separator and every lone surrogate is written as a visible escape (``\\x1b``, ``\\u200b``,
+    ``\\u202e``), except the newline and the tab. What is displayed therefore maps one-to-one to what runs: nothing
+    can redraw the screen, reorder the text or hide part of a command. A newline becomes a visible ``\\n`` (a real
+    line break with ``multiline=True``, for the harness's own multi-line summary); a tab becomes a space."""
     out = []
-    for char in text:
+    for char in str(text):
         if char == "\n":
             out.append("\n" if multiline else "\\n")
         elif char == "\t":
             out.append(" ")
-        elif char in _BIDI or char in _INVISIBLE or unicodedata.category(char) in _INVISIBLE_CATEGORIES:
-            continue
+        elif unicodedata.category(char) in HIDDEN_CATEGORIES:
+            out.append(_escape(char))
         else:
             out.append(char)
     return "".join(out)
@@ -329,32 +344,73 @@ def printable(text: Any, *, multiline: bool = False) -> str:
 TITLE_LIMIT = 120
 PREVIEW_LIMIT = 400
 NOTE_LIMIT = 600
+NOTE_SHOWN = 200          # characters of the agent's note an approval shows
+FIRST_LINE_SHOWN = 100    # characters of the first line the footer shows
+MAX_BLANK_RUN = 2         # more blank lines than this in a row are collapsed in an approval
 
 
-def _preview(text: Any, limit: int = PREVIEW_LIMIT) -> str:
+def collapse_blank_lines(text: str, keep: int = MAX_BLANK_RUN) -> str:
+    """``text`` with every run of more than ``keep`` blank lines replaced by one visible ``[N blank lines]``, so a
+    command padded with newlines cannot push the part that matters off the screen."""
+    out: list[str] = []
+    blanks: list[str] = []
+
+    def flush() -> None:
+        out.extend([f"[{len(blanks)} blank lines]"] if len(blanks) > keep else blanks)
+        blanks.clear()
+
+    for line in text.split("\n"):
+        if line.strip():
+            flush()
+            out.append(line)
+        else:
+            blanks.append(line)
+    flush()
+    return "\n".join(out)
+
+
+def _multiline(text: str) -> str:
+    return collapse_blank_lines(printable(text, multiline=True))
+
+
+def _preview(text: Any, limit: int = PREVIEW_LIMIT, *, full: bool = False) -> str:
     text = str(text)
-    shown = printable(text[:limit], multiline=True)
-    return shown + (f"\n…(+{len(text) - limit} chars)" if len(text) > limit else "")
+    if full or len(text) <= limit:
+        return _multiline(text)
+    return _multiline(text[:limit]) + f"\n…(+{len(text) - limit} chars)"
 
 
-def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", digest: str = "") -> str:
+def note_line(note: Any, limit: int = NOTE_SHOWN) -> str:
+    """The model's own words about a call, on **one line** (newlines shown as ``\\n``), clipped, labelled untrusted."""
+    note = str(note).strip()
+    shown = printable(note[:limit])
+    return f"agent's note (untrusted): {shown}" + (f"…(+{len(note) - limit} chars)" if len(note) > limit else "")
+
+
+def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", digest: str = "",
+                   agent_note: str = "", full: bool = False) -> str:
     """What a tool call will do, from the call itself (never from the model's words), for an approval prompt: the
-    tool, and for ``bash`` the whole command (every line, with its line count), for ``edit``/``write`` the path and
-    a short preview of the text, otherwise the arguments. Made safe to show by ``printable``."""
+    tool, then the model's note when there is one (one line, clipped, labelled untrusted: before the command, so
+    it cannot sit below padding), and for ``bash`` the whole command (every line, with its line count; long runs of
+    blank lines collapsed visibly), for ``edit``/``write`` the path and a short preview of the text (the whole text
+    with ``full``), otherwise the arguments. Made safe to show by ``printable``."""
     lines = [f"Tool: {printable(tool)}"]
+    if str(agent_note).strip():
+        lines.append(note_line(agent_note))
     if tool == "bash":
         command = str(arguments.get("command", ""))
         count = command.count("\n") + 1
         lines += [f"Command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):",
-                  printable(command, multiline=True)]
+                  _multiline(command)]
     elif tool in ("edit", "write"):
         lines.append(f"Path: {printable(arguments.get('path', ''))}")
         if tool == "write":
             content = str(arguments.get("content", ""))
-            lines += [f"Content ({len(content)} characters), start:", _preview(content)]
+            lines += [f"Content ({len(content)} characters), " + ("in full:" if full else "start:"),
+                      _preview(content, full=full)]
         else:
-            lines += ["Replace:", _preview(arguments.get("old_string", ""), 200), "With:",
-                      _preview(arguments.get("new_string", ""), 200)]
+            lines += ["Replace:", _preview(arguments.get("old_string", ""), 200, full=full), "With:",
+                      _preview(arguments.get("new_string", ""), 200, full=full)]
             if arguments.get("replace_all"):
                 lines.append("(every occurrence)")
     else:
@@ -414,19 +470,43 @@ def structured_tool_approval(approval: dict[str, Any]) -> bool:
             and isinstance(detail.get("arguments"), dict))
 
 
-def describe_approval(approval: dict[str, Any], *, title_fallback: bool = True) -> str:
-    """The text a person reads before answering an approval: for a tool call, the tool and the whole command (or
-    path and text) rebuilt from the stored call, then the model's note labelled untrusted; for anything else the
-    stored summary. Multi-line, nothing cut, control characters and escapes removed."""
+def describe_approval(approval: dict[str, Any], *, title_fallback: bool = True, full: bool = False) -> str:
+    """The text a person reads before answering an approval: for a tool call, the tool, the model's note (one line,
+    clipped, labelled untrusted) and the whole command (or path and text) rebuilt from the stored call; for anything
+    else the stored summary. Multi-line, control characters shown as escapes, nothing deleted. ``full``: an ``edit``
+    or ``write`` is shown in full, not as a preview (``ah approve`` of a protected path)."""
     detail = approval.get("detail") or {}
     if not structured_tool_approval(approval):
-        return printable(detail.get("summary") or (approval.get("title", "") if title_fallback else ""),
-                         multiline=True)
-    text = tool_call_text(detail["tool"], detail["arguments"], reason=str(detail.get("reason") or ""),
-                          digest=str(detail.get("call_hash") or ""))
-    if detail.get("agent_note"):
-        text += "\nagent's note (untrusted): " + printable(detail["agent_note"], multiline=True)
-    return text
+        return _multiline(str(detail.get("summary") or (approval.get("title", "") if title_fallback else "")))
+    return tool_call_text(detail["tool"], detail["arguments"], reason=str(detail.get("reason") or ""),
+                          digest=str(detail.get("call_hash") or ""), agent_note=str(detail.get("agent_note") or ""),
+                          full=full)
+
+
+def approval_footer(approval: dict[str, Any]) -> str:
+    """One line printed right before the confirmation prompt of ``ah approve``: the tool, how many lines and
+    characters the text to run has, its first line and a hash prefix. The numbers are of the stored call, not of what
+    was displayed above (which may have collapsed padding), so a person can check one against the other."""
+    detail = approval.get("detail") or {}
+    extra = ""
+    if structured_tool_approval(approval):
+        tool, arguments = str(detail["tool"]), detail["arguments"]
+        text = arguments.get({"bash": "command", "write": "content", "edit": "new_string"}.get(tool, ""))
+        if text is None:
+            text = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+        if tool in ("edit", "write"):
+            extra = f" · path {printable(arguments.get('path', ''))}"
+        digest = str(detail.get("call_hash") or "")
+    else:
+        tool, text, digest = str(approval.get("action") or ""), str(detail.get("command") or ""), ""
+    text = str(text)
+    digest = digest or hashlib.sha256(text.encode("utf-8")).hexdigest()
+    first = text.split("\n", 1)[0]
+    shown = printable(first[:FIRST_LINE_SHOWN]) + (f"…(+{len(first) - FIRST_LINE_SHOWN} chars)"
+                                                    if len(first) > FIRST_LINE_SHOWN else "")
+    count = text.count("\n") + 1
+    return (f"Check before you answer: tool {printable(tool)}{extra} · {count} line{'s' if count != 1 else ''} · "
+            f"{len(text)} characters · first line: {shown} · hash {digest[:16]}")
 
 
 def _number(value: Any, default: float, minimum: float) -> float:
@@ -463,6 +543,8 @@ def request_run_approval(settings: Any, run: Any, command: str, base: str, *,
     or raises: nobody can approve a run that is no longer waiting."""
     if not command:
         return None
+    if unusual_characters(command):
+        raise HostTestsRefused(UNUSUAL_COMMAND)
     if os.environ.get(SURFACE_ENV) == "mcp":
         # A job the MCP server started has no person at its terminal, and any agent that can call the MCP tools
         # could otherwise sit behind the approval prompt: it never asks, it never runs the repository's tests.

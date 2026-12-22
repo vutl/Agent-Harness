@@ -179,11 +179,16 @@ ah chat                                               # interactive
   `[permissions]` (for example `"bash(pytest *)" = "allow"`), it is still asked about once the session has
   edited files, unless you also set `tests_after_edit = "allow"`. `ah serve` remembers that a chat session
   edited files across turns and approvals.
-- **`--yes`.** `ah chat --yes` answers the ordinary asks for you. It never answers for a write to a protected
-  path (git hooks and config, agent and shell config, CI workflows, secret-looking files), an interpreter, a
-  script runner or a test runner: at a terminal those are still asked, unattended they are refused. The prompt
-  shows the whole command. `a` (always) stores a rule for exactly that command (glob characters escaped), and is
-  not offered for those calls.
+- **`--yes`.** `ah chat --yes` answers only an `edit` or `write` that the policy asks about and that is not a
+  protected path (git hooks and config, agent and shell config, CI workflows, secret-looking files). It **never
+  answers for a shell command**: at a terminal every shell command is asked, unattended it is refused. The prompt
+  shows the whole command. `a` (always) stores a rule for exactly that command (glob characters escaped), matched
+  against the raw command it was made from, and is not offered for an interpreter, a script runner, a test runner
+  or a protected path.
+- **Commands that hide.** A shell command with a control character (an escape sequence), a zero-width or bidi
+  character or another invisible or format character is denied, not asked about: an approval shows such characters
+  as visible escapes (`\x1b`, `\u200b`, `\u202e`) and never deletes one, but a command that needs them to look
+  harmless is not one to approve. The same goes for a `[tests] command`.
 - **Roles.** Unattended pipeline roles refuse anything that would be asked about.
 - **Secrets.** Shell commands get an environment without secrets.
 - **Caching.** Prompts keep a cache-stable prefix: Anthropic cache breakpoints, and
@@ -353,8 +358,9 @@ kept. So it only runs when you allow it:
   stdin: not for `ah orchestrate`, goal resume, `ah serve`, threads, background processes or MCP jobs, which
   ignore it. The opt-in is **bound to one command**: with `command = "..."` next to it in the same user-layer
   table, only that exact `[tests] command` runs on its strength; without one, the command in use the first time is
-  recorded (`.agent-harness/state/host-tests-optin.json`) and a different command asks for the per-run approval
-  instead (pin the command in your user config for a guarantee; delete the record to accept a new one).
+  recorded in your user config directory (`host-tests-optin/`, next to `config.toml`; `ah doctor` shows the path) and a
+  different command asks for the per-run approval instead (pin the command in your user config for a guarantee;
+  delete the record to accept a new one).
 - **MCP jobs never run host tests.** A job started through MCP (`harness_do`) with a project test command ends
   `blocked` at once: no approval is requested, no model is called. Run `ah do` in your own terminal instead.
 - **Everything else stays blocked.** `ah orchestrate`, goal resume, `ah serve` jobs (CI fixes, shipping),
@@ -368,10 +374,15 @@ kept. So it only runs when you allow it:
   **defence in depth, not a guarantee**: it is a list of program names, and no list recognises every program that runs
   code (a binary the repository ships, `find -exec`, a git alias). What stops those is that every other command still
   needs your approval at a terminal. So can an
-  edit of a protected path (`.claude`, `.codex`, `.mcp.json`, `.envrc`, `.github/workflows`, `.agent-harness`, `.git`,
+  edit of a protected path (`.claude`, `.codex`, `.mcp.json`, `.envrc`, `.github/workflows`, `.github/actions`,
+  `CODEOWNERS`, `.husky`, `.pre-commit-config.yaml`, `.vscode/settings.json`, `.agent-harness`, `.git`,
   secret-looking files; any letter case). An approval shows the tool and the **whole command** (or the path and a
-  preview of the text), never the model's account of it (that is only an "agent's note (untrusted)"), and covers
-  exactly that call, once: the same call id with other arguments asks again.
+  preview of the text; `ah approve` shows an `edit` or `write` of a protected path in full), never the model's account
+  of it (that is only an "agent's note (untrusted)", one clipped line before the command), and covers exactly that
+  call, once: the same call id with other arguments asks again, and an approved call that already started is never
+  run a second time, even if the service failed and retried (it is reported to the model as interrupted). Runs of more
+  than two blank lines in a command are collapsed as `[N blank lines]`, and a footer with the line and character
+  counts, the first line and a hash prefix comes right before the question.
 
 **What the confirmation proves.** The terminal check (`ah approve` needs a tty and a typed `approve <id>`)
 is **same-user trust**, not proof that a human approved. A process running as you can always reach the approval
@@ -436,17 +447,17 @@ config is an error.
 - **Merged code is run by your own tooling.** A `Makefile`, `conftest.py`, package script or hook you merge runs the
   next time you or your tools use the checkout.
 - **Name lists** (interpreter and runner denial, the `ah chat --yes` carve-outs) are defence in depth.
-- **The plugin's `uvx` fallback** is pinned to `v0.4.0`, which predates this hotfix; `AH_REF` in `scripts/mcp.sh` must
-  be bumped to the first release that contains it. Install `ah` with `uv tool install` from a checkout until then.
+- **The plugin's `uvx` fallback** is pinned to the commit of `v0.4.0` (a full SHA), which predates this hotfix;
+  `AH_REF` in `scripts/mcp.sh` must be bumped to the first release that contains it. Install `ah` with `uv tool install` from a checkout until then.
 
 **Python launch environment.** The MCP job runner, MCP jobs and `ah serve`'s LaunchAgent start
 `python -P -E -m agent_harness...`. `-P` keeps the current directory (the repository) off `sys.path`, so a repository
 with its own `agent_harness/` package at its root cannot be imported in place of the harness. `-E` makes Python
 ignore `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE` and the other `PYTHON*` variables of the
 environment; it keeps the user site, so `pip install --user` installs still work. The plugin launcher
-(`scripts/mcp.sh`) exports `PYTHONSAFEPATH=1`, unsets those variables, prefers `~/.local/bin/ah` (the `uv tool
-install` location) over the first `ah` on `PATH`, and pins its `uvx` fallback to a release tag (`AH_REF` at the top
-of the script). What this does **not** cover: code in the installed environment itself (site-packages, `.pth` files,
+(`scripts/mcp.sh`) exports `PYTHONSAFEPATH=1`, unsets every `PYTHON*` variable, prefers `~/.local/bin/ah` (the `uv
+tool install` location) over the first `ah` on `PATH`, and pins its `uvx` fallback to a full commit SHA (`AH_REF` at
+the top of the script), run with `--no-config --isolated` and no `UV_*` variables. What this does **not** cover: code in the installed environment itself (site-packages, `.pth` files,
 `sitecustomize`, the `ah` script), other variables that make programs load code (`LD_PRELOAD`, `BASH_ENV`...), and
 anything that already runs as you and can write your files. It is same-user environment hygiene, not a sandbox.
 

@@ -216,8 +216,10 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         line(config.exists(), f"project config: {config if config.exists() else 'missing (ah init)'}")
         tests = settings.section("tests").get("command")
         line(bool(tests), f"tests: {tests or 'not set'}")
-        mode = ("user opt-in (a foreground `ah do` at a terminal runs the test command unsandboxed without asking; "
-                "orchestrate, serve and MCP jobs never run host tests)"
+        mode = ("user opt-in, bound to the test command (a foreground `ah do` at a terminal runs that command "
+                "unsandboxed without asking; a pinned [projects.\"<id>\".tests] command in your user config, or the "
+                f"command first used, recorded in {hostexec.opt_in_record_path(settings)}; a changed command asks "
+                "for the per-run approval; orchestrate, serve and MCP jobs never run host tests)"
                 if hostexec.opt_in(settings)
                 else "blocked by default; a foreground `ah do` asks for approval per run "
                      "(ah approve <id> from a terminal); orchestrate, serve and MCP jobs never run host tests")
@@ -347,12 +349,11 @@ def _chat_target(args: argparse.Namespace, settings: Settings) -> tuple[str, str
     return provider, model
 
 
-def yes_refusal(call: ToolCall, root: Path) -> str:
-    """Why ``ah chat --yes`` does not answer for ``call`` ("" when it does).
-
-    ``--yes`` accepts the ordinary "ask" calls. It never accepts a write to a protected path (git hooks and config,
-    agent and shell config, CI workflows, secret-looking files), an interpreter, script runner or test runner: those
-    run, or change what runs, on this machine with this user's privileges, and are answered one by one."""
+def always_refusal(call: ToolCall, root: Path) -> str:
+    """Why "always" is not offered for ``call`` ("" when it is): a write to a protected path (git hooks and config,
+    agent and shell config, CI workflows, secret-looking files), an interpreter, script runner or test runner, or a
+    command that touches a protected path run, or change what runs, on this machine with this user's privileges, and
+    are answered one by one."""
     from .core import shell_policy
     from .core.tools import needs_terminal, subject
 
@@ -365,6 +366,20 @@ def yes_refusal(call: ToolCall, root: Path) -> str:
         if reason := shell_policy.protected_path_in_command(command, root):
             return f"it touches a protected path ({reason})"
     return ""
+
+
+def yes_refusal(call: ToolCall, root: Path) -> str:
+    """Why ``ah chat --yes`` does not answer for ``call`` ("" when it does).
+
+    ``--yes`` answers only an ``edit`` or ``write`` the policy asks about that is not a protected path. It never
+    answers for a shell command (every one runs on this machine with this user's privileges, and a command line says
+    little about what it will do) or for a write to a protected path: at a terminal those are asked, unattended
+    they are refused."""
+    if call.name == "bash":
+        return "a shell command is always answered by you"
+    if call.name not in ("edit", "write"):
+        return f"--yes answers only edit and write, not {call.name}"
+    return always_refusal(call, Path(root))
 
 
 def always_rule(call: ToolCall) -> str:
@@ -388,8 +403,9 @@ def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
     interactive = args.prompt is None and sys.stdin.isatty()
 
     def approve(call: ToolCall, subject: str) -> bool:
-        refusal = yes_refusal(call, root)
-        if args.yes and not refusal:
+        refusal = always_refusal(call, root)
+        yes_covers = args.yes and not yes_refusal(call, root)
+        if yes_covers:
             return True
         if not sys.stdin.isatty():
             return False  # unattended: what --yes does not cover is not approved
@@ -398,7 +414,7 @@ def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
         reason = hostexec.approver_reason(call, subject)
         print("\n" + hostexec.tool_call_text(call.name, call.arguments, reason=reason), flush=True)
         if args.yes:
-            print(f"  --yes does not cover this call: {refusal}", flush=True)
+            print(f"  --yes does not cover this call: {yes_refusal(call, root)}", flush=True)
         # A write to a protected path, an interpreter or a test runner is answered every time: no "always".
         options = "[y/N]" if refusal else "[y/N/a=always exactly this]"
         answer = input(f"  allow this call? {options} ").strip().lower()
@@ -816,8 +832,10 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
                      "repository's test command, a shell command or a write to a protected path); approve it "
                      "yourself from an interactive terminal (`ah approve` needs a tty), not from a script, an "
                      "agent or MCP")
-        # What will run, from the stored call itself (the tool and the whole command), not the model's words.
-        summary = hostexec.describe_approval(approval)
+        # What will run, from the stored call itself (the tool and the whole command, an edit or write in full), not
+        # the model's words (a one-line untrusted note before the command). A footer with the numbers of the stored
+        # call comes last, right before the question.
+        summary = hostexec.describe_approval(approval, full=True) + "\n" + hostexec.approval_footer(approval)
         print(summary)
         hostexec.write_tty(summary)  # also on the terminal itself: redirecting stdout cannot hide the command
         if hostexec.read_tty_line(f"Type 'approve {args.id}' to allow it: ") != f"approve {args.id}":
@@ -947,8 +965,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model")
     p.add_argument("--tools", choices=("read", "edit"), help="read-only or editing tools (default edit)")
     p.add_argument("--yes", action="store_true",
-                   help="approve the ordinary 'ask' actions; writes to protected paths, interpreters, script runners "
-                        "and test runners are still asked (or refused when unattended). Use with care")
+                   help="approve edits and writes that are asked about, except to protected paths; shell commands "
+                        "are never approved by --yes (asked at a terminal, refused when unattended). Use with care")
     p.add_argument("--max-turns", type=int, default=40)
     p.set_defaults(func=cmd_chat)
 

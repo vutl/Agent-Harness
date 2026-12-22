@@ -120,10 +120,10 @@ class WebApp:
                      {"terminal_only": human_only(a),
                       "title": hostexec.printable(a["title"]),
                       # A tool call is rebuilt from the stored call (the tool and the whole command), not from
-                      # anything the model said; its own words, if any, come separately and labelled untrusted.
+                      # anything the model said; its own words, if any, are in the summary once: one line, clipped,
+                      # labelled untrusted, before the command. The page shows ``summary`` and nothing else of it.
                       "summary": hostexec.describe_approval(a, title_fallback=False),
-                      "command": hostexec.printable((a.get("detail") or {}).get("command", "")),
-                      "agent_note": hostexec.printable((a.get("detail") or {}).get("agent_note", ""), multiline=True)}
+                      "command": hostexec.printable((a.get("detail") or {}).get("command", ""))}
                      for a in store.approvals()]
         return {"repo": str(self.service.root), "project": self.service.settings.project_name,
                 "sessions": sessions[:100], "approvals": approvals,

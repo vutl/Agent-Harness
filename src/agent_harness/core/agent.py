@@ -96,7 +96,16 @@ class Agent:
             if call.id in answered:
                 continue
             output, is_error = self._call(call)
-            messages.append(Message("tool", output, tool_call_id=call.id, tool_name=call.name, is_error=is_error))
+            result = Message("tool", output, tool_call_id=call.id, tool_name=call.name, is_error=is_error)
+            # An approved call leaves a placeholder result before it runs (``Context.on_start``): the real result
+            # replaces it. A placeholder that is still there when the session is loaded again means the call started
+            # and its result was lost; it counts as answered above, so the call is never run a second time.
+            placeholder = next((i for i in range(len(messages) - 1, last, -1)
+                                if messages[i].role == "tool" and messages[i].tool_call_id == call.id), None)
+            if placeholder is None:
+                messages.append(result)
+            else:
+                messages[placeholder] = result
 
     def _call(self, call: ToolCall) -> tuple[str, bool]:
         self._emit("tool_call", call)

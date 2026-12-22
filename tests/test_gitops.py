@@ -613,6 +613,9 @@ def test_merge_base_and_is_ancestor(repo):
     ".ssh/id_ed25519", ".aws/credentials", ".config/gcloud/x", "Library/Keychains/x",
     "config/.env.local", "deep/dir/.env", "keys/server.pem", "x/id_rsa", "svc/service-account-prod.json",
     "node_modules/x/y.js", "src/secret_cfg.py", "linked/file",
+    # what decides who reviews, what runs in CI and what runs on commit or in the editor
+    ".github/actions/setup/action.yml", ".GitHub/Actions/x.yml", "CODEOWNERS", ".github/CODEOWNERS",
+    "docs/CODEOWNERS", ".husky/pre-commit", ".Husky/pre-push", ".pre-commit-config.yaml", ".vscode/settings.json",
 ])
 def test_protected_violations_flags(repo, settings, path):
     settings.data["safety"]["protect_extra"] = ["src/secret_cfg.py"]
@@ -622,8 +625,9 @@ def test_protected_violations_flags(repo, settings, path):
 
 
 @pytest.mark.parametrize("path", [
-    "src/app.py", ".github/dependabot.yml", ".github/CODEOWNERS", "docs/env.md", ".env.example", "config/.env.sample",
-    "githooks/x", "vscode/tasks.json", ".vscode/settings.json", "credentials_helper.py",
+    "src/app.py", ".github/dependabot.yml", "docs/env.md", ".env.example", "config/.env.sample",
+    "githooks/x", "vscode/tasks.json", ".vscode/launch.json", "credentials_helper.py", "src/CODEOWNERS.py",
+    ".github/actionsx/a.yml",
 ])
 def test_protected_violations_allows_ordinary_paths(repo, settings, path):
     assert gitops.protected_violations(settings, [path]) == []

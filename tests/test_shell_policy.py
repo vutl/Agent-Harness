@@ -145,6 +145,54 @@ def test_red_team_bypasses_are_closed(command, root):
     assert decide(command, root) in ("ask", "deny"), command
 
 
+HIDDEN = ["git status\x1bP; id", "git status\x1b]0;x\x07; id", "git status\x1b_x\x1b\\; id", "git status\x1b^x\x1b\\",
+          "git status\x1bXx\x1b\\", "git status\x1b[2K", "git status \u202e; id", "git status\u200b; id", "ls\r",
+          "ls\x9b31m", "ls\u00a0-la", "ls\u2028id", "ls\x7f", "ls\x00", "ls\ufeff", "ls\u00ad", "ls\U000e0041"]
+
+
+@pytest.mark.parametrize("command", HIDDEN)
+def test_a_command_with_hidden_characters_is_denied_whatever_the_rules_say(command, root):
+    assert sp.unusual_characters(command)
+    assert decide(command, root) == "deny"
+    assert decide(command, root, {**t.DEFAULT_POLICY, "bash": "allow"}) == "deny"          # not even a blanket allow
+    assert decide(command, root, {**t.DEFAULT_POLICY, "bash(git status*)": "allow", "bash(ls*)": "allow"}) == "deny"
+    decision, reason = t.decide_with_reason(dict(t.DEFAULT_POLICY), ToolCall("1", "bash", {"command": command}), root)
+    assert (decision, reason) == ("deny", sp.HIDDEN_COMMAND_REASON)
+    assert t.decide_with_reason(dict(t.DEFAULT_POLICY), ToolCall("1", "bash", {"command": command}), root,
+                                deny_runners=True)[0] == "deny"
+
+
+def test_newlines_and_tabs_are_not_hidden_characters():
+    assert not sp.unusual_characters("git status\n\tls -la")
+    assert sp.unusual_characters("git status\r\n")                       # a carriage return is
+
+
+@pytest.mark.parametrize("path", [".github/actions/setup/action.yml", ".husky/pre-commit", ".pre-commit-config.yaml",
+                                  ".vscode/settings.json", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS",
+                                  ".GITHUB/ACTIONS/x.yml", ".Husky/pre-push", ".vscode/Settings.json"])
+def test_more_protected_paths_ask_before_a_write(path, root):
+    for tool in ("write", "edit"):
+        assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", tool, {"path": path}), root) == "ask", (tool, path)
+        assert t.needs_terminal(ToolCall("1", tool, {"path": path}), root)
+    assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", "read", {"path": path}), root) == "allow"
+
+
+@pytest.mark.parametrize("path", [".github/dependabot.yml", "docs/README.md", ".vscode/launch.json",
+                                  "src/CODEOWNERS.py", ".github/actionsx/a.yml"])
+def test_the_new_protected_paths_do_not_catch_their_neighbours(path, root):
+    assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", "write", {"path": path}), root) == "allow"
+
+
+def test_exact_rules_match_the_raw_command_and_wildcard_rules_match_the_joined_arguments():
+    assert sp.exact_pattern("mkdir d1") == "mkdir d1"
+    assert sp.exact_pattern("rm [*]") == "rm *" and sp.exact_pattern("a[?]b[[]c") == "a?b[c"
+    assert sp.exact_pattern("rm *") is None and sp.exact_pattern("git log [a-z]*") is None
+    assert sp.rule_matches("git status *", ["git", "status", "-s"], "git status -s")   # wildcard: the joined arguments
+    assert sp.rule_matches("echo hi", ["echo", "hi"], None)                      # nothing quoted: join is faithful
+    assert not sp.rule_matches("mkdir d 1", ["mkdir", "d 1"], 'mkdir "d 1"')
+    assert sp.rule_matches('mkdir "d 1"', ["mkdir", "d 1"], 'mkdir "d 1"')
+
+
 @pytest.mark.parametrize("command", ["ls *.nomatch", "cat src/*.rs", "ls .git*", "ls -a", "cat .github/*",
                                      "git show HEAD@{1}", "git log --pretty=format:%h,%s", "head -n5 src/app.py"])
 def test_red_team_fixes_keep_ordinary_commands(command, root):

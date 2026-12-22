@@ -54,33 +54,67 @@ def test_codex_disables_the_mcp_servers_of_the_main_checkout_and_of_the_worktree
                                     schema=None, add_dirs=[])
     flags = codex_flags(command)
     for name in ("main_one", "planted"):
-        assert f'mcp_servers."{name}"={{ command = "true", enabled = false }}' in flags  # the name is a quoted key
+        # a bare key: probed on codex-cli 0.179.0, `mcp_servers."NAME"=...` does not stop the server from starting
+        assert f'mcp_servers.{name}={{ command = "true", enabled = false }}' in flags
+    assert not [flag for flag in flags if flag.startswith('mcp_servers."')]
     allowed = engines.codex_command(settings, {**settings.role("executor"), "mcp": ["planted"]}, cwd=worktree,
                                     out_file=tmp_path / "o", schema=None, add_dirs=[])
-    assert not [flag for flag in codex_flags(allowed) if flag.startswith('mcp_servers."planted"')]
+    assert not [flag for flag in codex_flags(allowed) if flag.startswith("mcp_servers.planted=")]
     (worktree / ".codex" / "config.toml").write_text("not [valid toml")
     assert engines._project_mcp_servers(settings, worktree) == ["main_one"]  # unreadable: nothing extra, no crash
 
 
-def test_codex_mcp_server_names_with_dots_and_quotes_stay_one_quoted_key(settings, monkeypatch, tmp_path):
-    import tomllib
-
+def test_codex_mcp_overrides_are_exactly_these_bare_key_flags(settings, monkeypatch, tmp_path):
     monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
     worktree = tmp_path / "worktree"
     (worktree / ".codex").mkdir(parents=True)
     (worktree / ".codex" / "config.toml").write_text(
-        '[mcp_servers."a.b"]\ncommand = "x"\n[mcp_servers."q\\"uote"]\ncommand = "x"\n'
-        '[mcp_servers."with space"]\ncommand = "x"\n')
+        '[mcp_servers.alpha]\ncommand = "x"\n[mcp_servers.beta-2]\ncommand = "x"\n'
+        '[mcp_servers.GAMMA_3]\ncommand = "x"\n')
     command = engines.codex_command(settings, settings.role("executor"), cwd=worktree, out_file=tmp_path / "o",
                                     schema=None, add_dirs=[])
-    servers = {}
-    for flag in codex_flags(command):
-        if flag.startswith("mcp_servers."):
-            parsed = tomllib.loads(flag)  # each override is valid TOML and is exactly one key under mcp_servers
-            assert list(parsed) == ["mcp_servers"] and len(parsed["mcp_servers"]) == 1
-            servers.update(parsed["mcp_servers"])
-    assert sorted(servers) == ['a.b', 'q"uote', 'with space']
-    assert all(value == {"command": "true", "enabled": False} for value in servers.values())
+    assert [flag for flag in codex_flags(command) if flag.startswith("mcp_servers")] == [
+        'mcp_servers.GAMMA_3={ command = "true", enabled = false }',
+        'mcp_servers.alpha={ command = "true", enabled = false }',
+        'mcp_servers.beta-2={ command = "true", enabled = false }']
+    # the flag goes to codex as one argument after `-c`, nothing is quoted by the shell or the harness
+    index = command.index('mcp_servers.alpha={ command = "true", enabled = false }')
+    assert command[index - 1] == "-c"
+
+
+@pytest.mark.parametrize("name", ["a.b", 'q"uote', "with space", "ünï", "a/b", "a$b", "x=y"])
+def test_codex_worker_is_refused_for_a_project_mcp_server_it_cannot_switch_off(settings, monkeypatch, tmp_path, name):
+    """A name outside ``[A-Za-z0-9_-]`` needs a quoted key, which Codex does not honour: not started, not guessed."""
+    import json
+
+    started = []
+    monkeypatch.setattr(engines, "binary", lambda s, tool: f"/bin/{tool}")
+    monkeypatch.setattr(engines, "run_cli", lambda *a, **k: started.append(a) or ("", "", 0))
+    worktree = tmp_path / "worktree"
+    (worktree / ".codex").mkdir(parents=True)
+    (worktree / ".codex" / "config.toml").write_text(f'[mcp_servers.{json.dumps(name)}]\ncommand = "x"\n')
+    assert engines._project_mcp_servers(settings, worktree) == [name]
+    refusal = engines.codex_mcp_refusal(settings, worktree)
+    assert "MCP server" in refusal and json.dumps(name) in refusal
+    with pytest.raises(engines.WorkerBlocked, match="MCP server"):
+        engines.codex_command(settings, settings.role("executor"), cwd=worktree, out_file=tmp_path / "o",
+                              schema=None, add_dirs=[])
+    with pytest.raises(engines.WorkerBlocked, match="MCP server"):
+        engines.run_codex(settings, "executor", "prompt", cwd=worktree, log_dir=tmp_path / "logs")
+    assert engines.codex_roles_refusal(settings, worktree, ["executor"]) == refusal     # the run's preflight too
+    assert started == []
+    # a role that names the server keeps it on (not switched off) and is not refused
+    allowed = {**settings.role("executor"), "mcp": [name]}
+    assert engines.codex_mcp_refusal(settings, worktree, allowed["mcp"]) == ""
+    command = engines.codex_command(settings, allowed, cwd=worktree, out_file=tmp_path / "o", schema=None, add_dirs=[])
+    assert not [flag for flag in codex_flags(command) if flag.startswith("mcp_servers")]
+
+
+def test_codex_plain_mcp_server_names_are_never_refused(settings, tmp_path):
+    worktree = tmp_path / "worktree"
+    (worktree / ".codex").mkdir(parents=True)
+    (worktree / ".codex" / "config.toml").write_text('[mcp_servers.fs-2_x]\ncommand = "x"\n')
+    assert engines.codex_mcp_refusal(settings, worktree) == ""
 
 
 @pytest.mark.parametrize("place", ["root", "worktree", "both"])

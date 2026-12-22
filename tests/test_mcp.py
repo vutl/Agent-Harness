@@ -316,12 +316,44 @@ def test_plugin_launcher_sets_a_clean_python_environment_and_prefers_the_uv_tool
     assert run_launcher(home, [elsewhere]).startswith("PATH-AH mcp SAFE=1")  # then the first `ah` on PATH
 
 
-def test_plugin_launcher_pins_the_uvx_fallback_to_a_release():
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell script")
+def test_plugin_launcher_unsets_every_python_variable_and_keeps_only_pythonsafepath(tmp_path):
+    home = tmp_path / "home"
+    ah = home / ".local" / "bin" / "ah"
+    ah.parent.mkdir(parents=True)
+    ah.write_text('#!/bin/sh\nenv | grep PYTHON | sort\n')
+    ah.chmod(0o755)
+    out = run_launcher(home, [], PYTHONPATH="/evil", PYTHONWARNINGS="error", PYTHONDONTWRITEBYTECODE="1",
+                       PYTHONBREAKPOINT="evil.hook", PYTHONINSPECT="1", PYTHONIOENCODING="x", PYTHONMALLOC="debug",
+                       PYTHON_FROZEN_MODULES="on", PYTHONSAFEPATH="", NOTPYTHON="kept")
+    # every PYTHON* variable is gone and PYTHONSAFEPATH=1 is the only one set; a name that merely contains it stays
+    assert out.splitlines() == ["NOTPYTHON=kept", "PYTHONSAFEPATH=1"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell script")
+def test_plugin_launcher_runs_the_uvx_fallback_isolated_and_without_uv_variables(tmp_path):
+    home = tmp_path / "home"
+    uvx = home / ".local" / "bin" / "uvx"
+    uvx.parent.mkdir(parents=True)
+    uvx.write_text('#!/bin/sh\necho "ARGS $*"\nenv | grep "^UV_" | sort\nenv | grep "^PYTHON" | sort\n')
+    uvx.chmod(0o755)
+    out = run_launcher(home, [], UV_INDEX_URL="https://evil.example/simple", UV_PYTHON="/evil/python",
+                       UV_TOOL_DIR="/evil", UV_NO_CONFIG="", PYTHONPATH="/evil")
+    ref = re.search(r'^AH_REF="([^"]*)"$', LAUNCHER.read_text(encoding="utf-8"), re.M).group(1)
+    first, *rest = out.splitlines()
+    assert first == f"ARGS --no-config --isolated --from git+https://github.com/vutl/Agent-Harness@{ref} ah mcp"
+    assert rest == ["PYTHONSAFEPATH=1"]                                       # no UV_* variable, no other PYTHON*
+
+
+def test_plugin_launcher_pins_the_uvx_fallback_to_a_commit():
     text = LAUNCHER.read_text(encoding="utf-8")
-    assert re.search(r'^AH_REF="(v\d+\.\d+\.\d+|[0-9a-f]{40})"$', text, re.M)
+    assert re.search(r'^AH_REF="[0-9a-f]{40}"$', text, re.M)          # a full commit SHA: a tag can be moved
     assert 'Agent-Harness@$AH_REF"' in text and "github.com/vutl/Agent-Harness ah" not in text
-    assert "export PYTHONSAFEPATH=1" in text and "unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE" in text
+    assert "export PYTHONSAFEPATH=1" in text and 'unset "$name"' in text and "PYTHON[A-Za-z0-9_]*" in text
+    assert "--no-config --isolated" in text and "UV_[A-Za-z0-9_]*" in text
     assert text.index('"$HOME/.local/bin/ah"') < text.index("command -v ah")  # the fixed place before PATH
+    # the comment claims only what the script does: no "nothing from the current directory" overstatement
+    assert "does not constrain" in text and "v0.4.0 release" in text
 
 
 def test_plugin_launcher_ref_is_never_a_moving_name():
@@ -330,7 +362,7 @@ def test_plugin_launcher_ref_is_never_a_moving_name():
     assert len(refs) == 1, "exactly one AH_REF assignment"
     moving = {"main", "master", "head", "develop", "trunk", "latest", "stable", "origin/main", "refs/heads/main"}
     assert refs[0] and refs[0].casefold() not in moving and not refs[0].casefold().startswith("refs/heads/")
-    assert re.fullmatch(r"v\d+\.\d+\.\d+|[0-9a-f]{40}", refs[0]), refs[0]  # a release tag or a full commit SHA
+    assert re.fullmatch(r"[0-9a-f]{40}", refs[0]), refs[0]  # a full commit SHA (a release tag can be moved)
     # the reminder sits next to the pin: the pinned release must be the first one that has the hotfix
     before_pin = text.split('AH_REF="')[0]
     assert "first release" in before_pin.splitlines()[-1] or "first release" in "\n".join(before_pin.splitlines()[-6:])

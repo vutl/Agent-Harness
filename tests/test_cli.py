@@ -58,7 +58,10 @@ def test_doctor_shows_host_test_policy(repo, isolated_home, monkeypatch, capsys)
     (isolated_home / "config.toml").write_text(
         f"[projects.{json.dumps(str(repo.resolve()))}.tests]\nunsandboxed = true\n")
     cli.main(["doctor"])
-    assert "user opt-in" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "user opt-in" in out
+    # the opt-in is bound to the command, and doctor says where the first-use record lives (the user config dir)
+    assert "bound to the test command" in out and str(isolated_home / "host-tests-optin") in out
 
 
 def test_init_writes_config_gitignore_agents_and_ci(repo, capsys):
