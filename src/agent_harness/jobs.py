@@ -21,6 +21,8 @@ from typing import IO, Any
 from .config import Settings
 from .gitops import path_occupied
 
+_START_JOB = b"1"
+
 
 class JobCollision(ValueError):
     pass
@@ -61,13 +63,17 @@ def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: P
         reserve(meta_path).close()
         with reserve(log_path) as log:
             process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
-                                        stdin=subprocess.DEVNULL, env=env, start_new_session=True)
-        meta = {"id": job_id, "kind": kind, "argv": argv, "pid": process.pid, "cwd": str(cwd), "started": time.time()}
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stored:
-            pending = Path(stored.name)
-            owned.append(pending)
-            json.dump(meta, stored, indent=1)
-        pending.replace(meta_path)
+                                        stdin=subprocess.PIPE, bufsize=0, env=env, start_new_session=True)
+        assert process.stdin is not None
+        with process.stdin as launch:
+            meta = {"id": job_id, "kind": kind, "argv": argv, "pid": process.pid,
+                    "cwd": str(cwd), "started": time.time()}
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stored:
+                pending = Path(stored.name)
+                owned.append(pending)
+                json.dump(meta, stored, indent=1)
+            pending.replace(meta_path)
+            launch.write(_START_JOB)
     except BaseException:
         if process is not None:
             with contextlib.suppress(ProcessLookupError):
@@ -147,7 +153,10 @@ def cancel(settings: Settings, job_id: str) -> bool:
 
 def _run(exit_file: str, argv: list[str]) -> int:
     """Runner: run the command, then record its exit code (also on SIGTERM)."""
-    child = subprocess.Popen(argv)
+    # The parent sends this byte only after the job can be polled. EOF aborts the launch.
+    if sys.stdin.buffer.read(1) != _START_JOB:
+        return 1
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
 
     def forward(signum: int, _frame: Any) -> None:
         child.send_signal(signum)

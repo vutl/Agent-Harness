@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -142,11 +144,11 @@ def test_mcp_retries_metadata_collision_before_starting_a_child(settings, monkey
 
     def popen(command, **kwargs):
         starts.append(command)
-        return SimpleNamespace(pid=123)
+        return SimpleNamespace(pid=123, stdin=io.BytesIO())
 
     monkeypatch.setattr(Path, "open", race)
     monkeypatch.setattr(jobs, "_children", {})
-    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, DEVNULL=-3))
+    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, PIPE=-1))
     response = mcp.call_tool("harness_do", {"repo": str(settings.root), "task": "task", "plan": "plan"})
     assert "run_id='do-stamp-free'" in response
     assert len(starts) == 1 and starts[0][starts[0].index("--run-id") + 1] == "do-stamp-free"
@@ -166,7 +168,7 @@ def test_jobs_roll_back_reservations_if_launch_fails(settings, monkeypatch):
         assert jobs.status(settings, "failed") is None
         raise OSError("launch failed")
 
-    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, DEVNULL=-3))
+    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, PIPE=-1))
     with pytest.raises(OSError, match="launch failed"):
         jobs.start(settings, "failed", "test", ["worker"], cwd=settings.root)
     assert list(directory.iterdir()) == []
@@ -178,13 +180,13 @@ def test_jobs_kill_and_reap_the_worker_if_metadata_publication_fails(settings, m
 
     def popen(*args, **kwargs):
         lifecycle.append("start")
-        return SimpleNamespace(pid=123, wait=lambda: lifecycle.append("wait"))
+        return SimpleNamespace(pid=123, stdin=io.BytesIO(), wait=lambda: lifecycle.append("wait"))
 
     def replace(path, destination):
         assert destination == directory / "failed.json" and json.loads(path.read_text())["pid"] == 123
         raise OSError("publication failed")
 
-    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, DEVNULL=-3))
+    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, PIPE=-1))
     monkeypatch.setattr(jobs.os, "killpg", lambda pid, sig: lifecycle.append((pid, sig)))
     monkeypatch.setattr(Path, "replace", replace)
     with pytest.raises(OSError, match="publication failed"):
@@ -192,6 +194,50 @@ def test_jobs_kill_and_reap_the_worker_if_metadata_publication_fails(settings, m
     assert lifecycle == ["start", (123, jobs.signal.SIGKILL), "wait"]
     assert "failed" not in jobs._children
     assert list(directory.iterdir()) == []
+
+
+def test_jobs_publication_failure_prevents_real_runner_from_launching(settings, monkeypatch):
+    directory = jobs.jobs_dir(settings)
+    marker = settings.root / "command-started"
+    command = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
+    runners = []
+    real_popen = subprocess.Popen
+
+    def capture_runner(*args, **kwargs):
+        runner = real_popen(*args, **kwargs)
+        runners.append(runner)
+        return runner
+
+    def replace(path, destination):
+        runner, = runners
+        assert destination == directory / "failed.json"
+        assert json.loads(path.read_text())["pid"] == runner.pid
+        # Keep publication pending long enough for an ungated runner to launch and exit.
+        with pytest.raises(subprocess.TimeoutExpired):
+            runner.wait(timeout=1)
+        assert not marker.exists()
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(jobs.subprocess, "Popen", capture_runner)
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(OSError, match="publication failed"):
+        jobs.start(settings, "failed", "test", command, cwd=settings.root)
+    runner, = runners
+    with pytest.raises(ChildProcessError):
+        os.waitpid(runner.pid, os.WNOHANG)
+    assert not marker.exists()
+    assert "failed" not in jobs._children
+    assert list(directory.iterdir()) == []
+
+
+def test_jobs_runner_aborts_on_eof_without_starting_command(tmp_path):
+    marker = tmp_path / "command-started"
+    exit_file = tmp_path / "job.exit"
+    command = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
+    result = subprocess.run([sys.executable, "-m", "agent_harness.jobs", str(exit_file), *command],
+                            input=b"", timeout=10, check=False)
+    assert result.returncode == 1
+    assert not marker.exists() and not exit_file.exists()
 
 
 def wait_for(predicate, seconds=10):
