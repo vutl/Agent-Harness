@@ -541,3 +541,74 @@ def test_api_call_usage_across_turns(settings, monkeypatch, tmp_path):
     result = engines.run_role(settings, "api_role", "read app.py", cwd=settings.root, log_dir=tmp_path)
     assert result.ok and result.text == "done"
     assert result.usage == {"input": 30, "output": 20, "cached": 300, "total": None}
+
+
+def test_quota_tokens():
+    assert engines.quota_tokens({"input": 100, "output": 20, "cached": 50, "total": None}) == 125
+    assert engines.quota_tokens({"input": 100, "output": 20, "cached": None, "total": 9999}) == 120
+    assert engines.quota_tokens({"input": None, "output": None, "cached": None, "total": 77}) == 77
+    assert engines.quota_tokens({"input": 5, "output": None, "cached": None, "total": 77}) == 77
+    assert engines.quota_tokens(engines.empty_usage()) is None  # unmeasured: never a guess
+    assert engines.quota_tokens({"input": 0, "output": 0, "cached": None, "total": None}) == 0
+
+
+def test_codex_call_usage_from_json_events_without_footer():
+    out = ('{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":20,"output_tokens":30}}\n'
+           '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":5}}\n')
+    usage = engines.codex_call_usage(out)
+    assert usage == {"input": 110, "output": 35, "cached": 20, "total": None}
+    assert engines.quota_tokens(usage) == 110 + 35 + 2
+
+
+def test_run_codex_sets_capped_on_exit_minus_two(settings, monkeypatch, tmp_path):
+    codex_accounts(monkeypatch, "a")
+    monkeypatch.setattr(engines, "run_cli", lambda cmd, prompt, **kw: ("", "CAPPED: output exceeded", -2))
+    capped = engines.run_codex(settings, "reviewer", "hi", cwd=settings.root, log_dir=tmp_path)
+    assert capped.capped is True and capped.ok is False
+    monkeypatch.setattr(engines, "run_cli", lambda cmd, prompt, **kw: (
+        Path(cmd[cmd.index("-o") + 1]).write_text("ok"), "", "", 0)[1:])
+    normal = engines.run_codex(settings, "reviewer", "hi", cwd=settings.root, log_dir=tmp_path)
+    assert normal.capped is False and normal.ok
+
+
+def test_run_role_forwards_max_tokens_to_codex_only(settings, monkeypatch, tmp_path):
+    seen = []
+
+    def fake_codex(s, role, prompt, **kwargs):
+        seen.append(("codex", role, kwargs.get("max_tokens", "absent")))
+        return engines.CallResult(ok=True, text="x", role=role, model="m", account="a", seconds=0, log_path=None)
+
+    def fake_claude(s, role, prompt, **kwargs):
+        seen.append(("claude", role, kwargs.get("max_tokens", "absent")))
+        return engines.CallResult(ok=True, text="x", role=role, model="m", account="a", seconds=0, log_path=None)
+
+    monkeypatch.setattr(engines, "run_codex", fake_codex)
+    monkeypatch.setattr(engines, "run_claude", fake_claude)
+    engines.run_role(settings, "reviewer", "p", log_dir=tmp_path)
+    engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, max_tokens=500)
+    engines.run_role(settings, "reviewer_claude", "p", log_dir=tmp_path, max_tokens=500)
+    assert seen == [("codex", "reviewer", "absent"), ("codex", "reviewer", 500),
+                    ("claude", "reviewer_claude", "absent")]
+
+
+def test_run_role_keeps_max_tokens_through_a_fallback_hop(settings, monkeypatch, tmp_path):
+    seen = []
+
+    def fake_codex(s, role, prompt, **kwargs):
+        seen.append((role, kwargs.get("max_tokens", "absent")))
+        if role == "reviewer":
+            raise engines.QuotaExhausted("limit")
+        return engines.CallResult(ok=True, text="x", role=role, model="m", account="a", seconds=0, log_path=None)
+
+    settings.data["roles"]["reviewer_codex2"] = {"engine": "codex", "model": "gpt-6-astra", "sandbox": "read-only"}
+    settings.data["roles"]["reviewer"]["fallback"] = "reviewer_codex2"
+    monkeypatch.setattr(engines, "run_codex", fake_codex)
+    engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, max_tokens=300)
+    engines.run_role(settings, "reviewer", "p", log_dir=tmp_path)
+    assert seen == [("reviewer", 300), ("reviewer_codex2", 300), ("reviewer", "absent"), ("reviewer_codex2", "absent")]
+
+
+def test_run_role_propagates_capped(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "run_codex", lambda s, role, prompt, **kw: engines.CallResult(
+        ok=False, text="", role=role, model="m", account="a", seconds=0, log_path=None, capped=True))
+    assert engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, max_tokens=1).capped is True

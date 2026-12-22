@@ -617,3 +617,195 @@ def test_execute_outcome_and_on_child_pgid(repo, settings, monkeypatch):
     assert outcome.open_issues == []
     assert outcome.head == git(outcome.worktree, "rev-parse", "HEAD")
     assert outcome.usage == {"input": 150, "output": 25, "cached": 10, "total": None}
+
+
+# --- test outcomes, write_git, token caps, baseline_ref ---------------------------------------
+
+@pytest.mark.parametrize("command,outcome,passed", [
+    ("exit 0", "passed", True), ("echo FAILED t::x; exit 1", "failed", False), ("exit 127", "blocked", False),
+    ("exit 126", "blocked", False), ("", "not_configured", True), ("kill -9 $$", "failed", False),
+])
+def test_run_tests_returns_outcome_attribute(settings, tmp_path, command, outcome, passed):
+    settings.data["tests"] = {"command": command}
+    result = pipeline.run_tests(settings, settings.root, tmp_path / "log")
+    assert result.outcome == outcome and result[0] is passed
+    flag, summary = result  # still unpacks and compares as the plain 2-tuple
+    assert result == (passed, summary) and isinstance(result, tuple) and len(result) == 2
+    assert pipeline.run_tests_outcome(settings, settings.root, tmp_path / "log2") == pipeline.TestOutcome(
+        outcome, summary)
+
+
+def test_run_tests_outcome_enum(settings, tmp_path, monkeypatch):
+    settings.data["tests"] = {"command": "true", "timeout": 1}
+    cases = {"exit 0": "passed", "exit 3": "failed", "nonexistent-cmd-xyz": "blocked", "sleep 5": "failed",
+             "": "not_configured"}
+    for command, expected in cases.items():
+        settings.data["tests"]["command"] = command
+        assert pipeline.run_tests_outcome(settings, settings.root, tmp_path / "log").outcome == expected
+    settings.data["tests"]["command"] = "true"
+    monkeypatch.setattr(pipeline.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no shell")))
+    assert pipeline.run_tests_outcome(settings, settings.root, tmp_path / "log").outcome == "blocked"
+
+
+def test_judge_outcome_only_judges_passed_and_failed():
+    out = "FAILED t::a - x\n"
+    assert pipeline.judge_outcome("failed", "s", out, {"t::a"})[0] == "passed"
+    assert pipeline.judge_outcome("failed", "s", out, {"t::other"})[:1] == ("failed",)
+    for outcome in ("blocked", "not_configured", "skipped"):
+        assert pipeline.judge_outcome(outcome, "s", out, {"t::a"}) == (outcome, "s", set())
+
+
+def exec_roles(monkeypatch, *, usage=None, capped=False, write=lambda cwd, n: (cwd / "f.py").write_text(str(n))):
+    calls = []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append((role, kwargs))
+        if role == "executor":
+            write(cwd, len([c for c in calls if c[0] == "executor"]))
+            text = "done"
+        else:
+            text = json.dumps({"verdict": "approve", "issues": []})
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None,
+                                  usage=usage if usage is not None else engines.empty_usage(),
+                                  capped=capped and role == "executor")
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    return calls
+
+
+def test_execute_accepts_plain_tuple_run_tests(settings, monkeypatch):
+    settings.data["tests"] = {"command": "true", "baseline": False}
+    seen = []
+
+    def plain(settings, cwd, log, override=None):
+        seen.append(1)
+        log.write_text("FAILED t::x - boom\n" if len(seen) == 1 else "ok")
+        return (len(seen) > 1, "result")
+
+    monkeypatch.setattr(pipeline, "run_tests", plain)
+    exec_roles(monkeypatch)
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "plain-tuple"), task="t", plan="p",
+                               executor="executor", max_rounds=1)
+    assert outcome.status == "ready" and outcome.rounds == 2 and outcome.tests_status == "passed"
+
+
+def test_execute_blocked_returns_immediately(settings, monkeypatch):
+    settings.data["tests"] = {"command": "exit 127", "baseline": False}
+    calls = exec_roles(monkeypatch)
+    run = pipeline.Run.new(settings, "blocked-round")
+    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=3)
+    assert outcome.status == "blocked" and outcome.tests_status == "blocked" and outcome.rounds == 1
+    assert [role for role, _ in calls] == ["executor"]  # no reviewer, no further rounds
+    meta = json.loads((run.dir / "run.json").read_text())
+    assert meta["status"] == "blocked" and meta["tests_status"] == "blocked"
+    assert (run.dir / "report.md").is_file()
+
+
+def test_execute_blocked_baseline_returns_before_executor(settings, monkeypatch):
+    settings.data["tests"] = {"command": "exit 127"}
+    calls = exec_roles(monkeypatch)
+    run = pipeline.Run.new(settings, "blocked-base")
+    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=3)
+    assert calls == [] and outcome.status == "blocked" and outcome.executor_calls == 0
+    meta = json.loads((run.dir / "run.json").read_text())
+    assert meta["status"] == "blocked" and meta["baseline_outcome"] == "blocked"
+
+
+def test_execute_baseline_ref_samples_given_ref(repo, settings, monkeypatch):
+    settings.data["tests"] = {"command": "true"}
+    git(repo, "checkout", "-q", "-b", "other")
+    (repo / "other.txt").write_text("o")
+    git(repo, "add", "other.txt")
+    git(repo, "commit", "-q", "-m", "other")
+    other = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    sampled = []
+    real = pipeline._sample_baseline_on_base
+
+    def spy(settings, base, log, override):
+        sampled.append(base)
+        return real(settings, base, log, override)
+
+    monkeypatch.setattr(pipeline, "_sample_baseline_on_base", spy)
+    exec_roles(monkeypatch)
+    run = pipeline.Run.new(settings, "baseline-ref")
+    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=0,
+                               baseline_ref="other")
+    assert sampled == [other] and outcome.base == git(repo, "rev-parse", "main")
+    assert json.loads((run.dir / "run.json").read_text())["baseline_base"] == other  # a sha, not the ref name
+    sampled.clear()
+    pipeline.execute(settings, run=pipeline.Run.new(settings, "baseline-none"), task="t", plan="p",
+                     executor="executor", max_rounds=0, base_ref="main")
+    assert sampled == []  # without baseline_ref the in-worktree sample is used
+
+
+def test_execute_write_git_false_omits_dot_git(settings, monkeypatch):
+    calls = exec_roles(monkeypatch)
+    pipeline.execute(settings, run=pipeline.Run.new(settings, "no-git"), task="t", plan="p", executor="executor",
+                     max_rounds=0, write_git=False)
+    assert calls[0][1]["add_dirs"] == []
+
+
+def test_pipeline_still_passes_dot_git(settings, monkeypatch):
+    calls = exec_roles(monkeypatch)
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="with-git", max_rounds=0)
+    assert status == "ready" and calls[0][1]["add_dirs"] == [settings.root / ".git"]
+    assert all("max_tokens" not in kwargs for _role, kwargs in calls)  # existing fakes never see the new kwarg
+
+
+def test_execute_token_cap_passes_remaining_and_counts_usage(settings, monkeypatch):
+    usage = {"input": 30, "output": 10, "cached": 100, "total": None}
+    calls = exec_roles(monkeypatch, usage=usage)
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "cap-remaining"), task="t", plan="p",
+                               executor="executor", max_rounds=0, token_cap=1000)
+    assert [kwargs["max_tokens"] for _role, kwargs in calls] == [1000, 1000 - 50]
+    assert outcome.tokens_used == 100 and outcome.unmeasured_calls == 0
+    assert (outcome.executor_calls, outcome.reviewer_calls) == (1, 1)
+
+
+def test_execute_token_cap_remaining_zero_spawns_nothing(settings, monkeypatch):
+    usage = {"input": 60, "output": 40, "cached": 0, "total": None}
+    calls = exec_roles(monkeypatch, usage=usage)
+    # the executor call uses the whole cap: the reviewer must not run
+    run = pipeline.Run.new(settings, "cap-reviewer")
+    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=2,
+                               token_cap=100)
+    assert [role for role, _ in calls] == ["executor"] and outcome.status == "budget_stopped"
+    assert json.loads((run.dir / "run.json").read_text())["status"] == "budget_stopped"
+    # a cap that is already spent: nothing at all
+    calls.clear()
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "cap-zero"), task="t", plan="p",
+                               executor="executor", max_rounds=2, token_cap=0)
+    assert calls == [] and outcome.status == "budget_stopped" and outcome.rounds == 0
+    # a spent cap before the second round
+    calls.clear()
+    usage_two = {"input": 30, "output": 20, "cached": 0, "total": None}
+    calls = exec_roles(monkeypatch, usage=usage_two, write=lambda cwd, n: (cwd / "f.py").write_text(str(n)))
+    settings.data["tests"] = {"command": "test -f never", "baseline": False}
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "cap-round2"), task="t", plan="p",
+                               executor="executor", max_rounds=3, token_cap=100)
+    assert [role for role, _ in calls] == ["executor", "reviewer"] and outcome.rounds == 1
+    assert outcome.status == "budget_stopped" and outcome.tokens_used == 100  # round 2 never started
+
+
+def test_execute_token_cap_stops_on_capped(settings, monkeypatch):
+    calls = exec_roles(monkeypatch, capped=True, usage={"input": 5, "output": 5, "cached": 0, "total": None})
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "capped"), task="t", plan="p",
+                               executor="executor", max_rounds=2, token_cap=10_000)
+    assert outcome.status == "budget_stopped" and [role for role, _ in calls] == ["executor"]
+    assert outcome.tokens_used == 10 and outcome.rounds == 1
+
+
+def test_execute_unmeasured_only_when_all_usage_is_unknown(settings, monkeypatch):
+    exec_roles(monkeypatch, usage={"input": 10, "output": 5, "cached": None, "total": None})
+    measured = pipeline.execute(settings, run=pipeline.Run.new(settings, "measured"), task="t", plan="p",
+                                executor="executor", max_rounds=0)
+    assert measured.unmeasured_calls == 0 and measured.tokens_used == 30
+    exec_roles(monkeypatch, usage=engines.empty_usage())
+    unknown = pipeline.execute(settings, run=pipeline.Run.new(settings, "unknown"), task="t", plan="p",
+                               executor="executor", max_rounds=0, token_cap=5)
+    assert unknown.unmeasured_calls == 2 and unknown.tokens_used == 0 and unknown.status == "ready"
+    exec_roles(monkeypatch, usage={"input": None, "output": None, "cached": None, "total": 7})
+    total_only = pipeline.execute(settings, run=pipeline.Run.new(settings, "total-only"), task="t", plan="p",
+                                  executor="executor", max_rounds=0)
+    assert total_only.unmeasured_calls == 0 and total_only.tokens_used == 14

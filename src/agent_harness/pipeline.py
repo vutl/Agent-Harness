@@ -21,7 +21,7 @@ from typing import Any
 
 from . import gitops
 from .config import PACKAGE_DIR, Settings
-from .engines import BudgetExhausted, QuotaExhausted, combine_usage, empty_usage, run_role
+from .engines import BudgetExhausted, QuotaExhausted, combine_usage, empty_usage, quota_tokens, run_role
 
 PROMPTS = PACKAGE_DIR / "prompts"
 VERDICT_SCHEMA = PACKAGE_DIR / "schemas" / "verdict.json"
@@ -148,22 +148,73 @@ def judge_tests(passed: bool, summary: str, output: str, baseline: set[str]) -> 
     return False, summary, new
 
 
-def run_tests(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> tuple[bool, str]:
+@dataclass
+class TestOutcome:
+    """Result of one test run: ``outcome`` is passed|failed|blocked|not_configured|skipped."""
+
+    __test__ = False  # not a pytest class
+
+    outcome: str
+    summary: str
+
+
+class TestRun(tuple):
+    """``(passed, summary)`` that also carries the outcome enum. Unpacks and compares as a 2-tuple."""
+
+    __test__ = False
+
+    outcome: str
+
+    def __new__(cls, passed: bool, summary: str, outcome: str) -> TestRun:
+        run = super().__new__(cls, (passed, summary))
+        run.outcome = outcome
+        return run
+
+
+def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestOutcome:
     command = tests_command(settings, override)
     if not command:
         log.write_text("no test command configured\n", encoding="utf-8")
-        return True, "no test command configured ([tests] command)"
+        return TestOutcome("not_configured", "no test command configured ([tests] command)")
     timeout = int(settings.section("tests").get("timeout", 1800))
+    blocked = False
     try:
         completed = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         output, code = (completed.stdout or "") + (completed.stderr or ""), completed.returncode
+        blocked = code in (126, 127)  # the command could not be run at all
     except subprocess.TimeoutExpired:
         output, code = f"tests timed out after {timeout}s", -1
+    except OSError as exc:
+        output, code, blocked = f"tests could not run: {exc}", -1, True
     log.write_text(output, encoding="utf-8")
     summary = next((line for line in reversed(output.splitlines())
                     if any(word in line for word in (" passed", " failed", "Tests:", "ok ", "FAIL"))),
                    output[-300:])
-    return code == 0, summary.strip() or f"exit code {code}"
+    outcome = "blocked" if blocked else "passed" if code == 0 else "failed"
+    return TestOutcome(outcome, summary.strip() or f"exit code {code}")
+
+
+def run_tests_outcome(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestOutcome:
+    return _run_test_command(settings, cwd, log, override)
+
+
+def run_tests(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestRun:
+    result = _run_test_command(settings, cwd, log, override)
+    return TestRun(result.outcome in ("passed", "not_configured"), result.summary, result.outcome)
+
+
+def outcome_of(result: Any) -> str:
+    """The outcome enum of a ``run_tests`` result; plain ``(passed, summary)`` tuples work too."""
+    return getattr(result, "outcome", None) or ("passed" if result[0] else "failed")
+
+
+def judge_outcome(outcome: str, summary: str, output: str, baseline: set[str]) -> tuple[str, str, set[str]]:
+    """``judge_tests`` on the enum: only ``passed`` and ``failed`` are judged, never ``blocked``,
+    ``not_configured`` or ``skipped``."""
+    if outcome not in ("passed", "failed"):
+        return outcome, summary, set()
+    passed, summary, new = judge_tests(outcome == "passed", summary, output, baseline)
+    return ("passed" if passed else "failed"), summary, new
 
 
 class RunCollision(RuntimeError):
@@ -308,6 +359,10 @@ class ExecOutcome:
     tests_summary: str
     open_issues: list[dict[str, Any]]
     usage: dict[str, int | None]
+    executor_calls: int = 0
+    reviewer_calls: int = 0
+    tokens_used: int = 0  # sum of the known quota tokens of all calls
+    unmeasured_calls: int = 0  # calls whose usage carries no token count
 
 
 def _next_round(run_dir: Path) -> int:
@@ -364,16 +419,23 @@ def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run)
 def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str, max_rounds: int,
             tests_override: str | None = None, base_ref: str = "HEAD", branch: str | None = None,
             resume_worktree: Path | None = None,
-            on_child: Callable[[int], None] | None = None) -> ExecOutcome:
+            on_child: Callable[[int], None] | None = None, write_git: bool = True,
+            token_cap: int | None = None, baseline_ref: str | None = None) -> ExecOutcome:
+    """Executor → tests → review rounds in a worktree.
+
+    ``write_git=False`` withholds write access to ``.git`` (the caller commits). ``token_cap`` bounds
+    the quota tokens of all calls: nothing is spawned once it is spent. ``baseline_ref`` samples the
+    failing-test baseline on that ref instead of on the worktree's base.
+    """
     meta_path = run.dir / "run.json"
     existing_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    root = gitops._root(settings)
     if resume_worktree is not None:
         resolved_branch = branch or gitops.worktree_names(settings, run.id)[1]
         worktree = gitops.validate_resume_worktree(settings, resume_worktree, resolved_branch)
         staged_problems = gitops.unsafe_staged(settings, worktree)
         if staged_problems:
             raise gitops.GitError("refusing to resume with unsafe staged changes:\n  " + "\n  ".join(staged_problems))
-        root = gitops._root(settings)
         base_candidate = str(existing_meta["base"]) if base_ref == "HEAD" and existing_meta.get("base") else base_ref
         base = gitops.git("rev-parse", "--verify", "--end-of-options", f"{base_candidate}^{{commit}}", cwd=root)
         ancestor_check = gitops.git_process("merge-base", "--is-ancestor", base, "HEAD", cwd=worktree)
@@ -383,6 +445,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     else:
         worktree, base, resolved_branch = gitops.create_worktree(settings, run.id, base_ref=base_ref, branch=branch)
         start_round = 1
+    baseline_sha = (gitops.git("rev-parse", "--verify", "--end-of-options", f"{baseline_ref}^{{commit}}", cwd=root)
+                    if baseline_ref is not None else None)
     run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000])
     protect = ", ".join(settings.protect() + list(settings.section("worktree").get("link") or []))
     command = tests_command(settings, tests_override)
@@ -390,45 +454,109 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     feedback = ""
     status = "changes"
     open_issues: list[dict[str, Any]] = []
+    call_usages: list[dict[str, int | None]] = []
+    rounds_run = 0
+    executor_calls = reviewer_calls = 0
+    tests_status = "not configured" if not command else "unknown"
+    tests_summary = "no test command configured ([tests] command)" if not command else ""
+
+    def conclude(final: str) -> ExecOutcome:
+        head = gitops.git("rev-parse", "HEAD", cwd=worktree)
+        commits = gitops.git("log", "--oneline", f"{base}..HEAD", cwd=worktree)
+        run.meta(status=final, tests_status=tests_status)
+        run.log(f"status: {final}; branch {resolved_branch} in {worktree}")
+        run.finish(["", "## Commits", "", commits or "(none)"])
+        measured = [quota_tokens(usage) for usage in call_usages]
+        return ExecOutcome(
+            status=final,
+            branch=resolved_branch,
+            worktree=worktree,
+            base=base,
+            head=head,
+            rounds=rounds_run,
+            tests_status=tests_status,
+            tests_summary=tests_summary,
+            open_issues=open_issues,
+            usage=combine_usage(call_usages, ignore_empty=False) if call_usages else empty_usage(),
+            executor_calls=executor_calls,
+            reviewer_calls=reviewer_calls,
+            tokens_used=sum(tokens for tokens in measured if tokens is not None),
+            unmeasured_calls=sum(1 for tokens in measured if tokens is None),
+        )
+
+    def tokens_left() -> int | None:
+        if token_cap is None:
+            return None
+        return token_cap - sum(quota_tokens(usage) or 0 for usage in call_usages)
+
     # Failures already on the base are not this change's to fix; agents told to
     # "make the suite pass" otherwise rewrite unrelated tests or fixtures.
     baseline: set[str] = set()
     if command and settings.section("tests").get("baseline", True):
         base_log = run.dir / "tests.base.log"
+        baseline_base = baseline_sha or base
         can_reuse = (resume_worktree is not None and base_log.exists()
-                     and existing_meta.get("baseline_base") == base
-                     and existing_meta.get("baseline_command") == command)
+                     and existing_meta.get("baseline_base") == baseline_base
+                     and existing_meta.get("baseline_command") == command
+                     and existing_meta.get("baseline_outcome") != "blocked")
         if can_reuse:
             base_passed = bool(existing_meta.get("baseline_passed"))
             if not base_passed:
                 baseline = failing_tests(base_log.read_text(encoding="utf-8"))
         else:
-            if resume_worktree is not None:
-                base_passed, base_summary = _sample_baseline_on_base(settings, base, base_log, tests_override)
+            if baseline_sha is not None or resume_worktree is not None:
+                base_result = _sample_baseline_on_base(settings, baseline_base, base_log, tests_override)
             else:
-                base_passed, base_summary = run_tests(settings, worktree, base_log, tests_override)
-            run.meta(baseline_base=base, baseline_command=command, baseline_passed=base_passed)
+                base_result = run_tests(settings, worktree, base_log, tests_override)
+            base_passed, base_summary = base_result
+            base_outcome = outcome_of(base_result)
+            run.meta(baseline_base=baseline_base, baseline_command=command, baseline_passed=base_passed,
+                     baseline_outcome=base_outcome)
+            if base_outcome == "blocked":
+                tests_status, tests_summary = "blocked", base_summary
+                run.log(f"tests on base: BLOCKED — {base_summary}; not running the executor")
+                return conclude("blocked")
             if not base_passed:
                 baseline = failing_tests(base_log.read_text(encoding="utf-8"))
                 run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block")
     role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
-    call_usages: list[dict[str, int | None]] = []
-    rounds_run = 0
-    tests_status = "not configured" if not command else "unknown"
-    tests_summary = "no test command configured ([tests] command)" if not command else ""
+
+    def call_kwargs() -> dict[str, Any]:
+        left = tokens_left()
+        return {**role_kwargs, **({"max_tokens": left} if left is not None else {})}
+
     for round_number in range(start_round, start_round + max_rounds + 1):
+        left = tokens_left()
+        if left is not None and left <= 0:
+            run.log("token budget spent; not starting another executor call")
+            return conclude("budget_stopped")
         rounds_run += 1
         round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
         result = run_role(settings, executor,
                           prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
-                          cwd=worktree, log_dir=run.dir, add_dirs=[settings.root / ".git"], timeout=5400,
-                          wait_for_quota=False, **role_kwargs)
+                          cwd=worktree, log_dir=run.dir, add_dirs=[settings.root / ".git"] if write_git else [],
+                          timeout=5400, wait_for_quota=False, **call_kwargs())
         call_usages.append(result.usage)
+        executor_calls += 1
         run.save(f"execute.r{round_number}.md", result.text)
+        if result.capped:
+            run.log("executor call stopped at the token cap")
+            return conclude("budget_stopped")
         stage_and_commit(settings, worktree, f"harness {run.id}: round {round_number}", run)
         test_log = run.dir / f"tests.r{round_number}.log"
-        passed, summary = run_tests(settings, worktree, test_log, tests_override)
-        passed, summary, new_failures = judge_tests(passed, summary, test_log.read_text(encoding="utf-8"), baseline)
+        test_result = run_tests(settings, worktree, test_log, tests_override)
+        passed, summary = test_result
+        outcome = outcome_of(test_result)
+        if outcome == "blocked":
+            tests_status, tests_summary = "blocked", summary
+            run.meta(tests_status=tests_status, tests_summary=summary)
+            run.log(f"execute round {round_number} ({result.model} via {result.account}): "
+                    f"{format_tests(tests_status, summary)}; stopping, no retry")
+            return conclude("blocked")
+        new_failures: set[str] = set()
+        if outcome in ("passed", "failed"):
+            passed, summary, new_failures = judge_tests(passed, summary, test_log.read_text(encoding="utf-8"),
+                                                        baseline)
         tests_status = test_state(settings, passed, tests_override)
         tests_summary = summary
         run.meta(tests_status=tests_status, tests_summary=summary)
@@ -436,6 +564,10 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         unsafe = gitops.unsafe_changes(settings, worktree, base)
         run.log(f"execute round {round_number} ({result.model} via {result.account}): "
                 f"{test_report}")
+        left = tokens_left()
+        if left is not None and left <= 0:
+            run.log("token budget spent; not starting the reviewer")
+            return conclude("budget_stopped")
         if round_number == 1 or not open_issues:
             review_prompt = prompt("review", settings, branch=resolved_branch, base=base, task=task, plan=plan,
                                    tests=test_report)
@@ -446,9 +578,13 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                                    issues=feedback_text(open_issues), tests=test_report)
         review_call = run_role(
             settings, "reviewer", review_prompt,
-            cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False, **role_kwargs)
+            cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False, **call_kwargs())
         call_usages.append(review_call.usage)
+        reviewer_calls += 1
         run.save(f"review.r{round_number}.raw.txt", review_call.text)
+        if review_call.capped:
+            run.log("reviewer call stopped at the token cap")
+            return conclude("budget_stopped")
         review = parse_verdict(review_call.text, ok=review_call.ok)
         run.save(f"review.r{round_number}.json", json.dumps(review, indent=1))
         issues = review_findings(review)
@@ -481,24 +617,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             break
         open_issues = issues
         feedback = feedback_text(issues)
-    head = gitops.git("rev-parse", "HEAD", cwd=worktree)
-    commits = gitops.git("log", "--oneline", f"{base}..HEAD", cwd=worktree)
-    run.meta(status=status)
-    run.log(f"status: {status}; branch {resolved_branch} in {worktree}")
-    run.finish(["", "## Commits", "", commits or "(none)"])
-    total_usage = combine_usage(call_usages, ignore_empty=False) if call_usages else empty_usage()
-    return ExecOutcome(
-        status=status,
-        branch=resolved_branch,
-        worktree=worktree,
-        base=base,
-        head=head,
-        rounds=rounds_run,
-        tests_status=tests_status,
-        tests_summary=tests_summary,
-        open_issues=open_issues,
-        usage=total_usage,
-    )
+    return conclude(status)
 
 
 def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run_id: str | None = None,

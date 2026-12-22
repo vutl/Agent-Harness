@@ -1,0 +1,313 @@
+"""Integration worktree: test-before-commit merges into ``<branch_prefix><goal>``.
+
+Per-node tests are only a pre-check; the merged state is what gets verified.
+
+For each finished coding node, under the integrator lock and the goal fence:
+
+1. start the merge uncommitted (``merge --no-ff --no-commit <attempt head sha>``);
+2. check what the child introduced (``fork..child``) and what the merge staged against the full
+   protected set; any hit aborts the merge like a failing test;
+3. run the tests on the merged tree and judge them against the goal baseline;
+4. only on ``passed`` (or ``not_configured``/``skipped``, recorded as a limitation) commit with
+   ``commit-tree``, advance the branch with a fenced ``update-ref <new> <expected-old>`` and write
+   ``verified_head``, the ``verified`` receipt and node ``done`` in one transaction.
+
+Failure aborts the merge, never rewrites history, and creates at most one ``fix`` node per node.
+Recovery resets the worktree to ``verified_head`` and lets the merge run again: it never adopts an
+unrecorded ``update-ref``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import budget, gitops
+from .config import Settings
+from .core import graph as g
+from .pipeline import TestOutcome, failing_tests, judge_outcome, run_tests_outcome
+
+
+class NeedsHuman(RuntimeError):
+    """The integration state cannot be repaired automatically."""
+
+
+@dataclass
+class Context:
+    settings: Settings
+    store: g.GraphStore
+    fence: g.Fence
+    goal: str
+    worktree: Path
+    branch: str       # the integration branch, e.g. harness/<goal>
+    log_dir: Path
+
+    @property
+    def ref(self) -> str:
+        return f"refs/heads/{self.branch}"
+
+
+@dataclass
+class MergeResult:
+    status: str            # merged | fix_created | blocked | halt
+    detail: str = ""
+    sha: str | None = None
+    fix_node: str | None = None
+    goal_status: str = ""  # for halt: the goal status (needs_human reason)
+
+
+def integration_names(settings: Settings, goal: str) -> tuple[Path, str]:
+    return gitops.worktree_names(settings, goal)
+
+
+@contextlib.contextmanager
+def integrator_lock(settings: Settings, goal: str) -> Iterator[None]:
+    """``flock`` on a file outside the worktree (inside it would dirty the tree). Not a threading lock."""
+    path = settings.state_dir / "locks" / f"{goal}.int.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+# --- state of the integration worktree ----------------------------------------
+
+def _git(ctx: Context, *args: str, check: bool = True) -> str:
+    return gitops.git(*args, cwd=ctx.worktree, check=check)
+
+
+def _merging(ctx: Context) -> bool:
+    return gitops.git_process("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=ctx.worktree).returncode == 0
+
+
+def _dirty(ctx: Context) -> list[str]:
+    links = {path.strip("/") for path in ctx.settings.section("worktree").get("link") or []}
+    return [path for _status, path in gitops.changed_paths(ctx.worktree)
+            if not (path.strip("/") in links and (ctx.worktree / path).is_symlink())]
+
+
+def _abort(ctx: Context) -> None:
+    gitops.git_process("merge", "--abort", cwd=ctx.worktree)
+    if _merging(ctx) or _dirty(ctx):
+        raise NeedsHuman("could not abort the merge cleanly")
+
+
+def recover(ctx: Context) -> bool:
+    """Bring the worktree back to ``verified_head``; True when something had to be repaired.
+
+    The only reset in the design. It drops only commits that were never verified, because children
+    branch only from ``verified_head``. Raises ``NeedsHuman`` if the tree is still dirty afterwards
+    (it never runs ``clean``).
+    """
+    with integrator_lock(ctx.settings, ctx.goal):
+        ctx.store.check(ctx.fence)
+        verified = ctx.store.goal(ctx.goal)["verified_head"]
+        if _git(ctx, "symbolic-ref", "-q", "HEAD", check=False) != ctx.ref:
+            raise NeedsHuman(f"integration worktree is not on {ctx.branch}")
+        if not (_merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified):
+            return False
+        gitops.git_process("merge", "--abort", cwd=ctx.worktree)
+        _git(ctx, "reset", "--hard", "-q", verified)
+        if _merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified:
+            raise NeedsHuman("integration worktree is still dirty after reset")
+        with ctx.store.transaction(ctx.fence) as tx:
+            tx.emit("recovered", data={"verified_head": verified})
+        return True
+
+
+# --- fix nodes ---------------------------------------------------------------------
+
+def _fix_base_commit(settings: Settings, verified_head: str, child_head: str, node_id: str) -> str:
+    return gitops.merge_tree_commit(gitops._root(settings), verified_head, child_head,
+                                    f"harness: fix base for {node_id} (verified head + child)")
+
+
+def prepare_fix_base(settings: Settings, store: g.GraphStore, fence: g.Fence, node: dict[str, Any]) -> str:
+    """Recompute a fix node's base from the current ``verified_head`` and the failing child, and persist it.
+
+    The single place that computes it: used when the fix node is created and again by the
+    supervisor when another node has merged since. Raises ``GitError`` (fail closed) on a conflict
+    or a git older than 2.38.
+    """
+    verified = store.goal(fence.goal)["verified_head"]
+    child = node["params"]["child_head_sha"]
+    base = _fix_base_commit(settings, verified, child, node["id"])
+    with store.transaction(fence) as tx:
+        tx.set_node(node["id"], params={**node["params"], "fix_base_sha": base})
+        tx.emit("fix_base", node["id"], {"fix_base_sha": base, "verified_head": verified})
+    return base
+
+
+def _fix_node_id(node_id: str) -> str:
+    return f"{node_id}-fix"
+
+
+def _create_fix(ctx: Context, node: dict[str, Any], attempt: dict[str, Any], reason: str) -> MergeResult:
+    """Original → ``failed``; one ``fix`` node that replaces it, based on verified head + child."""
+    verified = ctx.store.goal(ctx.goal)["verified_head"]
+    fix_id = _fix_node_id(node["id"])
+    try:
+        base = _fix_base_commit(ctx.settings, verified, attempt["head_sha"], fix_id)
+    except gitops.GitError as exc:
+        return _halt_node(ctx, node, g.NEEDS_HUMAN, f"fix_base_failed:{node['id']}", f"cannot build a fix base: {exc}")
+    spec = {**node["spec"], "integration_failure": reason[:2000]}
+    params = {"write_set": node["params"].get("write_set", []), "child_head_sha": attempt["head_sha"],
+              "fix_base_sha": base}
+    with ctx.store.transaction(ctx.fence) as tx:
+        tx.set_node(node["id"], g.FAILED, expect=g.MERGING, result={"reason": reason[:500]}, ended=tx.now)
+        tx.add_node(fix_id, kind="fix", backend=node["backend"], role=node["role"], spec=spec, params=params,
+                    replaces=node["id"])
+        for edge in tx.edges():
+            if edge["dst"] == node["id"] and edge["kind"] in ("dep", "overlap"):
+                tx.add_edge(edge["src"], fix_id, edge["kind"])
+        tx.rewrite_deps(node["id"], fix_id)
+        tx.add_edge(fix_id, node["id"], "replaces")
+        tx.emit("fix_created", node["id"], {"fix": fix_id, "fix_base_sha": base, "reason": reason[:500]})
+    return MergeResult("fix_created", detail=reason, fix_node=fix_id)
+
+
+def _halt_node(ctx: Context, node: dict[str, Any], status: str, goal_status: str, detail: str) -> MergeResult:
+    with ctx.store.transaction(ctx.fence) as tx:
+        tx.set_node(node["id"], status, expect=g.MERGING, result={"reason": detail[:500]}, ended=tx.now)
+    return MergeResult("halt", detail=detail, goal_status=goal_status)
+
+
+def _integration_failed(ctx: Context, node: dict[str, Any], attempt: dict[str, Any], reason: str) -> MergeResult:
+    """The merge has been aborted. Fix node (max 1 per node, a fix node never gets one), within budget."""
+    if node["kind"] == "fix" or node.get("replaces"):
+        return _halt_node(ctx, node, g.NEEDS_HUMAN, f"integration_failed:{node['id']}", reason)
+    goal = ctx.store.goal(ctx.goal)
+    limit = budget.limits(ctx.settings)
+    exhausted = budget.exhausted(limit, goal["usage"], elapsed=ctx.store.clock() - goal["created"],
+                                 nodes_total=len(ctx.store.nodes(ctx.goal)), adding_node=True)
+    if exhausted:
+        return _halt_node(ctx, node, g.FAILED, f"budget:{exhausted}", reason)
+    return _create_fix(ctx, node, attempt, reason)
+
+
+# --- the merge ------------------------------------------------------------------------
+
+def _names(raw: str) -> list[str]:
+    return [name for name in raw.split("\0") if name]
+
+
+def merge_node(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> MergeResult:
+    with integrator_lock(ctx.settings, ctx.goal):
+        return _merge_locked(ctx, node, attempt)
+
+
+def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> MergeResult:
+    settings, store, fence = ctx.settings, ctx.store, ctx.fence
+    goal = store.goal(ctx.goal)
+    verified = goal["verified_head"]
+    child = attempt["head_sha"]
+    node_id = node["id"]
+    key = f"merge:{ctx.goal}.{node_id}"
+
+    receipt = store.effect(key)
+    if receipt and receipt["state"] in ("verified", "done"):
+        if not gitops.is_ancestor(ctx.worktree, receipt["sha"], verified):
+            raise NeedsHuman(f"{key} is verified but not part of the verified head")
+        with store.transaction(fence) as tx:
+            tx.set_node(node_id, g.DONE, expect=g.MERGING, ended=tx.now)
+        return MergeResult("merged", sha=receipt["sha"])
+    if _merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified:
+        raise NeedsHuman("integration worktree is not at the verified head; run recovery first")
+
+    store.record_effect(fence, key, "started", node=node_id, kind="merge")
+    merge = gitops.git_process("merge", "--no-ff", "--no-commit", "--no-verify", child, cwd=ctx.worktree)
+    if merge.returncode != 0:
+        detail = (merge.stdout.strip() or merge.stderr.strip()).splitlines()
+        _abort(ctx)
+        return _halt_node(ctx, node, g.NEEDS_HUMAN, f"conflict:{node_id}",
+                          "merge conflict: " + (detail[0] if detail else "merge failed"))
+    if not _merging(ctx):  # the child is already part of the verified head: nothing to merge
+        with store.transaction(fence) as tx:
+            tx.record_effect(key, "verified", node=node_id, sha=verified)
+            tx.set_node(node_id, g.DONE, expect=g.MERGING, ended=tx.now)
+        return MergeResult("merged", sha=verified, detail="already contained")
+
+    # What the child introduced (against the merge-base, so later merges are not reported as reversed
+    # changes) and what the merge staged against HEAD (= verified_head, since nothing is committed yet).
+    fork = gitops.merge_base(ctx.worktree, verified, child)
+    changed = _names(gitops.git("diff", "--name-only", "-z", "--no-renames", f"{fork}..{child}", cwd=ctx.worktree))
+    staged = _names(gitops.git("diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", cwd=ctx.worktree))
+    problems = (gitops.unsafe_changes(settings, ctx.worktree, fork, child)
+                + gitops.unsafe_staged(settings, ctx.worktree)
+                + gitops.protected_violations(settings, changed + staged)
+                + [f"{path}: exists locally (untracked/ignored); a later merge would overwrite it"
+                   for path in gitops.local_paths_at_risk(settings, child, fork)])
+    problems = list(dict.fromkeys(problems))
+    if problems:
+        _abort(ctx)
+        return _integration_failed(ctx, node, attempt, "unsafe merge: " + "; ".join(problems[:10]))
+
+    ctx.log_dir.mkdir(parents=True, exist_ok=True)
+    log = ctx.log_dir / f"integrate.{node_id}.a{attempt['n']}.log"
+    result: TestOutcome = run_tests_outcome(settings, ctx.worktree, log)
+    output = log.read_text(encoding="utf-8") if log.exists() else ""
+    baseline = set(goal["baseline"].get("failing") or [])
+    outcome, summary, new_failures = judge_outcome(result.outcome, result.summary, output, baseline)
+    if outcome == "blocked":
+        _abort(ctx)
+        return _halt_blocked(ctx, node, summary)
+    if outcome == "failed":
+        _abort(ctx)
+        reason = f"tests fail on the merged tree: {summary}"
+        if new_failures:
+            reason += "; new failures: " + ", ".join(sorted(new_failures)[:20])
+        return _integration_failed(ctx, node, attempt, reason)
+
+    tree = gitops.write_tree(ctx.worktree)
+    new = gitops.commit_tree(ctx.worktree, tree, [verified, child],
+                             f"Merge {attempt['branch']} into {ctx.branch}")
+    with store.transaction(fence) as tx:
+        gitops.update_ref(ctx.worktree, ctx.ref, new, verified)
+        tx.set_goal(verified_head=new)
+        tx.record_effect(key, "verified", node=node_id, sha=new)
+        tx.set_node(node_id, g.DONE, expect=g.MERGING, ended=tx.now)
+        if outcome in ("not_configured", "skipped"):
+            tx.emit("limitation", node_id, {"tests": outcome})
+    gitops.git_process("merge", "--quit", cwd=ctx.worktree)
+    return MergeResult("merged", sha=new)
+
+
+def _halt_blocked(ctx: Context, node: dict[str, Any], summary: str) -> MergeResult:
+    with ctx.store.transaction(ctx.fence) as tx:
+        tx.set_node(node["id"], g.ENV_BLOCKED, expect=g.MERGING, result={"reason": f"tests blocked: {summary}"[:500]},
+                    ended=tx.now)
+    return MergeResult("blocked", detail=summary)
+
+
+def final_verify(ctx: Context) -> tuple[str, str]:
+    """Full tests on the integration branch, judged against the goal baseline: (outcome, summary)."""
+    goal = ctx.store.goal(ctx.goal)
+    ctx.log_dir.mkdir(parents=True, exist_ok=True)
+    log = ctx.log_dir / "final.tests.log"
+    result = run_tests_outcome(ctx.settings, ctx.worktree, log)
+    output = log.read_text(encoding="utf-8") if log.exists() else ""
+    outcome, summary, _new = judge_outcome(result.outcome, result.summary, output,
+                                           set(goal["baseline"].get("failing") or []))
+    return outcome, summary
+
+
+def goal_baseline(settings: Settings, worktree: Path, base_sha: str, log_dir: Path) -> dict[str, Any]:
+    """Run the suite once on the goal's base: the failing-test set that integration judges against."""
+    from .pipeline import tests_command
+
+    if not tests_command(settings):
+        return {"base_sha": base_sha, "outcome": "not_configured", "failing": []}
+    if not settings.section("tests").get("baseline", True):
+        return {"base_sha": base_sha, "outcome": "skipped", "failing": []}
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log = log_dir / "baseline.tests.log"
+    result = run_tests_outcome(settings, worktree, log)
+    failing = sorted(failing_tests(log.read_text(encoding="utf-8"))) if result.outcome == "failed" else []
+    return {"base_sha": base_sha, "outcome": result.outcome, "failing": failing}

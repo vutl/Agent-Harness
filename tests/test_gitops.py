@@ -444,3 +444,123 @@ def test_commit_if_staged_refuses_unsafe_staged_and_preserves_index(repo, settin
     git(repo, "add", "big.txt")
     with pytest.raises(gitops.GitError, match="larger than"):
         gitops.commit_if_staged(repo, "should refuse large", settings=settings)
+
+
+# --- helpers for fenced integration ---------------------------------------------------------
+
+def git_version():
+    text = git(Path("."), "--version")
+    return tuple(int(part) for part in text.split()[2].split(".")[:2])
+
+
+def two_branches(repo, *, conflict):
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "left")
+    (repo / "left.txt").write_text("left")
+    if conflict:
+        (repo / "app.py").write_text("left\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "left")
+    left = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "right", base)
+    (repo / "right.txt").write_text("right")
+    if conflict:
+        (repo / "app.py").write_text("right\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "right")
+    right = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    return base, left, right
+
+
+def test_update_ref_is_compare_and_swap(repo):
+    base, left, right = two_branches(repo, conflict=False)
+    gitops.update_ref(repo, "refs/heads/cas", left, "0" * 40)  # create: expects the ref not to exist
+    assert git(repo, "rev-parse", "cas") == left
+    with pytest.raises(gitops.GitError):
+        gitops.update_ref(repo, "refs/heads/cas", right, base)  # stale expected-old value
+    assert git(repo, "rev-parse", "cas") == left
+    gitops.update_ref(repo, "refs/heads/cas", right, left)
+    assert git(repo, "rev-parse", "cas") == right
+
+
+def test_write_tree_and_commit_tree(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "new.txt").write_text("n")
+    git(repo, "add", "new.txt")
+    tree = gitops.write_tree(repo)
+    commit_sha = gitops.commit_tree(repo, tree, [base], "plumbing commit")
+    assert git(repo, "rev-parse", f"{commit_sha}^{{tree}}") == tree
+    assert git(repo, "rev-parse", f"{commit_sha}^") == base
+    assert git(repo, "log", "-1", "--format=%s", commit_sha) == "plumbing commit"
+    assert git(repo, "rev-parse", "HEAD") == base  # nothing moved
+
+
+@pytest.mark.skipif(git_version() < (2, 38), reason="merge-tree --write-tree needs git 2.38")
+def test_merge_tree_commit_clean_and_conflict(repo):
+    base, left, right = two_branches(repo, conflict=False)
+    merged = gitops.merge_tree_commit(repo, left, right, "both")
+    assert git(repo, "rev-parse", f"{merged}^1") == left and git(repo, "rev-parse", f"{merged}^2") == right
+    assert {"left.txt", "right.txt"} <= set(git(repo, "ls-tree", "-r", "--name-only", merged).splitlines())
+    assert git(repo, "rev-parse", "HEAD") == base and git(repo, "status", "--porcelain") == ""
+    c_base, c_left, c_right = two_branches_conflict(repo)
+    with pytest.raises(gitops.GitError, match="cannot merge trees"):
+        gitops.merge_tree_commit(repo, c_left, c_right, "conflict")
+
+
+def two_branches_conflict(repo):
+    git(repo, "branch", "-D", "left", "right")
+    return two_branches(repo, conflict=True)
+
+
+def test_merge_tree_commit_fails_closed_without_support(repo, monkeypatch):
+    """An old git (no ``merge-tree --write-tree``) must raise, never produce a commit."""
+    _base, left, right = two_branches(repo, conflict=False)
+    real = gitops.git_process
+
+    def old_git(*args, cwd, check=False):
+        if args[:1] == ("merge-tree",):
+            return SimpleNamespace(returncode=129, stdout="", stderr="usage: git merge-tree <base-tree> ...")
+        return real(*args, cwd=cwd, check=check)
+
+    monkeypatch.setattr(gitops, "git_process", old_git)
+    with pytest.raises(gitops.GitError, match="cannot merge trees"):
+        gitops.merge_tree_commit(repo, left, right, "x")
+    monkeypatch.setattr(gitops, "git_process", lambda *a, cwd, check=False: SimpleNamespace(
+        returncode=0, stdout="not-a-tree\n", stderr=""))
+    with pytest.raises(gitops.GitError, match="unexpected output"):
+        gitops.merge_tree_commit(repo, left, right, "x")
+
+
+def test_merge_base_and_is_ancestor(repo):
+    base, left, right = two_branches(repo, conflict=False)
+    assert gitops.merge_base(repo, left, right) == base
+    assert gitops.is_ancestor(repo, base, left) and gitops.is_ancestor(repo, left, left)
+    assert not gitops.is_ancestor(repo, left, right) and not gitops.is_ancestor(repo, left, base)
+
+
+@pytest.mark.parametrize("path", [
+    ".git/hooks/pre-commit", "a/.GIT/config", ".github/workflows/ci.yml", ".GitHub/Workflows/ci.yml",
+    ".claude/settings.json", ".Codex/config.toml", ".agent-harness/config.toml", ".envrc", ".vscode/tasks.json",
+    ".ssh/id_ed25519", ".aws/credentials", ".config/gcloud/x", "Library/Keychains/x",
+    "config/.env.local", "deep/dir/.env", "keys/server.pem", "x/id_rsa", "svc/service-account-prod.json",
+    "node_modules/x/y.js", "src/secret_cfg.py", "linked/file",
+])
+def test_protected_violations_flags(repo, settings, path):
+    settings.data["safety"]["protect_extra"] = ["src/secret_cfg.py"]
+    settings.data["worktree"] = {"link": ["linked"]}
+    problems = gitops.protected_violations(settings, [path])
+    assert len(problems) == 1 and problems[0].startswith(path + ":")
+
+
+@pytest.mark.parametrize("path", [
+    "src/app.py", ".github/dependabot.yml", ".github/CODEOWNERS", "docs/env.md", ".env.example", "config/.env.sample",
+    "githooks/x", "vscode/tasks.json", ".vscode/settings.json", "credentials_helper.py",
+])
+def test_protected_violations_allows_ordinary_paths(repo, settings, path):
+    assert gitops.protected_violations(settings, [path]) == []
+
+
+def test_protected_violations_lists_each_bad_path_once(repo, settings):
+    problems = gitops.protected_violations(settings, [".claude/a", "ok.py", ".claude/a", "x/.env"])
+    assert [p.split(":")[0] for p in problems] == [".claude/a", "x/.env"]

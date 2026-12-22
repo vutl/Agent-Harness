@@ -80,6 +80,45 @@ ah review --pr 42 --post           # review any PR and comment on it
 Inside Claude Code or Codex you can simply ask: *"use the harness to add rate
 limiting to the API"*; the installed skill tells the head agent how.
 
+## Orchestrate a task graph
+
+`ah orchestrate` runs a task graph you wrote and approved, one node at a time, on its own branch
+`<branch_prefix><goal>`. Your base branch is never written. Governance (the model allowlist
+`[models] allowed`, `[supervisor]` and its `budget`) lives in your user config.
+
+```bash
+ah orchestrate --graph g.json --dry-run          # validate; print nodes, added edges, budget and graph_hash
+ah orchestrate --graph g.json --approve <hash>   # run it (without the right hash: exit 2, nothing runs)
+ah goal status <goal> [--json]
+ah goal resume <goal>                            # after a crash: reclaims an expired lease and continues
+```
+
+```json
+{"goal_summary": "add rate limiting", "contract": "no new dependencies",
+ "nodes": [
+   {"id": "limiter", "kind": "code", "task": "add a token bucket", "params": {"write_set": ["src/limiter"]}},
+   {"id": "wire", "kind": "code", "task": "use it in the API", "deps": ["limiter"],
+    "params": {"write_set": ["src/api"]}}]}
+```
+
+- **Write sets** list the paths a node may change. `*`, `**` and any glob that could reach `.git`,
+  a protected path (`.github/workflows`, `.claude`, `.env`, keys, credential stores), a secret-shaped
+  file name or a linked runtime input are rejected: name explicit directories (`src/api`,
+  `src/**/*.py`). Within one component `*`, `?` and `[]` match; a whole `**` component spans
+  directories. Nodes whose write sets overlap are serialised automatically.
+- **Each node** runs on an attempt branch based on the verified branch head. Its merge is tested
+  uncommitted on the merged tree and committed only when the tests pass. A failure aborts the merge
+  and creates one `fix` node whose base already contains the failed child.
+- **Test outcomes** are `passed|failed|blocked|not_configured|skipped`. A command that cannot run
+  (exit 126/127) is `blocked`: the node ends `env_blocked`, with no retry, and the goal is never
+  `ready`. A goal is `ready` only if its final tests passed; otherwise `partial`.
+- **Budget** (`[supervisor.budget]`): nodes, executor and review rounds, model calls, wall time and
+  `max_tokens`. Token use is counted as uncached input + output + 0.1 x cached input where the CLI
+  reports it; calls without usage are listed as `unmeasured`, so the token total is then a lower
+  bound. A limit stops the goal in `needs_human` with status `budget:<limit>`.
+- `resume` discards in-flight attempts and re-runs them as attempt N+1 (finished and merged nodes
+  stay). Decomposing a goal into a graph with a model arrives in a later slice.
+
 ## Chat and API-key roles
 
 Without the Codex or Claude CLIs, the harness runs its own agent loop. The loop has read, glob,

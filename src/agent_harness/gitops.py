@@ -374,6 +374,81 @@ def unsafe_changes(settings: Settings, cwd: Path, base: str, head: str = "HEAD")
     return problems
 
 
+def protected_violations(settings: Settings, paths: list[str]) -> list[str]:
+    """Reasons paths (repo-relative, any case) touch the full protected set.
+
+    Beyond ``unsafe_changes``: a ``.git`` component, the shell policy's write-protected and
+    credential-store prefixes, secret-shaped file names at any depth, and the configured
+    ``protect``/``[worktree] link`` rules.
+    """
+    from .core import shell_policy
+
+    protect = settings.protect() + list(settings.section("worktree").get("link") or [])
+    problems = []
+    for path in dict.fromkeys(paths):
+        parts = [part for part in path.split("/") if part]
+        folded = "/".join(parts).casefold()
+        reason = None
+        if any(part.casefold() == ".git" for part in parts):
+            reason = "inside .git"
+        elif any(folded == store.casefold() or folded.startswith(store.casefold() + "/")
+                 for store in shell_policy.PROTECTED_WRITE):
+            reason = "protected write path"
+        elif any(folded == store.casefold() or folded.startswith(store.casefold() + "/")
+                 for store in shell_policy.CREDENTIAL_STORES):
+            reason = "credential store"
+        elif any(shell_policy.secret_name(Path(part)) for part in parts):
+            reason = "secret-shaped file name"
+        elif is_protected(path, protect):
+            reason = "protected path"
+        if reason:
+            problems.append(f"{path}: {reason}")
+    return problems
+
+
+# --- plumbing for fenced integration -----------------------------------------
+
+def update_ref(cwd: Path, ref: str, new: str, old: str) -> None:
+    """Move ``ref`` to ``new`` only while it still is ``old`` (compare-and-swap)."""
+    git("update-ref", ref, new, old, cwd=cwd)
+
+
+def write_tree(cwd: Path) -> str:
+    return git("write-tree", cwd=cwd)
+
+
+def commit_tree(cwd: Path, tree: str, parents: list[str], message: str) -> str:
+    args = ["-c", "commit.gpgsign=false", "commit-tree", tree, "-m", message]
+    for parent in parents:
+        args += ["-p", parent]
+    return git(*args, cwd=cwd)
+
+
+def merge_tree_commit(cwd: Path, first: str, second: str, message: str) -> str:
+    """A commit with both parents whose tree is the clean merge of ``second`` into ``first``.
+
+    Uses ``git merge-tree --write-tree`` (git 2.38+). Raises ``GitError`` on a conflict or an
+    older git, so callers fail closed.
+    """
+    completed = git_process("merge-tree", "--write-tree", first, second, cwd=cwd)
+    if completed.returncode != 0:
+        detail = (completed.stderr.strip() or completed.stdout.strip()).splitlines()
+        raise GitError("cannot merge trees: " + (detail[0] if detail else f"exit {completed.returncode}"))
+    lines = completed.stdout.splitlines()
+    tree = lines[0].strip() if lines else ""
+    if len(tree) not in (40, 64) or any(char not in "0123456789abcdef" for char in tree):
+        raise GitError(f"cannot merge trees: unexpected output {completed.stdout[:80]!r}")
+    return commit_tree(cwd, tree, [first, second], message)
+
+
+def merge_base(cwd: Path, first: str, second: str) -> str:
+    return git("merge-base", first, second, cwd=cwd)
+
+
+def is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
+    return git_process("merge-base", "--is-ancestor", ancestor, descendant, cwd=cwd).returncode == 0
+
+
 def local_paths_at_risk(settings: Settings, branch: str, base: str) -> list[str]:
     """Paths the branch adds that already exist untracked or ignored in the main
     checkout. Merging would make git overwrite them (an ignored directory is
