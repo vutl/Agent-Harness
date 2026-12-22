@@ -7,16 +7,25 @@ started it. Its status is read from these files, so another session can check it
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from .config import Settings
+from .gitops import path_occupied
+
+_START_JOB = b"1"
+
+
+class JobCollision(ValueError):
+    pass
 
 
 def jobs_dir(settings: Settings) -> Path:
@@ -25,18 +34,54 @@ def jobs_dir(settings: Settings) -> Path:
     return path
 
 
+def check_name(settings: Settings, job_id: str) -> None:
+    directory = jobs_dir(settings)
+    for suffix in (".json", ".log", ".exit"):
+        if path_occupied(directory / f"{job_id}{suffix}"):
+            raise JobCollision(f"job {job_id!r} already exists")
+
+
 def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: Path) -> dict[str, Any]:
     directory = jobs_dir(settings)
-    if (directory / f"{job_id}.json").exists():
-        raise ValueError(f"job {job_id!r} already exists")
-    log = open(directory / f"{job_id}.log", "w", encoding="utf-8")  # noqa: SIM115 (handed to the child)
+    check_name(settings, job_id)
+    meta_path = directory / f"{job_id}.json"
+    log_path = directory / f"{job_id}.log"
     command = [sys.executable, "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
     env = {**os.environ, "AGENT_HARNESS_SURFACE": "mcp"}
-    process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                               env=env, start_new_session=True)
-    log.close()
-    meta = {"id": job_id, "kind": kind, "argv": argv, "pid": process.pid, "cwd": str(cwd), "started": time.time()}
-    (directory / f"{job_id}.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    owned: list[Path] = []
+    process = None
+
+    def reserve(path: Path) -> IO[str]:
+        try:
+            handle = path.open("x", encoding="utf-8")
+        except FileExistsError as exc:
+            raise JobCollision(f"job {job_id!r} already exists") from exc
+        owned.append(path)
+        return handle
+
+    try:
+        reserve(meta_path).close()
+        with reserve(log_path) as log:
+            process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.PIPE, bufsize=0, env=env, start_new_session=True)
+        assert process.stdin is not None
+        with process.stdin as launch:
+            meta = {"id": job_id, "kind": kind, "argv": argv, "pid": process.pid,
+                    "cwd": str(cwd), "started": time.time()}
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stored:
+                pending = Path(stored.name)
+                owned.append(pending)
+                json.dump(meta, stored, indent=1)
+            pending.replace(meta_path)
+            launch.write(_START_JOB)
+    except BaseException:
+        if process is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        for path in reversed(owned):
+            path.unlink(missing_ok=True)
+        raise
     _children[job_id] = process
     return meta
 
@@ -57,9 +102,13 @@ def _alive(pid: int) -> bool:
 def status(settings: Settings, job_id: str) -> dict[str, Any] | None:
     directory = jobs_dir(settings)
     path = directory / f"{job_id}.json"
-    if not path.exists():
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
-    meta = json.loads(path.read_text(encoding="utf-8"))
+    if not raw:  # reserved by a job that has not published its metadata yet
+        return None
+    meta = json.loads(raw)
     exit_file = directory / f"{job_id}.exit"
     child = _children.get(job_id)
     if child is not None:
@@ -104,7 +153,10 @@ def cancel(settings: Settings, job_id: str) -> bool:
 
 def _run(exit_file: str, argv: list[str]) -> int:
     """Runner: run the command, then record its exit code (also on SIGTERM)."""
-    child = subprocess.Popen(argv)
+    # The parent sends this byte only after the job can be polled. EOF aborts the launch.
+    if sys.stdin.buffer.read(1) != _START_JOB:
+        return 1
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
 
     def forward(signum: int, _frame: Any) -> None:
         child.send_signal(signum)

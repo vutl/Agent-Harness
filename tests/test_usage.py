@@ -101,10 +101,97 @@ def test_exhausted_budget_stops_a_claude_role_before_the_call(repo, isolated_hom
     assert "budget warning: 85%" in capsys.readouterr().err
     book.record(engine="claude", role="x", total_tokens=200)
     monkeypatch.setattr(engines, "run_cli", lambda *a, **k: pytest.fail("called past the budget"))
-    with pytest.raises(engines.QuotaExhausted, match="budget reached"):
+    with pytest.raises(engines.BudgetExhausted, match="budget reached"):
         engines.run_claude(settings, "reviewer_claude", "p", cwd=repo, log_dir=repo / "logs")
     # Other engines are not covered by this budget.
     assert engines.over_budget(settings, {"engine": "codex", "route": "a"}) is None
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_budget_hit_leaves_account_state_untouched(settings, monkeypatch, tmp_path, existing):
+    now = 1800000000.0
+    monkeypatch.setattr(engines.time, "time", lambda: now)
+    settings.data["budgets"] = [{"role": "reviewer", "tokens": 1}]
+    engines.ledger(settings).record(role="reviewer", engine="codex", route="a", ts=now, total_tokens=1)
+    state = settings.user_state_dir / "accounts.json"
+    original = b'{ "a": { "last_used": 12 } }\n'
+    if existing:
+        state.write_bytes(original)
+    monkeypatch.setattr(engines, "accounts", lambda *args: pytest.fail("selected an account"))
+    monkeypatch.setattr(engines, "run_cli", lambda *args, **kwargs: pytest.fail("dispatched past budget"))
+    with pytest.raises(engines.BudgetExhausted) as stop:
+        engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path)
+    assert stop.value.scope == "role=reviewer" and stop.value.period_end == usage.period_end("day", now)
+    if existing:
+        assert state.read_bytes() == original
+    else:
+        assert not state.exists()
+
+
+@pytest.mark.parametrize("reversed_order", [False, True])
+@pytest.mark.parametrize(("role_opt_in", "route_opt_in"), [(True, False), (False, True), (True, True), (None, True)])
+def test_budget_fallback_requires_opt_in(settings, monkeypatch, tmp_path, reversed_order, role_opt_in, route_opt_in):
+    budgets = [{"role": "reviewer", "tokens": 1}, {"route": "a", "tokens": 1, "fallback": route_opt_in}]
+    if role_opt_in is not None:
+        budgets[0]["fallback"] = role_opt_in
+    settings.data["budgets"] = budgets[::-1] if reversed_order else budgets
+    engines.ledger(settings).record(role="reviewer", engine="codex", route="a", total_tokens=1)
+    monkeypatch.setattr(engines, "accounts", lambda *args: [{"name": "a", "codex_home": "/example/a"}])
+    monkeypatch.setattr(engines, "binary", lambda settings, name: f"/bin/{name}")
+    calls = []
+
+    def run_cli(command, prompt, **kwargs):
+        calls.append(command[0])
+        return "fallback reply", "", 0
+
+    monkeypatch.setattr(engines, "run_cli", run_cli)
+    if role_opt_in and route_opt_in:
+        assert engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path).role == "reviewer_claude"
+        assert calls == ["/bin/claude"]
+    else:
+        with pytest.raises(engines.BudgetExhausted) as stop:
+            engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path)
+        assert {"role=reviewer", "route=a"} == set(stop.value.scope.split("; "))
+        assert not calls
+    assert not (settings.user_state_dir / "accounts.json").exists()
+
+
+def test_codex_selects_least_recent_budget_eligible_route(settings, monkeypatch, tmp_path):
+    settings.data["budgets"] = [{"route": "a", "tokens": 1}]
+    engines.ledger(settings).record(role="reviewer", engine="codex", route="a", total_tokens=1)
+    state = settings.user_state_dir / "accounts.json"
+    state.write_text('{"a":{"last_used":1},"b":{"last_used":3},"c":{"last_used":2}}')
+    monkeypatch.setattr(engines, "accounts", lambda *args: [
+        {"name": name, "codex_home": f"/example/{name}"} for name in ("a", "b", "c")])
+    monkeypatch.setattr(engines, "binary", lambda settings, name: f"/bin/{name}")
+    calls = []
+
+    def run_cli(command, prompt, *, env, **kwargs):
+        calls.append(env["CODEX_HOME"])
+        from pathlib import Path
+        Path(command[command.index("-o") + 1]).write_text("done")
+        return "", "", 0
+
+    monkeypatch.setattr(engines, "run_cli", run_cli)
+    result = engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path)
+    assert result.ok and result.account == "c" and calls == ["/example/c"]
+    assert json.loads(state.read_text())["a"] == {"last_used": 1}
+
+
+def test_api_budget_stops_dispatch(settings, monkeypatch, tmp_path):
+    from agent_harness.core import providers
+
+    settings.data["roles"]["model_gm"] = {"engine": "api", "provider": "gemini", "model": "model"}
+    settings.data["budgets"] = [{"model": "model", "tokens": 1}]
+    engines.ledger(settings).record(model="model", route="gemini", total_tokens=1)
+
+    def no_transport(*args):
+        pytest.fail("called provider past the budget")
+
+    provider = providers.GeminiProvider("gemini", base_url="https://example.invalid", transport=no_transport)
+    monkeypatch.setattr(engines, "api_provider", lambda *args: provider)
+    with pytest.raises(engines.BudgetExhausted, match="model=model"):
+        engines.run_role(settings, "model_gm", "prompt", log_dir=tmp_path)
 
 
 def test_claude_call_is_recorded_with_billing(repo, isolated_home, monkeypatch):

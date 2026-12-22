@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import random
 import time
@@ -26,6 +27,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -89,9 +91,11 @@ class Reply:
 
 
 class ProviderError(RuntimeError):
-    def __init__(self, message: str, *, status: int = 0, retryable: bool = False, rate_limited: bool = False):
+    def __init__(self, message: str, *, status: int = 0, retryable: bool = False, rate_limited: bool = False,
+                 reset_at: float | None = None):
         super().__init__(message)
         self.status, self.retryable, self.rate_limited = status, retryable, rate_limited
+        self.reset_at = reset_at
 
 
 class Provider(Protocol):
@@ -124,6 +128,21 @@ def _error_text(data: dict[str, Any]) -> str:
     if isinstance(error, dict):
         return str(error.get("message") or error)[:500]
     return str(error)[:500]
+
+
+def _retry_after_reset(value: str | None) -> float | None:
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        digits = value.replace(".", "", 1)
+        if digits.isascii() and digits.isdigit():
+            delay = float(value)
+            return time.time() + delay if math.isfinite(delay) else None
+        stamp = parsedate_to_datetime(value)
+        return stamp.timestamp() if stamp.utcoffset() is not None else None
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 class _Base:
@@ -166,11 +185,12 @@ class _Base:
                     return reply
                 limited = status == 429
                 retryable = limited or status >= 500 or status == 529
+                wait = next((value for name, value in response_headers.items() if name.lower() == "retry-after"), None)
                 if not retryable or attempt == self.retries:
                     outcome = "rate_limited" if limited else "error"
                     raise ProviderError(f"{self.name} {model}: HTTP {status}: {_error_text(data)}", status=status,
-                                        retryable=retryable, rate_limited=limited)
-                wait = response_headers.get("retry-after") or response_headers.get("Retry-After")
+                                        retryable=retryable, rate_limited=limited,
+                                        reset_at=_retry_after_reset(wait) if limited else None)
                 time.sleep(min(60, float(wait)) if wait and wait.replace(".", "", 1).isdigit()
                            else min(30, 2 ** attempt + random.random()))
             raise ProviderError(f"{self.name} {model}: no response")

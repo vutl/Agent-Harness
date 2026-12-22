@@ -1,9 +1,15 @@
 import io
 import json
+import os
+import subprocess
 import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
-from agent_harness import config, jobs, mcp
+import pytest
+
+from agent_harness import config, jobs, mcp, pipeline
 
 
 def rpc(method, params=None, msg_id=1):
@@ -68,6 +74,170 @@ def test_do_starts_one_background_job_at_a_time(repo, monkeypatch):
     monkeypatch.setattr(jobs, "running", lambda s, kinds=(): [{"id": "do-1", "kind": "do"}])
     busy = call("harness_research", repo=str(repo), question="q")
     assert busy["isError"] and "already running" in busy["content"][0]["text"]
+
+
+def test_same_second_mcp_jobs_keep_separate_inputs(settings, monkeypatch):
+    stamp = "20261222-010203"
+    monkeypatch.setattr(pipeline.time, "strftime", lambda *args: stamp)
+    suffixes = iter(("task", "plan", "sidecar", "first", "first", "second"))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    inputs = settings.state_dir / "tasks"
+    inputs.mkdir(parents=True)
+    orphans = [inputs / f"do-{stamp}-task.md", inputs / f"do-{stamp}-plan.plan.md",
+               jobs.jobs_dir(settings) / f"do-{stamp}-sidecar.exit"]
+    for path in orphans:
+        path.write_text("keep")
+    started = []
+    monkeypatch.setattr(jobs, "start", lambda settings, run_id, kind, argv, **kwargs: started.append((run_id, argv)))
+    for text in ("first", "second"):
+        response = mcp.call_tool("harness_do", {"repo": str(settings.root), "task": text, "plan": f"{text} plan"})
+        run_id, argv = started[-1]
+        assert run_id == f"do-{stamp}-{text}" and f"run_id={run_id!r}" in response
+        assert argv[argv.index("--run-id") + 1] == run_id
+    for run_id, _argv in started:
+        text = run_id.rsplit("-", 1)[-1]
+        assert (inputs / f"{run_id}.md").read_text() == text
+        assert (inputs / f"{run_id}.plan.md").read_text() == f"{text} plan"
+        assert (settings.state_dir / "runs" / run_id).is_dir()
+    assert all(path.read_text() == "keep" for path in orphans)
+    assert not (inputs / f"do-{stamp}-plan.md").exists()
+
+
+def test_mcp_retries_exclusive_plan_collision_after_task_reservation(settings, monkeypatch):
+    monkeypatch.setattr(pipeline.time, "strftime", lambda *args: "stamp")
+    suffixes = iter(("raced", "free"))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    monkeypatch.setattr(jobs, "start", lambda *args, **kwargs: None)
+    path_open = Path.open
+    inputs = settings.state_dir / "tasks"
+    collided = inputs / "do-stamp-raced.plan.md"
+
+    def race(path, mode="r", *args, **kwargs):
+        if path == collided and mode == "x":
+            with path_open(path, "x", encoding="utf-8") as other:
+                other.write("racing plan")
+        return path_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", race)
+    response = mcp.call_tool("harness_do", {"repo": str(settings.root), "task": "task", "plan": "plan"})
+    assert "run_id='do-stamp-free'" in response
+    assert collided.read_text() == "racing plan"
+    assert not (inputs / "do-stamp-raced.md").exists()
+    assert not (settings.state_dir / "runs/do-stamp-raced").exists()
+    assert (inputs / "do-stamp-free.plan.md").read_text() == "plan"
+
+
+def test_mcp_retries_metadata_collision_before_starting_a_child(settings, monkeypatch):
+    monkeypatch.setattr(pipeline.time, "strftime", lambda *args: "stamp")
+    suffixes = iter(("raced", "free"))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    directory = jobs.jobs_dir(settings)
+    collided = directory / "do-stamp-raced.json"
+    path_open = Path.open
+    starts = []
+
+    def race(path, mode="r", *args, **kwargs):
+        if path == collided and mode == "x":
+            with path_open(path, "x", encoding="utf-8") as other:
+                other.write('{"id": "other job"}')
+        return path_open(path, mode, *args, **kwargs)
+
+    def popen(command, **kwargs):
+        starts.append(command)
+        return SimpleNamespace(pid=123, stdin=io.BytesIO())
+
+    monkeypatch.setattr(Path, "open", race)
+    monkeypatch.setattr(jobs, "_children", {})
+    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, PIPE=-1))
+    response = mcp.call_tool("harness_do", {"repo": str(settings.root), "task": "task", "plan": "plan"})
+    assert "run_id='do-stamp-free'" in response
+    assert len(starts) == 1 and starts[0][starts[0].index("--run-id") + 1] == "do-stamp-free"
+    assert json.loads((directory / "do-stamp-free.json").read_text())["pid"] == 123
+    assert json.loads(collided.read_text()) == {"id": "other job"}
+    assert not (directory / "do-stamp-raced.log").exists()
+    assert not (settings.state_dir / "tasks/do-stamp-raced.md").exists()
+    assert not (settings.state_dir / "tasks/do-stamp-raced.plan.md").exists()
+    assert not (settings.state_dir / "runs/do-stamp-raced").exists()
+
+
+def test_jobs_roll_back_reservations_if_launch_fails(settings, monkeypatch):
+    directory = jobs.jobs_dir(settings)
+
+    def popen(*args, **kwargs):
+        assert (directory / "failed.json").is_file() and (directory / "failed.log").is_file()
+        assert jobs.status(settings, "failed") is None
+        raise OSError("launch failed")
+
+    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, PIPE=-1))
+    with pytest.raises(OSError, match="launch failed"):
+        jobs.start(settings, "failed", "test", ["worker"], cwd=settings.root)
+    assert list(directory.iterdir()) == []
+
+
+def test_jobs_kill_and_reap_the_worker_if_metadata_publication_fails(settings, monkeypatch):
+    directory = jobs.jobs_dir(settings)
+    lifecycle = []
+
+    def popen(*args, **kwargs):
+        lifecycle.append("start")
+        return SimpleNamespace(pid=123, stdin=io.BytesIO(), wait=lambda: lifecycle.append("wait"))
+
+    def replace(path, destination):
+        assert destination == directory / "failed.json" and json.loads(path.read_text())["pid"] == 123
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(jobs, "subprocess", SimpleNamespace(Popen=popen, STDOUT=-2, PIPE=-1))
+    monkeypatch.setattr(jobs.os, "killpg", lambda pid, sig: lifecycle.append((pid, sig)))
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(OSError, match="publication failed"):
+        jobs.start(settings, "failed", "test", ["worker"], cwd=settings.root)
+    assert lifecycle == ["start", (123, jobs.signal.SIGKILL), "wait"]
+    assert "failed" not in jobs._children
+    assert list(directory.iterdir()) == []
+
+
+def test_jobs_publication_failure_prevents_real_runner_from_launching(settings, monkeypatch):
+    directory = jobs.jobs_dir(settings)
+    marker = settings.root / "command-started"
+    command = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
+    runners = []
+    real_popen = subprocess.Popen
+
+    def capture_runner(*args, **kwargs):
+        runner = real_popen(*args, **kwargs)
+        runners.append(runner)
+        return runner
+
+    def replace(path, destination):
+        runner, = runners
+        assert destination == directory / "failed.json"
+        assert json.loads(path.read_text())["pid"] == runner.pid
+        # Keep publication pending long enough for an ungated runner to launch and exit.
+        with pytest.raises(subprocess.TimeoutExpired):
+            runner.wait(timeout=1)
+        assert not marker.exists()
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(jobs.subprocess, "Popen", capture_runner)
+    monkeypatch.setattr(Path, "replace", replace)
+    with pytest.raises(OSError, match="publication failed"):
+        jobs.start(settings, "failed", "test", command, cwd=settings.root)
+    runner, = runners
+    with pytest.raises(ChildProcessError):
+        os.waitpid(runner.pid, os.WNOHANG)
+    assert not marker.exists()
+    assert "failed" not in jobs._children
+    assert list(directory.iterdir()) == []
+
+
+def test_jobs_runner_aborts_on_eof_without_starting_command(tmp_path):
+    marker = tmp_path / "command-started"
+    exit_file = tmp_path / "job.exit"
+    command = [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
+    result = subprocess.run([sys.executable, "-m", "agent_harness.jobs", str(exit_file), *command],
+                            input=b"", timeout=10, check=False)
+    assert result.returncode == 1
+    assert not marker.exists() and not exit_file.exists()
 
 
 def wait_for(predicate, seconds=10):

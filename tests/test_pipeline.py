@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from agent_harness import config, engines, pipeline
+from agent_harness import cli, config, engines, gitops, pipeline
 from conftest import git
 
 
@@ -20,6 +20,103 @@ def fake_roles(monkeypatch, *, executor_writes):
 
     monkeypatch.setattr(pipeline, "run_role", run_role)
     return seen
+
+
+def test_same_second_runs_get_distinct_worktrees(settings, monkeypatch):
+    monkeypatch.setattr(pipeline.time, "strftime", lambda *args: "20261222-010203")
+    suffixes = iter(("repeat", "repeat", "next"))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    fake_roles(monkeypatch, executor_writes=lambda path: (path / "new").write_text("change"))
+    first, first_status = pipeline.pipeline(settings, "first", plan_text="plan")
+    second, second_status = pipeline.pipeline(settings, "second", plan_text="plan")
+    assert first_status == second_status == "ready"
+    assert first.id != second.id and first.dir != second.dir
+    a, b = [pipeline.load_run(settings, run.id) for run in (first, second)]
+    assert a["branch"] != b["branch"] and a["worktree"] != b["worktree"]
+    assert (first.dir / "tests.r1.log").is_file() and (second.dir / "tests.r1.log").is_file()
+    assert (first.dir / "task.md").read_text() == "first"
+
+
+def test_generated_run_retries_occupied_worktree_names(settings, monkeypatch):
+    stamp = "20261222-010203"
+    monkeypatch.setattr(pipeline.time, "strftime", lambda *args: stamp)
+    suffixes = iter(("run", "branch", "path", "free"))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    existing = settings.state_dir / "runs" / f"{stamp}-run"
+    existing.mkdir(parents=True)
+    (existing / "task.md").write_text("original")
+    _, branch = gitops.worktree_names(settings, f"{stamp}-branch")
+    git(settings.root, "branch", branch)
+    git(settings.root, "pack-refs", "--all")
+    path, _ = gitops.worktree_names(settings, f"{stamp}-path")
+    path.mkdir(parents=True)
+    seen = fake_roles(monkeypatch, executor_writes=lambda path: (path / "new").write_text("change"))
+    run_role = pipeline.run_role
+
+    def with_id(settings, role, prompt, **kwargs):
+        assert kwargs["log_dir"].name == f"{stamp}-free"
+        return run_role(settings, role, prompt, **kwargs)
+
+    monkeypatch.setattr(pipeline, "run_role", with_id)
+    run, status = pipeline.pipeline(settings, "new task")
+    assert status == "ready" and run.id == f"{stamp}-free" and seen[0] == "planner"
+    assert (existing / "task.md").read_text() == "original"
+    assert git(settings.root, "rev-parse", branch) == git(settings.root, "rev-parse", "HEAD")
+    assert path.is_dir() and not list(path.iterdir())
+    assert {item.name for item in existing.parent.iterdir()} == {existing.name, run.id}
+
+
+def test_generated_run_surfaces_git_query_failure(settings, monkeypatch, git_spy):
+    suffixes = iter(("only-attempt",))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    git_spy.fail("for-each-ref")
+    monkeypatch.setattr(pipeline, "run_role", lambda *a, **k: pytest.fail("dispatched before Git check"))
+    with pytest.raises(gitops.GitError, match="fatal: injected"):
+        pipeline.pipeline(settings, "task")
+    assert not list((settings.state_dir / "runs").iterdir())
+
+
+def test_late_worktree_collision_keeps_saved_plan(settings, monkeypatch):
+    model = fake_roles(monkeypatch, executor_writes=lambda path: pytest.fail("dispatched after collision"))
+    run_role = pipeline.run_role
+
+    def occupy_at_review(settings, role, prompt, **kwargs):
+        if role == "plan_review":
+            _, branch = gitops.worktree_names(settings, kwargs["log_dir"].name)
+            git(settings.root, "branch", branch)
+        return run_role(settings, role, prompt, **kwargs)
+
+    monkeypatch.setattr(pipeline, "run_role", occupy_at_review)
+    run, status = pipeline.pipeline(settings, "task")
+    assert status == "collision" and model == ["planner", "plan_review"]
+    assert (run.dir / "plan.md").is_file()
+    assert "branch already occupied" in (run.dir / "report.md").read_text()
+
+
+@pytest.mark.parametrize("blocked", ["researcher", "plan_review", "executor"])
+def test_research_budget_stop_finalizes_run(settings, monkeypatch, blocked):
+    calls = []
+
+    def run_role(settings, role, prompt, **kwargs):
+        calls.append(role)
+        if role == blocked:
+            raise engines.BudgetExhausted(f"role={role}", 1800000000)
+        text = "unreviewed plan" if role == "planner" else '{"verdict":"approve","issues":[]}'
+        return engines.CallResult(True, text, role, "model", None, 0, None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    args = cli.build_parser().parse_args(["do", "--run-id", "budget-stop", "--research", "task"])
+    assert cli.cmd_do(args, settings) == 1
+    order = ["researcher", "planner", "plan_review", "executor"]
+    assert calls == order[:order.index(blocked) + 1]
+    meta = pipeline.load_run(settings, "budget-stop")
+    directory = settings.state_dir / "runs" / "budget-stop"
+    assert meta["status"] == "budget" and f"role={blocked}" in meta["reason"]
+    assert meta["reason"] in (directory / "report.md").read_text()
+    if blocked == "plan_review":
+        assert (directory / "plan.md").read_text() == "unreviewed plan"
+    worktree, _ = gitops.worktree_names(settings, "budget-stop")
+    assert worktree.exists() == (blocked == "executor")
 
 
 def test_pipeline_produces_reviewed_branch_without_unsafe_files(repo, monkeypatch):

@@ -149,6 +149,12 @@ timer merges duplicates and drops stale notes.
   (git hooks/config, harness config, CI workflows, case-insensitively) and deny credential stores.
 - **Existing safety stays.** Safe staging, protected paths, no symlinks or submodules, and the
   guarded local merge.
+- **Harness Git.** Git subprocesses receive `-c core.hooksPath=/dev/null -c core.fsmonitor=`
+  and child-only `GIT_CONFIG_NOSYSTEM=1`. Commit and merge also use `--no-verify`.
+  Git 2.35.1 and earlier can interpret `core.fsmonitor=false` as a hook pathname. The empty
+  value disables fsmonitor with both the older pathname handling and newer boolean handling.
+  The Git fingerprint covers the common config, hooks tree and exact local base ref, including
+  packed refs. Symlinked fingerprint inputs are errors. Before-and-after comparisons are part of S1.
 - **Credentials.** API keys live only in the service process. Tool subprocesses get a scrubbed
   environment. A later option is a credential-injecting proxy for agents that must call
   authenticated APIs.

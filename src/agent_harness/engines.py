@@ -11,14 +11,17 @@ import contextlib
 import fcntl
 import glob
 import json
+import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,11 +42,13 @@ _RATE_LIMIT_RE = re.compile(
 )
 _NO_CREDITS_RE = re.compile(r"out of credits|requires usage credits", re.IGNORECASE)
 _RESET_RE = re.compile(
-    r"(?:reset|resets|try again)\s+(?:after|in)\s+(?:(\d+)\s*h(?:ours?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?)?)?)?",
-    re.IGNORECASE,
+    r"(?:resets?|try again)\s+(?:after|in)\s+"
+    r"(?:(\d+)\s*h(?:ours?)?(?:\s*(\d+)\s*m(?:in(?:utes?)?)?)?|(\d+)\s*m(?:in(?:utes?)?)?)\b",
+    re.ASCII | re.IGNORECASE,
 )
 _RESET_AT_RE = re.compile(
     r"try again at\s+([A-Z][a-z]{2})[a-z]*\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4}),?\s+(\d{1,2}):(\d{2})\s*([AP]M)",
+    re.IGNORECASE,
 )
 # A revoked or expired login: park the account for hours instead of retrying.
 _AUTH_ERROR_RE = re.compile(r"token_revoked|invalidated oauth token|401 Unauthorized|refresh token", re.IGNORECASE)
@@ -64,6 +69,49 @@ _BUNDLED = {
 
 class QuotaExhausted(RuntimeError):
     """Every account for an engine is cooling down, or a gateway failed."""
+
+    def __init__(self, message: str, *, cause: str = "rate_limit", reset_at: float | None = None):
+        super().__init__(message)
+        self.cause, self.reset_at = cause, reset_at
+
+
+class BudgetExhausted(RuntimeError):
+    def __init__(self, scope: str, period_end: float, *, fallback: bool = False, detail: str | None = None):
+        super().__init__(f"budget reached: {detail or scope}")
+        self.scope, self.period_end, self.fallback = scope, period_end, fallback
+
+
+def _budget_stop(budgets: list[dict[str, Any]], now: float) -> BudgetExhausted:
+    return BudgetExhausted(
+        "; ".join(dict.fromkeys(usage.budget_scope(budget) for budget in budgets)),
+        max(usage.period_end(budget.get("period", "day"), now) for budget in budgets),
+        fallback=all(budget.get("fallback") is True for budget in budgets),
+        detail="; ".join(dict.fromkeys(usage.budget_label(budget) for budget in budgets)),
+    )
+
+
+def _reserve_logs(log_dir: Path, role: str, route: str, *, last_message: bool = False) -> tuple[Path, Path]:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    while True:
+        milliseconds = int(time.time() * 1000)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(milliseconds // 1000))
+        stem = f"{role}-{stamp}-{milliseconds % 1000:03d}-{route}-{secrets.token_hex(4)}"
+        log_path, out_file = log_dir / f"{stem}.log", log_dir / f"{stem}.last.md"
+        try:
+            with log_path.open("x", encoding="utf-8"):
+                pass
+        except FileExistsError:
+            continue
+        if last_message:
+            try:
+                with out_file.open("x", encoding="utf-8"):
+                    pass
+            except OSError as exc:
+                log_path.unlink()
+                if isinstance(exc, FileExistsError):
+                    continue
+                raise
+        return log_path, out_file
 
 
 @dataclass
@@ -140,14 +188,14 @@ def read_state(settings: Settings) -> dict[str, Any]:
         return {}
 
 
-def _update_state(settings: Settings, mutator) -> dict[str, Any]:
+def _update_state(settings: Settings, mutator: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
     directory = settings.user_state_dir
     directory.mkdir(parents=True, exist_ok=True)
     with _lock, open(directory / "accounts.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = read_state(settings)
-        mutator(state)
-        _state_file(settings).write_text(json.dumps(state, indent=1), encoding="utf-8")
+        if mutator(state):
+            _state_file(settings).write_text(json.dumps(state, indent=1), encoding="utf-8")
         return state
 
 
@@ -190,65 +238,119 @@ def record_call(settings: Settings, identity: dict[str, Any], *, session: str | 
 _warned: set[str] = set()
 
 
-def over_budget(settings: Settings, identity: dict[str, Any]) -> dict[str, Any] | None:
-    """The first exhausted budget covering this call; warns once per budget at 80%."""
-    budgets = settings.data.get("budgets") or []
+def _exhausted_budgets(settings: Settings, identity: dict[str, Any], budgets: list[dict[str, Any]],
+                       now: float | None = None) -> list[dict[str, Any]]:
     if not budgets:
-        return None
-    for budget, used in usage.budget_usage(ledger(settings), budgets, identity):
+        return []
+    exhausted = []
+    for budget, used in usage.budget_usage(ledger(settings), budgets, identity, now):
         label = usage.budget_label(budget)
         if used >= 1:
-            return budget
-        if used >= 0.8 and label not in _warned:
+            exhausted.append(budget)
+        elif used >= 0.8 and label not in _warned:
             _warned.add(label)
             print(f"budget warning: {used:.0%} of {label}", file=sys.stderr, flush=True)
-    return None
+    return exhausted
 
 
-def pick_account(settings: Settings) -> dict[str, str]:
+def over_budget(settings: Settings, identity: dict[str, Any]) -> dict[str, Any] | None:
+    return next(iter(_exhausted_budgets(settings, identity, settings.data.get("budgets") or [])), None)
+
+
+def _check_budget(settings: Settings, identity: dict[str, Any]) -> None:
+    now = time.time()
+    exhausted = _exhausted_budgets(settings, identity, settings.data.get("budgets") or [], now)
+    if exhausted:
+        raise _budget_stop(exhausted, now)
+
+
+def pick_account(settings: Settings, identity: dict[str, Any] | None = None) -> dict[str, str]:
     """Least recently used account that is not cooling down; reserves it."""
     chosen: dict[str, str] = {}
-    candidates = accounts(settings)
-    if not candidates:
-        raise QuotaExhausted("no logged-in Codex account (run `codex login`, or set CODEX_HOME per [[accounts]])")
 
-    def reserve(state: dict[str, Any]) -> None:
+    def reserve(state: dict[str, Any]) -> bool:
         now = time.time()
-        usable = [a for a in candidates if state.get(a["name"], {}).get("cooldown_until", 0) <= now]
-        if not usable:
-            return
-        usable.sort(key=lambda a: state.get(a["name"], {}).get("last_used", 0))
-        chosen.update(usable[0])
-        state.setdefault(chosen["name"], {})["last_used"] = now
+        budgets = (settings.data.get("budgets") or []) if identity is not None else []
+        independent = _exhausted_budgets(settings, identity or {}, [b for b in budgets if "route" not in b], now)
+        routes = [budget for budget in budgets if "route" in budget]
+        eligible, blocked = [], []
+        blocked_available = False
+        # Inspect all routes even with a shared denial, so an overlapping budget
+        # can veto fallback. No account is reserved until every limit is known.
+        candidates = accounts(settings) if not independent or routes else []
+        for account in candidates:
+            slot = state.get(account["name"], {})
+            exhausted = _exhausted_budgets(settings, {**(identity or {}), "route": account["name"]}, routes, now)
+            if exhausted:
+                blocked.extend(exhausted)
+                blocked_available |= slot.get("cooldown_until", 0) <= now
+            elif not independent:
+                eligible.append((account, slot))
+        usable = [account for account, slot in eligible if slot.get("cooldown_until", 0) <= now]
+        if independent or (blocked and (not eligible or (blocked_available and not usable))):
+            raise _budget_stop(independent + blocked, now)
+        if not eligible:
+            raise QuotaExhausted("no logged-in Codex account (run `codex login`, or set CODEX_HOME per [[accounts]])")
 
-    state = _update_state(settings, reserve)
-    if not chosen:
-        wake = min(state.get(a["name"], {}).get("cooldown_until", 0) for a in candidates)
-        raise QuotaExhausted(f"all Codex accounts cooling down until {time.ctime(wake)}")
+        if not usable:
+            slots = [slot for _, slot in eligible]
+            wake = min(slot["cooldown_until"] for slot in slots)
+            resets = [reset for slot in slots if type(reset := slot.get("reset_at")) in (int, float)
+                      and math.isfinite(reset)]
+            raise QuotaExhausted(f"all Codex accounts cooling down until {time.ctime(wake)}",
+                                 reset_at=min(resets, default=None))
+        chosen.update(min(usable, key=lambda a: state.get(a["name"], {}).get("last_used", 0)))
+        slot = state.setdefault(chosen["name"], {})
+        changed = slot.get("last_used") != now
+        slot["last_used"] = now
+        return changed
+
+    _update_state(settings, reserve)
     return chosen
 
 
-def cooldown_seconds(text: str) -> int:
-    """Seconds until a limit resets: "reset after 28m", "try again in 2h 5m",
-    "try again at Oct 18th, 2026 3:42 AM" (local time)."""
+def _quota_timing(text: str, now: float) -> tuple[float | None, int]:
+    """Return the reported provider reset and the padded local cooldown in seconds."""
     match = _RESET_RE.search(text or "")
-    if match and (match.group(1) or match.group(2)):
-        return int(match.group(1) or 0) * 3600 + int(match.group(2) or 0) * 60 + 30
-    if _NO_CREDITS_RE.search(text or ""):
-        return NO_CREDITS_COOLDOWN_SECONDS
+    if match:
+        hours, minutes, minutes_only = match.groups()
+        delay = int(hours or 0) * 3600 + int(minutes or minutes_only or 0) * 60
+        return now + delay, delay + 30
+    reset = None
     at = _RESET_AT_RE.search(text or "")
     if at:
         month, day, year, hour, minute, half = at.groups()
-        stamp = time.strptime(f"{month} {day} {year} {hour}:{minute} {half}", "%b %d %Y %I:%M %p")
-        return max(60, int(time.mktime(stamp) - time.time()) + 30)
-    return DEFAULT_COOLDOWN_SECONDS
+        try:
+            stamp = time.strptime(f"{month} {day} {year} {hour}:{minute} {half}", "%b %d %Y %I:%M %p")
+            reset = time.mktime(stamp)
+        except (ValueError, OverflowError, OSError):
+            pass
+    if _NO_CREDITS_RE.search(text or ""):
+        return reset, NO_CREDITS_COOLDOWN_SECONDS
+    if reset is not None:
+        return reset, max(60, int(reset - now) + 30)
+    return None, DEFAULT_COOLDOWN_SECONDS
 
 
-def mark_cooldown(settings: Settings, account_name: str, text: str, seconds: int | None = None) -> None:
-    seconds = seconds or cooldown_seconds(text)
+def cooldown_seconds(text: str) -> int:
+    return _quota_timing(text, time.time())[1]
 
-    def apply(state: dict[str, Any]) -> None:
-        state.setdefault(account_name, {})["cooldown_until"] = time.time() + seconds
+
+def mark_cooldown(settings: Settings, account_name: str, text: str, seconds: int | None = None,
+                  *, failed_at: float | None = None) -> None:
+    now = time.time() if failed_at is None else failed_at
+    reset, cooldown = _quota_timing(text, now) if seconds is None else (None, seconds)
+    until = now + cooldown
+
+    def apply(state: dict[str, Any]) -> bool:
+        slot = state.setdefault(account_name, {})
+        before = slot.copy()
+        slot["cooldown_until"] = until
+        if reset is None:
+            slot.pop("reset_at", None)
+        else:
+            slot["reset_at"] = reset
+        return slot != before
 
     _update_state(settings, apply)
 
@@ -352,49 +454,55 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
               schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
               add_dirs: list[Path] | None = None) -> CallResult:
     config = settings.role(role)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    identity = _call_identity(settings, role, "codex", config["model"], None)
     while True:
         try:
-            account = pick_account(settings)
+            account = pick_account(settings, identity)
         except QuotaExhausted:
             if not wait_for_quota:
                 raise
             time.sleep(120)
             continue
-        identity = _call_identity(settings, role, "codex", config["model"], account["name"])
-        budget = over_budget(settings, identity)
-        if budget:
-            mark_cooldown(settings, account["name"], "", int(usage.period_end(budget.get("period", "day"))
-                                                              - time.time()) + 1)
-            continue
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        out_file = log_dir / f"{role}-{stamp}-{account['name']}.last.md"
-        log_path = log_dir / f"{role}-{stamp}-{account['name']}.log"
+        log_path, out_file = _reserve_logs(log_dir, role, account["name"], last_message=True)
         command = codex_command(settings, config, cwd=cwd, out_file=out_file, schema=schema, add_dirs=add_dirs or [])
         started = time.time()
         env = {**os.environ, "CODEX_HOME": account["codex_home"]}
         out, err, code = run_cli(command, prompt, timeout=timeout, env=env)
+        finished = time.time()
         output = out + "\n" + err
         log_path.write_text(output, encoding="utf-8")
         text = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
-        seconds = round(time.time() - started, 1)
+        seconds = round(finished - started, 1)
         limited = code != 0 and bool(_RATE_LIMIT_RE.search(output))
         auth_failed = not text.strip() and bool(_AUTH_ERROR_RE.search(output))
-        record_call(settings, identity, session=log_dir.name, seconds=seconds,
+        record_call(settings, {**identity, "route": account["name"]}, session=log_dir.name, seconds=seconds,
                     outcome=("rate_limited" if limited else "auth_failed" if auth_failed
                              else "ok" if code == 0 and text.strip() else "error"),
                     **codex_usage(out))
         if auth_failed:
-            mark_cooldown(settings, account["name"], output, AUTH_COOLDOWN_SECONDS)
+            mark_cooldown(settings, account["name"], output, AUTH_COOLDOWN_SECONDS, failed_at=finished)
             continue
         if limited:
-            mark_cooldown(settings, account["name"], output)
+            mark_cooldown(settings, account["name"], output, failed_at=finished)
             continue
         return CallResult(ok=code == 0 and bool(text.strip()), text=text, role=role, model=config["model"],
                           account=account["name"], seconds=seconds, log_path=log_path)
 
 
 # --- claude ------------------------------------------------------------------
+
+_gateway_failures: dict[tuple[str, str], int] = {}
+
+
+def _gateway_reset(route: tuple[str, str], failed_at: float | None = None) -> float | None:
+    with _lock:
+        if failed_at is None:
+            _gateway_failures.pop(route, None)
+            return None
+        streak = min(_gateway_failures.get(route, 0) + 1, 6)
+        _gateway_failures[route] = streak
+        return failed_at + min(30 * 2 ** (streak - 1), 600)
+
 
 def _read_key_file(path: Path, key: str) -> str:
     if not path.is_file():
@@ -410,7 +518,8 @@ def gateway_env(settings: Settings, name: str) -> dict[str, str]:
     """Environment for ``claude -p`` through an Anthropic-compatible gateway."""
     gateway = (settings.data.get("gateways") or {}).get(name)
     if not gateway:
-        raise QuotaExhausted(f"unknown gateway {name!r}")
+        raise QuotaExhausted(f"unknown gateway {name!r}", cause="gateway",
+                             reset_at=_gateway_reset(("claude", name), time.time()))
     token = os.environ.get(gateway.get("token_env", ""), "")
     if not token and gateway.get("token_file"):
         path = Path(os.path.expanduser(gateway["token_file"]))
@@ -450,29 +559,35 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
     """Claude has one login: no account failover. A gateway role raises
     QuotaExhausted on any failure so its fallback runs."""
     config = settings.role(role)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / f"{role}-{time.strftime('%Y%m%d-%H%M%S')}-claude.log"
     gateway = config.get("gateway")
     account = f"gateway:{gateway}" if gateway else "claude"
     identity = _call_identity(settings, role, "claude", config["model"], account)
-    budget = over_budget(settings, identity)
-    if budget:
-        raise QuotaExhausted(f"budget reached: {usage.budget_label(budget)}")
+    _check_budget(settings, identity)
     command = claude_command(settings, config)
     env = gateway_env(settings, gateway) if gateway else None
+    log_path, _ = _reserve_logs(log_dir, role, "claude")
     started = time.time()
     raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env)
+    finished = time.time()
     log_path.write_text(f"{err}\n---\n{raw}", encoding="utf-8")
     text, reported, is_error = parse_claude_json(raw)
-    seconds = round(time.time() - started, 1)
+    seconds = round(finished - started, 1)
     # Some limits arrive as a normal short reply with exit code 0.
     limited = bool(_RATE_LIMIT_RE.search(err + text)) and (code != 0 or is_error or len(text) < 400)
     ok = code == 0 and not is_error and bool(text.strip())
     record_call(settings, identity, session=log_dir.name, seconds=seconds,
                 outcome="rate_limited" if limited else "ok" if ok else "error",
                 reported_cost_usd=reported.pop("cost_usd", None), **reported)
-    if limited or (gateway and not ok):
-        raise QuotaExhausted(f"{account} {config['model']}: {(err or text)[:200]}")
+    if limited:
+        reset, _ = _quota_timing(f"{err}\n{text}", finished)
+        raise QuotaExhausted(f"{account} {config['model']}: {(err or text)[:200]}",
+                             reset_at=reset)
+    if gateway:
+        route = ("claude", gateway)
+        if not ok:
+            raise QuotaExhausted(f"{account} {config['model']}: {(err or text)[:200]}", cause="gateway",
+                                 reset_at=_gateway_reset(route, finished))
+        _gateway_reset(route)
     return CallResult(ok=ok, text=text, role=role, model=config["model"], account=account,
                       seconds=seconds, log_path=log_path, rate_limited=limited)
 
@@ -502,11 +617,9 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
     config = settings.role(role)
     provider = api_provider(settings, config["provider"])
     identity = _call_identity(settings, role, provider.kind, config["model"], provider.name)
-    budget = over_budget(settings, identity)
-    if budget:
-        raise QuotaExhausted(f"budget reached: {usage.budget_label(budget)}")
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / f"{role}-{time.strftime('%Y%m%d-%H%M%S')}-api.log"
+    _check_budget(settings, identity)
+    log_path, _ = _reserve_logs(log_dir, role, "api")
+    route = (provider.kind, provider.name)
     transcript: list[str] = []
 
     def on_event(kind: str, *args: Any) -> None:
@@ -525,11 +638,15 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
     try:
         result = agent.run([providers.Message("user", prompt)])
     except providers.ProviderError as error:
+        failed_at = time.time()
         log_path.write_text("\n".join(transcript + [f"ERROR {error}"]), encoding="utf-8")
-        raise QuotaExhausted(str(error)) from error
+        if error.rate_limited:
+            raise QuotaExhausted(str(error), reset_at=error.reset_at) from error
+        raise QuotaExhausted(str(error), cause="gateway", reset_at=_gateway_reset(route, failed_at)) from error
     finally:
         seconds = round(time.time() - started, 1)
     log_path.write_text("\n".join(transcript + [f"[{result.stop} after {result.turns} turns]"]), encoding="utf-8")
+    _gateway_reset(route)
     return CallResult(ok=result.stop == "done" and bool(result.text.strip()), text=result.text, role=role,
                       model=config["model"], account=provider.name, seconds=seconds, log_path=log_path)
 
@@ -546,6 +663,9 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
              add_dirs: list[Path] | None = None, _seen: tuple[str, ...] = ()) -> CallResult:
     """Run ``role``; when its engine is out of quota, its ``fallback`` takes over."""
     config = settings.role(role)
+    allowed = settings.section("models").get("allowed")
+    if allowed is not None and config.get("model") not in allowed:
+        raise ConfigError(f"role {role!r}: model {config.get('model')!r} is outside models.allowed")
     fallback = config.get("fallback")
     if fallback in _seen:
         fallback = None
@@ -570,8 +690,8 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
             return result
         return run_codex(settings, role, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
                          wait_for_quota=wait_for_quota and not fallback, add_dirs=add_dirs)
-    except (QuotaExhausted, FileNotFoundError):
-        if not fallback:
+    except (BudgetExhausted, QuotaExhausted, FileNotFoundError) as exc:
+        if not fallback or (isinstance(exc, BudgetExhausted) and not exc.fallback):
             raise
         return run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
                         wait_for_quota=wait_for_quota, add_dirs=add_dirs, _seen=(*_seen, role))

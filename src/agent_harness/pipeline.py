@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import shlex
 import subprocess
 import time
@@ -17,7 +18,7 @@ from typing import Any
 
 from . import gitops
 from .config import PACKAGE_DIR, Settings
-from .engines import QuotaExhausted, run_role
+from .engines import BudgetExhausted, QuotaExhausted, run_role
 
 PROMPTS = PACKAGE_DIR / "prompts"
 VERDICT_SCHEMA = PACKAGE_DIR / "schemas" / "verdict.json"
@@ -162,6 +163,30 @@ def run_tests(settings: Settings, cwd: Path, log: Path, override: str | None = N
     return code == 0, summary.strip() or f"exit code {code}"
 
 
+class RunCollision(RuntimeError):
+    pass
+
+
+def generated_id(prefix: str = "") -> str:
+    return f"{prefix}{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
+
+
+def reserve_run_directory(settings: Settings, run_id: str, *, worktree: bool) -> Path:
+    directory = settings.state_dir / "runs" / run_id
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        directory.mkdir()
+    except FileExistsError as exc:
+        raise RunCollision(f"run path already occupied: {directory}") from exc
+    try:
+        if worktree:
+            gitops.check_worktree_names(settings, run_id)
+    except Exception:
+        directory.rmdir()
+        raise
+    return directory
+
+
 @dataclass
 class Run:
     settings: Settings
@@ -170,11 +195,20 @@ class Run:
     report: list[str]
 
     @classmethod
-    def new(cls, settings: Settings, run_id: str | None = None) -> Run:
-        run = run_id or time.strftime("%Y%m%d-%H%M%S")
-        directory = settings.state_dir / "runs" / run
-        directory.mkdir(parents=True, exist_ok=True)
-        return cls(settings, run, directory, [f"# Harness run {run}", ""])
+    def new(cls, settings: Settings, run_id: str | None = None, *, prefix: str = "",
+            worktree: bool = False) -> Run:
+        if run_id:
+            directory = settings.state_dir / "runs" / run_id
+            directory.mkdir(parents=True, exist_ok=True)
+        else:
+            while True:
+                run_id = generated_id(prefix)
+                try:
+                    directory = reserve_run_directory(settings, run_id, worktree=worktree)
+                except (RunCollision, gitops.WorktreeCollision):
+                    continue
+                break
+        return cls(settings, run_id, directory, [f"# Harness run {run_id}", ""])
 
     def log(self, line: str) -> None:
         print(line, flush=True)
@@ -233,6 +267,10 @@ def make_plan(settings: Settings, task: str, *, run: Run, planner: str, max_roun
         try:
             review_call = run_role(settings, "plan_review", prompt("plan_review", settings, task=task, plan=plan),
                                    schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False)
+        except BudgetExhausted:
+            run.save("plan.md", plan)
+            run.log("plan saved unreviewed")
+            raise
         except QuotaExhausted as exc:
             # An unreviewed plan is not executed. It is saved so the head agent can
             # review it, then resume with `ah do --plan <run>/plan.md`.
@@ -353,31 +391,31 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
 def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run_id: str | None = None,
              planner: str = "planner", executor: str = "executor", max_rounds: int | None = None,
              with_research: bool | None = None, tests_override: str | None = None) -> tuple[Run, str]:
-    run = Run.new(settings, run_id)
+    run = Run.new(settings, run_id, worktree=True)
     run.save("task.md", task)
     run.meta(id=run.id, status="planning")
     rounds = max_rounds if max_rounds is not None else int(settings.section("pipeline").get("max_rounds", 2))
-    if plan_text:
-        plan = plan_text
-        run.save("plan.md", plan)
-        run.log("plan: provided")
-    else:
-        brief = ""
-        if with_research if with_research is not None else settings.section("pipeline").get("research", False):
-            brief = research(settings, f"What does an engineer need to know, from current external sources, "
-                                       f"to do this task well?\n\n{task}", run=run)
-        plan = make_plan(settings, task, run=run, planner=planner, max_rounds=rounds, research_brief=brief)
-        if plan is None:
-            run.meta(status="no_plan")
-            run.finish()
-            return run, "no_plan"
     try:
-        status = execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
-                         tests_override=tests_override)
-    except QuotaExhausted as exc:
-        # Keep the worktree and everything done so far; the head agent resumes later.
-        run.meta(status="quota")
-        run.log(f"stopped: no model available ({exc}); worktree and logs kept")
+        if plan_text:
+            plan = plan_text
+            run.save("plan.md", plan)
+            run.log("plan: provided")
+        else:
+            brief = ""
+            if with_research if with_research is not None else settings.section("pipeline").get("research", False):
+                brief = research(settings, f"What does an engineer need to know, from current external sources, "
+                                           f"to do this task well?\n\n{task}", run=run)
+            plan = make_plan(settings, task, run=run, planner=planner, max_rounds=rounds, research_brief=brief)
+            if plan is None:
+                run.meta(status="no_plan")
+                run.finish()
+                return run, "no_plan"
+        return run, execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
+                            tests_override=tests_override)
+    except (BudgetExhausted, QuotaExhausted, gitops.WorktreeCollision) as exc:
+        status = {BudgetExhausted: "budget", QuotaExhausted: "quota", gitops.WorktreeCollision: "collision"}
+        terminal = next(value for kind, value in status.items() if isinstance(exc, kind))
+        run.meta(status=terminal, reason=str(exc))
+        run.log(f"stopped: {exc}")
         run.finish()
-        return run, "quota"
-    return run, status
+        return run, terminal

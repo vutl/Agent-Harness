@@ -290,8 +290,7 @@ class Service:
         if state.get("worktree") and Path(state["worktree"]).exists():
             return Path(state["worktree"])
         base = self.settings.section("git").get("base", "main")
-        ref = base if subprocess.run(["git", "rev-parse", "--verify", "-q", base], cwd=self.root,
-                                     capture_output=True).returncode == 0 else "HEAD"
+        ref = base if gitops.git_process("rev-parse", "--verify", "-q", base, cwd=self.root).returncode == 0 else "HEAD"
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", session)[:60]
         name = slug if slug.startswith("chat-") else "chat-" + slug
         worktree, base_sha, branch = gitops.create_worktree(self.settings, name, base_ref=ref)
@@ -366,8 +365,7 @@ class Service:
         diff = gitops.git("diff", state["base"], cwd=worktree, check=False)
         # New files the agent has not committed yet (the index is left alone).
         for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree, check=False).splitlines():
-            added = subprocess.run(["git", "diff", "--no-index", "--", "/dev/null", path], cwd=worktree,
-                                   capture_output=True, text=True)
+            added = gitops.git_process("diff", "--no-index", "--", "/dev/null", path, cwd=worktree)
             diff += ("\n" if diff else "") + added.stdout.strip()
         return diff
 
@@ -385,7 +383,7 @@ class Service:
             return "no worktree"
         asks = [m.content for m in messages if m.role == "user" and m.content.strip()]
         title = title or (asks[0].strip().splitlines()[0][:72] if asks else f"Changes from {session}")
-        run = Run.new(self.settings, f"ship-{session}-{time.strftime('%H%M%S')}")
+        run = Run.new(self.settings, prefix=f"ship-{session}-")
         refused = stage_and_commit(self.settings, worktree, title, run)
         if self._git("rev-list", "--count", f"{state['base']}..HEAD", cwd=worktree) == "0":
             self.tell("outcome", f"{session}: nothing to ship", "no changes against the base branch", session=session)

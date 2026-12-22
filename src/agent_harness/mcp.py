@@ -22,8 +22,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, jobs
+from . import __version__, gitops, jobs
 from .config import ConfigError, Settings, load
+from .pipeline import RunCollision, generated_id, reserve_run_directory
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 INSTRUCTIONS = """agent-harness runs coding work through several models: plan → plan review → execute in an
@@ -106,11 +107,8 @@ def _cli(settings: Settings, *argv: str) -> str:
     return buffer.getvalue().strip("\n") or "(no output)"
 
 
-def _run_id(kind: str) -> str:
-    return f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}"
-
-
-def _start(settings: Settings, kind: str, argv: list[str], run_id: str) -> str:
+def _start(settings: Settings, kind: str, argv: list[str], *, task: str | None = None,
+           plan: str | None = None) -> str:
     if settings.root is None:
         raise ToolFailure("not inside a git repository; pass repo")
     limit = int(settings.section("mcp").get("max_jobs", 1))
@@ -118,7 +116,48 @@ def _start(settings: Settings, kind: str, argv: list[str], run_id: str) -> str:
     if len(busy) >= limit:
         raise ToolFailure(f"{len(busy)} harness job(s) already running ({', '.join(j['id'] for j in busy)}); "
                           f"wait for it or cancel it (limit [mcp] max_jobs = {limit})")
-    jobs.start(settings, run_id, kind, [sys.executable, "-m", "agent_harness.cli", *argv], cwd=settings.root)
+    while True:
+        run_id = generated_id(f"{kind}-")
+        try:
+            directory = reserve_run_directory(settings, run_id, worktree=True)
+        except (RunCollision, gitops.WorktreeCollision):
+            continue
+        inputs = settings.state_dir / "tasks"
+        task_file, plan_file = inputs / f"{run_id}.md", inputs / f"{run_id}.plan.md"
+        created = []
+        command = [sys.executable, "-m", "agent_harness.cli", *argv, "--run-id", run_id]
+        try:
+            jobs.check_name(settings, run_id)
+            for path in (task_file, plan_file):
+                if gitops.path_occupied(path):
+                    raise RunCollision(f"job input already occupied: {path}")
+            for option, path, content in (("--task", task_file, task), ("--plan", plan_file, plan)):
+                if content is None:
+                    continue
+                inputs.mkdir(parents=True, exist_ok=True)
+                try:
+                    handle = path.open("x", encoding="utf-8")
+                except FileExistsError as exc:
+                    raise RunCollision(f"job input already occupied: {path}") from exc
+                created.append(path)
+                with handle:
+                    handle.write(content)
+                command += [option, str(path)]
+        except Exception as exc:
+            for path in created:
+                path.unlink()
+            directory.rmdir()
+            if isinstance(exc, (RunCollision, jobs.JobCollision)):
+                continue
+            raise
+        try:
+            jobs.start(settings, run_id, kind, command, cwd=settings.root)
+        except jobs.JobCollision:
+            for path in created:
+                path.unlink()
+            directory.rmdir()
+            continue
+        break
     return (f"started {kind} run {run_id} in {settings.root}.\n"
             f"Check it with harness_run(run_id={run_id!r}) every few minutes; it can take a long time.")
 
@@ -178,31 +217,22 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
     if name == "harness_cancel":
         return "cancelled" if jobs.cancel(settings, str(arguments["run_id"])) else "not running"
     if name == "harness_do":
-        run_id = _run_id("do")
-        task_file = settings.state_dir / "tasks" / f"{run_id}.md"
-        task_file.parent.mkdir(parents=True, exist_ok=True)
-        task_file.write_text(str(arguments["task"]), encoding="utf-8")
-        argv = ["do", "--task", str(task_file), "--run-id", run_id]
-        if arguments.get("plan"):
-            plan_file = task_file.with_suffix(".plan.md")
-            plan_file.write_text(str(arguments["plan"]), encoding="utf-8")
-            argv += ["--plan", str(plan_file)]
+        argv = ["do"]
         if arguments.get("executor"):
             argv += ["--executor", str(arguments["executor"])]
         if arguments.get("research") is not None:
             argv.append("--research" if arguments["research"] else "--no-research")
-        return _start(settings, "do", argv, run_id)
+        return _start(settings, "do", argv, task=str(arguments["task"]),
+                      plan=str(arguments["plan"]) if arguments.get("plan") else None)
     if name == "harness_review":
-        run_id = _run_id("review")
-        argv = ["review", "--run-id", run_id]
+        argv = ["review"]
         if arguments.get("pr"):
             argv += ["--pr", str(arguments["pr"])]
         if arguments.get("base"):
             argv += ["--base", str(arguments["base"])]
-        return _start(settings, "review", argv, run_id)
+        return _start(settings, "review", argv)
     if name == "harness_research":
-        run_id = _run_id("research")
-        return _start(settings, "research", ["research", str(arguments["question"]), "--run-id", run_id], run_id)
+        return _start(settings, "research", ["research", str(arguments["question"])])
     raise ToolFailure(f"unknown tool {name!r}")
 
 

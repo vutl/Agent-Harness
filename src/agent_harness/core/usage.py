@@ -286,11 +286,14 @@ def budget_applies(budget: dict[str, Any], call: dict[str, Any]) -> bool:
                for key in BUDGET_KEYS if key in budget)
 
 
+def budget_scope(budget: dict[str, Any]) -> str:
+    return ", ".join(f"{key}={budget[key]}" for key in BUDGET_KEYS if key in budget) or "everything"
+
+
 def budget_label(budget: dict[str, Any]) -> str:
-    scope = ", ".join(f"{key}={budget[key]}" for key in BUDGET_KEYS if key in budget) or "everything"
     limits = " / ".join(x for x in (f"{budget['tokens']:,} tokens" if budget.get("tokens") else "",
                                     f"${budget['usd']:.2f}" if budget.get("usd") else "") if x)
-    return f"{scope} per {budget.get('period', 'day')}: {limits}"
+    return f"{budget_scope(budget)} per {budget.get('period', 'day')}: {limits}"
 
 
 def budget_usage(ledger: Ledger, budgets: Iterable[dict[str, Any]], call: dict[str, Any],
