@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_harness import engines, pipeline, ship
-from conftest import commit, git, make_run
+from conftest import TAMPER_MODES, commit, git, make_run, tamper_git_dir
 
 URL = "https://github.com/example/project/pull/1"
 
@@ -101,6 +101,38 @@ def test_failed_or_noop_ci_executor_cannot_push_or_merge(shipping, monkeypatch, 
         ship.ship(settings, meta, merge="auto")
     assert pushes == [1] and fake.count("pr", "merge") == 0
     assert pipeline.load_run(settings, "ship")["pr"] == URL
+
+
+@pytest.mark.parametrize("mode", TAMPER_MODES)
+def test_ship_is_blocked_for_a_worktree_whose_git_pointer_was_rewritten(shipping, tmp_path, mode):
+    """B2: nothing is pushed and no PR is opened from a worktree whose ``.git`` a worker changed; the crafted
+    configuration (clean filter, ``core.sshCommand``) never runs, and the run is ``blocked``, not ``ready``."""
+    settings, meta, fake = shipping
+    sentinel = tmp_path / "ran"
+    tamper_git_dir(Path(meta["worktree"]), sentinel, mode)
+    with pytest.raises(ship.ShipError, match="git directory was changed"):
+        ship.ship(settings, meta, merge="auto")
+    run = pipeline.load_run(settings, "ship")
+    assert run["status"] == "blocked" and "git directory was changed" in run["reason"] and "pr" not in run
+    assert not sentinel.exists()
+    assert fake.count("pr", "create") == 0 and fake.count("pr", "merge") == 0
+    assert git(tmp_path / "remote.git", "for-each-ref", "--format=%(refname)") == "refs/heads/main"  # nothing pushed
+
+
+def test_gh_runs_with_the_pinned_git_environment_in_a_worktree(settings, monkeypatch):
+    """``gh`` starts git in its cwd to read the remotes: in a worktree it gets the pinned environment."""
+    worktree, _branch = make_run(settings, "gh-env")
+    seen = {}
+
+    def run(argv, **kwargs):
+        seen.update(env=kwargs["env"], cwd=kwargs["cwd"])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(ship.shutil, "which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr(ship.subprocess, "run", run)
+    ship.gh("pr", "list", cwd=worktree)
+    assert seen["env"]["GIT_DIR"] == str(ship.gitops.expected_git_dir(worktree))
+    assert seen["env"]["GIT_WORK_TREE"] == str(worktree.resolve())
 
 
 def test_repeated_shipping_reuses_branch_and_open_pr(shipping):

@@ -8,6 +8,14 @@ in the main checkout: git would replace that local directory and its contents
 would be lost.
 A worktree with uncommitted changes or commits not on the base branch or a remote
 branch is not removed without force.
+
+A linked worktree's ``.git`` is a file inside a directory a worker may write, so no git call of the harness
+trusts it. Every call whose working directory is a worktree of a trusted repository (``trust_repository``) runs
+with ``GIT_DIR`` / ``GIT_COMMON_DIR`` / ``GIT_WORK_TREE`` pinned to the directory git itself registered under
+``<common>/worktrees/<name>`` (``pin_for``), and first checks that ``.git`` is still the plain pointer file git
+wrote there (``GitTamperError`` otherwise). A rewritten pointer, a replacement directory or a symlink can then
+neither be read nor run: the configuration of a crafted git directory (``filter.*``, ``diff.*``,
+``core.sshCommand``, ``include`` ...) is never loaded.
 """
 
 from __future__ import annotations
@@ -17,6 +25,7 @@ import hashlib
 import os
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,17 +53,247 @@ class GitFingerprintError(GitError):
     pass
 
 
+class GitTamperError(GitError):
+    """The git directory of a harness worktree is not the one git registered for it.
+
+    Raised before any git process starts in that worktree. A caller that reaches a run's end turns it into status
+    ``blocked``; nothing is staged, committed, pushed or merged. It is a ``GitError``, so a handler that fails
+    closed on ``GitError`` also fails closed here."""
+
+
+# Variables that choose which repository, index or object store git uses. The harness sets the ones it wants; what
+# the calling process (a git hook, a wrapper script) exported must not choose the repository.
+_REPOSITORY_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CEILING_DIRECTORIES",
+)
+
+
+@dataclass(frozen=True)
+class _Trusted:
+    root: Path        # the main checkout (resolved)
+    common: Path      # its common git directory (resolved); ``worktrees/<name>`` entries live in it
+    worktrees: Path   # ``<state>/wt``: everything below it is a harness worktree and must be a registered one
+
+
+@dataclass(frozen=True)
+class WorktreePin:
+    """Where git itself says a linked worktree lives, read from the main repository and never from the worktree."""
+    worktree: Path    # resolved
+    git_dir: Path     # ``<common>/worktrees/<name>``
+    common: Path
+
+
+_TRUSTED: dict[Path, _Trusted] = {}
+# Roots with a worktree outside the checkout (a resumed run's): for these every path is looked up in the registry.
+# For the others only a path inside the checkout can be in one of their worktrees, which keeps a call cheap.
+_EXTERNAL: set[Path] = set()
+
+
+def _real(path: str | Path) -> Path:
+    return Path(os.path.realpath(path))
+
+
+def _fold(path: Path) -> str:
+    """A comparable spelling: normalised, and case-folded on macOS where ``.GIT`` and ``.git`` are one directory."""
+    text = os.path.normpath(str(path))
+    return text.casefold() if sys.platform == "darwin" else text
+
+
+def _under(path: Path, parent: Path) -> bool:
+    child, base = _fold(path), _fold(parent)
+    return child == base or child.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def _spots(cwd: Path) -> list[Path]:
+    """The two spellings of ``cwd`` that matter: as written (a symlink inside a worktree is not followed out of it)
+    and fully resolved."""
+    path = Path(cwd)
+    return [Path(os.path.abspath(path)), _real(path)]
+
+
+def trust_repository(root: Path, state_dir: Path) -> None:
+    """Treat the main checkout ``root`` as the source of truth for its linked worktrees.
+
+    Called when the configuration is loaded and again by ``_root``; idempotent. From then on every ``git_process``
+    whose working directory lies in a worktree registered in that repository is pinned to the git directory git
+    created for it, and a path below ``<state_dir>/wt`` that git did not register is refused (``GitTamperError``)."""
+    resolved = _real(root)
+    worktrees = _real(state_dir) / "wt"
+    known = _TRUSTED.get(resolved)
+    if known is not None and known.worktrees == worktrees:
+        return
+    done = git_process("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=resolved)
+    out = done.stdout.strip()
+    if done.returncode != 0 or not out or not Path(out).is_absolute():
+        return
+    _TRUSTED[resolved] = _Trusted(resolved, _real(out), worktrees)
+
+
+def _registered_worktrees(common: Path) -> list[tuple[Path, Path]]:
+    """``(git dir, worktree)`` of every linked worktree git registered, read from ``<common>/worktrees/*/gitdir``.
+
+    That file sits next to the repository's own data, outside every worktree, and is where ``git worktree add``
+    wrote the location of the worktree's ``.git`` pointer."""
+    base = common / "worktrees"
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        entry = base / name
+        try:
+            with open(entry / "gitdir", encoding="utf-8") as handle:
+                pointer = handle.read(4096).rstrip("\n")
+        except (OSError, ValueError):
+            continue
+        if not pointer:
+            continue
+        path = Path(pointer)
+        if not path.is_absolute():
+            path = entry / path
+        found.append((entry, Path(os.path.normpath(path)).parent))
+    return found
+
+
+def pin_for(cwd: Path) -> WorktreePin | None:
+    """The pin of the registered worktree that contains ``cwd``; None when ``cwd`` is in no harness worktree.
+
+    Raises ``GitTamperError`` for a path below the state directory's ``wt`` that git has no worktree entry for
+    (a directory made to look like one), and when two entries claim the same place."""
+    if not _TRUSTED:
+        return None
+    spots = _spots(cwd)
+    for trusted in list(_TRUSTED.values()):
+        if trusted.root not in _EXTERNAL and not any(_under(spot, trusted.root) for spot in spots):
+            continue
+        found = []
+        for entry, worktree in _registered_worktrees(trusted.common):
+            homes = (worktree, _real(worktree))
+            if any(_under(spot, home) for spot in spots for home in homes):
+                found.append(WorktreePin(_real(worktree), entry, trusted.common))
+        if len(found) > 1:
+            raise GitTamperError(f"{cwd}: more than one registered worktree claims this path")
+        if found:
+            return found[0]
+        if any(_under(spot, trusted.worktrees) and _fold(spot) != _fold(trusted.worktrees) for spot in spots):
+            raise GitTamperError(f"{cwd} is below {trusted.worktrees} but is not a worktree of {trusted.root}; "
+                                 "not running git there")
+    return None
+
+
+def _check_pin(pin: WorktreePin) -> None:
+    """Fail unless the worktree's ``.git`` is still the pointer file git wrote, and the registration is intact."""
+    dotgit, expected = pin.worktree / ".git", pin.git_dir
+    try:
+        info = os.lstat(dotgit)
+    except FileNotFoundError:
+        if not pin.worktree.is_dir():
+            return  # nothing to run in: starting the process fails as it always did
+        raise GitTamperError(f"{dotgit} is missing; git would fall back to a repository above {pin.worktree}") from None
+    except OSError as exc:
+        raise GitTamperError(f"cannot inspect {dotgit}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise GitTamperError(f"{dotgit} is a symbolic link; it must be the file 'gitdir: {expected}'")
+    if stat.S_ISDIR(info.st_mode):
+        raise GitTamperError(f"{dotgit} is a directory (a repository of its own); it must be the file "
+                             f"'gitdir: {expected}'")
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+        raise GitTamperError(f"{dotgit} is not the small regular file 'gitdir: {expected}'")
+    try:
+        descriptor = os.open(dotgit, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            text = os.read(descriptor, 4097).decode("utf-8")
+        finally:
+            os.close(descriptor)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GitTamperError(f"cannot read {dotgit}: {exc}") from exc
+    line = text[:-1] if text.endswith("\n") else text
+    spellings = {str(expected), str(_real(expected)), os.path.relpath(expected, pin.worktree)}
+    if line not in {f"gitdir: {spelling}" for spelling in spellings}:
+        raise GitTamperError(f"{dotgit} points somewhere else than {expected}: {line[:200]!r}")
+    # Outside the worktree, so a worker cannot reach them; checked anyway.
+    try:
+        commondir = (expected / "commondir").read_text(encoding="utf-8").strip()
+        back = (expected / "gitdir").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError) as exc:
+        raise GitTamperError(f"{expected}: cannot read commondir or gitdir: {exc}") from exc
+    if not commondir or _real(expected / commondir) != pin.common:
+        raise GitTamperError(f"{expected}/commondir does not point at the repository {pin.common}")
+    if not back or _real(expected / back) != _real(dotgit):
+        raise GitTamperError(f"{expected}/gitdir does not point back at {dotgit}")
+    for name in ("config.worktree", "config"):
+        if os.path.lexists(expected / name):
+            raise GitTamperError(f"{expected / name} exists; the harness never creates a per-worktree git config")
+
+
+def verify_worktree(worktree: Path) -> Path | None:
+    """The git directory ``worktree`` is pinned to, after checking it; None when it is not a harness worktree.
+    Raises ``GitTamperError`` when ``.git`` or the registration is not what git left."""
+    pin = pin_for(worktree)
+    if pin is None:
+        return None
+    _check_pin(pin)
+    return pin.git_dir
+
+
+def expected_git_dir(worktree: Path) -> Path | None:
+    """``<common>/worktrees/<name>`` for a registered worktree, read from the main repository (no check of ``.git``)."""
+    pin = pin_for(worktree)
+    return pin.git_dir if pin else None
+
+
+def check_recorded_git_dir(worktree: Path, recorded: str | None) -> None:
+    """A run that recorded its worktree's git directory (``run.json``) must find the same one registered now."""
+    expected = expected_git_dir(worktree)
+    if recorded and expected is not None and _fold(Path(recorded)) != _fold(expected):
+        raise GitTamperError(f"{worktree} is registered with git directory {expected}, but the run recorded {recorded}")
+
+
+def _environment(cwd: Path, pin: WorktreePin | None) -> dict[str, str]:
+    # GIT_NO_REPLACE_OBJECTS: a ``refs/replace`` ref (it travels with the object store) must not let a checked
+    # commit look different from the one that a merge or a push really brings in.
+    env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    if pin is not None:
+        # git never looks at the worktree's ``.git``: the repository, its shared config and the work tree are named.
+        env.update(GIT_DIR=str(pin.git_dir), GIT_COMMON_DIR=str(pin.common), GIT_WORK_TREE=str(pin.worktree),
+                   GIT_CEILING_DIRECTORIES=str(pin.worktree.parent))
+        return env
+    spots = _spots(cwd)
+    for trusted in list(_TRUSTED.values()):
+        if trusted.root.parent != trusted.root and any(_under(spot, trusted.root) for spot in spots):
+            env["GIT_CEILING_DIRECTORIES"] = str(trusted.root.parent)  # discovery never climbs above the checkout
+            break
+    return env
+
+
+def git_environment(cwd: Path) -> dict[str, str]:
+    """The environment for any program that starts git in ``cwd`` (``gh`` reads remotes through it): the pinned
+    one when ``cwd`` is a harness worktree, after the same check ``git_process`` makes."""
+    pin = pin_for(cwd)
+    if pin is not None:
+        _check_pin(pin)
+    return _environment(cwd, pin)
+
+
 def git_process(*args: str, cwd: Path, check: bool = False,
                 errors: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run git. ``errors="replace"`` decodes the output as UTF-8 with replacement characters, for text that only
-    goes into a prompt (a non-UTF-8 file in a diff must not crash a run); path lists keep the strict default."""
-    # GIT_NO_REPLACE_OBJECTS: a ``refs/replace`` ref (it travels with the object store) must not let a checked
-    # commit look different from the one that a merge or a push really brings in.
+    goes into a prompt (a non-UTF-8 file in a diff must not crash a run); path lists keep the strict default.
+
+    In a harness worktree the call is pinned to the git directory git registered for it and refused with
+    ``GitTamperError`` when the worktree's ``.git`` is no longer the pointer git wrote (see the module docstring).
+    Every other call is a main-checkout call: user configuration applies, discovery stops at the checkout."""
+    pin = pin_for(cwd)
+    if pin is not None:
+        _check_pin(pin)
     decoding: dict[str, Any] = {"encoding": "utf-8", "errors": errors} if errors else {"text": True}
     return subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *args],
-        cwd=cwd, capture_output=True, check=check, **decoding,
-        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"},
+        cwd=cwd, capture_output=True, check=check, **decoding, env=_environment(cwd, pin),
     )
 
 
@@ -172,6 +411,12 @@ def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD", *,
         except GitError:
             raise error from None
         raise
+    # The expected git directory comes from the main repository's registry, not from the new worktree: from here on
+    # every git call in it is pinned to this directory (``git_process``), and a run records it (``run.json``).
+    pin = pin_for(worktree)
+    if pin is None:
+        raise GitError(f"git did not register the new worktree {worktree}")
+    _check_pin(pin)
     for relative in settings.section("worktree").get("link") or []:
         source, target = root / relative, worktree / relative
         if source.exists() and not target.exists() and not target.is_symlink():
@@ -216,6 +461,8 @@ def validate_resume_worktree(settings: Settings, worktree: Path, expected_branch
         raise GitError(f"resume worktree is not a directory: {resolved_wt}")
     if resolved_wt == resolved_root:
         raise GitError(f"cannot resume in main checkout: {resolved_wt}")
+    if not _under(resolved_wt, resolved_root):
+        _EXTERNAL.add(resolved_root)  # git calls there are pinned too (``pin_for`` looks at every path)
 
     entries = _worktree_entries(root)
     match = next((entry for entry in entries if Path(entry["path"]).resolve() == resolved_wt), None)
@@ -676,7 +923,7 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
         problems += [f"{path}: exists locally (untracked/ignored); the merge would overwrite it" for path in risky]
     if problems:
         raise GitError("refusing to merge:\n  " + "\n  ".join(problems))
-    git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", branch, cwd=root)
+    git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options", branch, cwd=root)
     return git("rev-parse", "--short", "HEAD", cwd=root)
 
 
@@ -754,6 +1001,10 @@ def git_fingerprint(cwd: Path, base: str) -> str:
 def _root(settings: Settings) -> Path:
     if settings.root is None:
         raise GitError("not inside a git repository")
+    try:
+        trust_repository(settings.root, settings.state_dir)
+    except OSError as exc:  # git itself is missing: the call that follows reports it
+        raise GitError(f"cannot run git: {exc}") from exc
     return settings.root
 
 

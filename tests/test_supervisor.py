@@ -10,7 +10,7 @@ from agent_harness.core import graph as g
 from agent_harness.core.graph import GraphStore
 from agent_harness.decompose import validate_graph
 from agent_harness.supervisor import ApprovalRefused, StartRefused, Supervisor
-from conftest import git
+from conftest import TAMPER_MODES, git, tamper_git_dir
 
 APPROVE = json.dumps({"verdict": "approve", "issues": []})
 
@@ -180,6 +180,49 @@ def test_integration_test_failure_aborts_and_creates_fix_node(sup_settings, monk
     merge_head = git(worktree, "rev-parse", "--git-dir") + "/MERGE_HEAD"
     assert not (worktree / ".git").is_dir() and not os.path.exists(merge_head)
     assert row["phase"] == "ready"
+
+
+@pytest.mark.parametrize("mode", TAMPER_MODES)
+def test_an_attempt_that_rewrites_dot_git_is_blocked_and_never_merged(sup_settings, monkeypatch, repo, tmp_path, mode):
+    """B2: an executor changes its worktree's ``.git``. The attempt ends ``blocked`` (never ``ready``), the node is
+    ``env_blocked``, nothing is merged, the goal stops for a person, and the crafted command never runs."""
+    sentinel = tmp_path / "ran"
+
+    def hostile(cwd):
+        write_node_file(cwd)
+        tamper_git_dir(cwd, sentinel, mode)
+
+    roles = Roles(monkeypatch, hostile)
+    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"]), node("b", ["b"], deps=["a"])))
+    nodes = {item["id"]: item for item in supervisor.store.nodes(goal)}
+    assert nodes["a"]["status"] == g.ENV_BLOCKED and "git directory" in nodes["a"]["result"]["reason"]
+    assert nodes["b"]["status"] in (g.PENDING, g.SKIPPED)  # never started
+    assert row["phase"] == g.GOAL_NEEDS_HUMAN and row["status"].startswith("blocked:worktree_tampered:a")
+    assert supervisor.store.attempt(goal, "a", 1)["status"] == "blocked"
+    assert merge_effects(supervisor, goal) == {} and git(repo, "rev-parse", "main") == row["base_sha"]
+    assert not sentinel.exists() and [call[0] for call in roles.calls] == ["executor"]
+
+
+def test_an_integration_worktree_with_a_rewritten_pointer_blocks_the_goal(sup_settings, monkeypatch, repo, tmp_path):
+    """B2: the tests that run in the integration worktree change its ``.git``. The merge is not committed through it:
+    the node is ``env_blocked``, the goal halts with ``blocked:worktree_tampered``, and the verified head stays."""
+    sentinel = tmp_path / "ran"
+    Roles(monkeypatch, write_node_file)
+    real = integrate.run_tests_outcome
+
+    def tampering(settings, cwd, log, override=None):
+        if log.name.startswith("integrate."):
+            tamper_git_dir(cwd, sentinel, "pointer")
+        return real(settings, cwd, log, override)
+
+    monkeypatch.setattr(integrate, "run_tests_outcome", tampering)
+    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
+    [only] = supervisor.store.nodes(goal)
+    assert only["status"] == g.ENV_BLOCKED and "integration worktree git directory changed" in only["result"]["reason"]
+    assert row["phase"] == g.GOAL_NEEDS_HUMAN and row["status"] == "blocked:worktree_tampered:a"
+    assert row["verified_head"] == row["base_sha"] and git(repo, "rev-parse", "main") == row["base_sha"]
+    assert supervisor.store.effect(f"merge:{goal}.a")["state"] == "started"  # never verified
+    assert not sentinel.exists()
 
 
 def test_integration_failure_twice_goes_to_needs_human(sup_settings, monkeypatch):

@@ -545,6 +545,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     if resume_worktree is not None:
         resolved_branch = branch or gitops.worktree_names(settings, run.id)[1]
         worktree = gitops.validate_resume_worktree(settings, resume_worktree, resolved_branch)
+        # The registration must still be the one this run recorded when it started.
+        gitops.check_recorded_git_dir(worktree, existing_meta.get("git_dir"))
         staged_problems = gitops.unsafe_staged(settings, worktree)
         if staged_problems:
             raise gitops.GitError("refusing to resume with unsafe staged changes:\n  " + "\n  ".join(staged_problems))
@@ -559,7 +561,9 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         start_round = 1
     baseline_sha = (gitops.git("rev-parse", "--verify", "--end-of-options", f"{baseline_ref}^{{commit}}", cwd=root)
                     if baseline_ref is not None else None)
-    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000])
+    git_dir = gitops.expected_git_dir(worktree)  # from the main repository's registry, never from the worktree
+    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000],
+             **({"git_dir": str(git_dir)} if git_dir is not None else {}))
     # What a worker or the shell reads when it starts here (.claude/, .codex/, .mcp.json, .envrc): recorded now, and
     # checked before every agent call. If it appeared or changed, the run stops: nothing the agent wrote there runs.
     config_before = gitops.agent_config_fingerprint(worktree)
@@ -836,11 +840,14 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
             outcome = execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
                               tests_override=tests_override, base_ref=base)
         return run, outcome.status
-    except (BudgetExhausted, QuotaExhausted, WorkerBlocked, gitops.WorktreeCollision) as exc:
+    except (BudgetExhausted, QuotaExhausted, WorkerBlocked, gitops.WorktreeCollision, gitops.GitTamperError) as exc:
+        # A worktree whose ``.git`` a worker changed is ``blocked`` (never ``ready``): nothing more is staged,
+        # committed or pushed from it. ``GitTamperError`` is a ``GitError``, but no other ``GitError`` ends here.
         status = {BudgetExhausted: "budget", QuotaExhausted: "quota", WorkerBlocked: "blocked",
-                  gitops.WorktreeCollision: "collision"}
+                  gitops.WorktreeCollision: "collision", gitops.GitTamperError: "blocked"}
         terminal = next(value for kind, value in status.items() if isinstance(exc, kind))
-        run.meta(status=terminal, reason=str(exc))
+        run.meta(status=terminal, reason=str(exc),
+                 **({"blocked_by": "worktree_git_dir"} if isinstance(exc, gitops.GitTamperError) else {}))
         run.log(f"stopped: {exc}")
         run.finish()
         return run, terminal

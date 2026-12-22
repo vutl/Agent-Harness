@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import gitops
 from .config import KNOWN_EFFORTS, ConfigError, Settings
 from .core import providers, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
@@ -750,9 +751,10 @@ def codex_roles_refusal(settings: Settings, cwd: Path | None, roles: Iterable[st
 
 
 def _rev_parse_path(cwd: Path, flag: str) -> Path | None:
+    # Through ``gitops.git_process``: in a worktree the call is pinned to the git directory git registered for it,
+    # never to whatever the worktree's own ``.git`` pointer says (B2). A tampered worktree raises ``GitTamperError``.
     try:
-        done = subprocess.run(["git", "rev-parse", "--path-format=absolute", flag], cwd=cwd, capture_output=True,
-                              text=True, check=False, env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
+        done = gitops.git_process("rev-parse", "--path-format=absolute", flag, cwd=cwd)
     except (OSError, ValueError):
         return None
     out = done.stdout.strip()

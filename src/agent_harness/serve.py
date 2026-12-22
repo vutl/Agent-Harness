@@ -160,8 +160,23 @@ class Service:
     # --- the worker ------------------------------------------------------------------
 
     def handlers(self) -> dict[str, Callable[[list[Event]], str]]:
-        return {"ci_failed": self.on_ci_failed, "message": self.on_message,
-                "approval": self.on_approval, "ship": self.on_ship}
+        table = {"ci_failed": self.on_ci_failed, "message": self.on_message,
+                 "approval": self.on_approval, "ship": self.on_ship}
+        return {kind: self._blocked_on_tamper(handler) for kind, handler in table.items()}
+
+    def _blocked_on_tamper(self, handler: Callable[[list[Event]], str]) -> Callable[[list[Event]], str]:
+        """A handler that reaches a worktree whose ``.git`` is not what git wrote ends ``blocked``: the person is told,
+        nothing more is committed or pushed from it, and the event is finished (a retry would find the same thing)."""
+        def run(events: list[Event]) -> str:
+            try:
+                return handler(events)
+            except gitops.GitTamperError as exc:
+                reason = f"a worktree's git directory was changed: {exc}"
+                self.tell("outcome", "Blocked: worktree git directory changed", reason[:1500],
+                          session=events[-1].session)
+                self.log(f"{events[0].kind} blocked: {reason}")
+                return f"blocked: {reason}"[:300]
+        return run
 
     def tick(self) -> bool:
         """Fire due timers and handle one batch of events. True if anything was handled."""
@@ -441,11 +456,15 @@ class Service:
         worktree = Path(state.get("worktree") or "")
         if not state.get("base") or not worktree.exists():
             return ""
-        diff = gitops.git("diff", state["base"], cwd=worktree, check=False)
-        # New files the agent has not committed yet (the index is left alone).
-        for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree, check=False).splitlines():
-            added = gitops.git_process("diff", "--no-index", "--", "/dev/null", path, cwd=worktree)
-            diff += ("\n" if diff else "") + added.stdout.strip()
+        try:
+            diff = gitops.git("diff", state["base"], cwd=worktree, check=False)
+            # New files the agent has not committed yet (the index is left alone).
+            for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree,
+                                   check=False).splitlines():
+                added = gitops.git_process("diff", "--no-index", "--", "/dev/null", path, cwd=worktree)
+                diff += ("\n" if diff else "") + added.stdout.strip()
+        except gitops.GitTamperError as exc:  # blocked: git is not run in a worktree whose .git was changed
+            return f"(diff not shown: the session's worktree git directory was changed: {exc})"
         return diff
 
     def on_ship(self, events: list[Event]) -> str:

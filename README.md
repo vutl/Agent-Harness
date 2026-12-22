@@ -446,10 +446,14 @@ git would read it as an option (`--output=x` writes a file), so it is refused wi
 (limits and timeouts) must be finite: a repository's `nan` or `inf` is ignored with a warning, and one in your own
 config is an error.
 
+**A worker cannot redirect the harness's git.** A linked worktree's `.git` is a file the worker may rewrite, so the
+harness never follows it: every git call in a worktree runs against the git directory git registered in your main
+repository, and stops with the run `blocked` if `.git` is anything but the plain pointer to it (rewritten, replaced by
+a directory or a symlink). A crafted `filter.*`, `diff.*`, `core.sshCommand` or `include` in a git directory of the
+worker's own is never read. Your main checkout's git config is still yours and is trusted.
+
 **What is still open.** This is a hotfix, not a sandbox. Not closed:
 
-- **B2.** A worker that rewrites a worktree's `.git` pointer file can aim the harness's own `git add` at a crafted git
-  directory whose `filter.*` config runs on your machine. The guards narrow it; they do not close it.
 - **Same-user processes.** A program running as you (an agent with a shell, a pty it drives) can edit the approval
   store (`serve.db`) or your user config. The typed confirmation is same-user trust, not proof that a person approved.
 - **Approved tests are unsandboxed** until S3: a test command you approve runs with your privileges, and it runs code

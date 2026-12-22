@@ -510,7 +510,14 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
                            tests_override=args.tests)
     print(f"run {run.id}: {status}; report {run.dir / 'report.md'}")
     if status == "blocked":
-        print(f"host tests: {hostexec.POLICY_LINE}")
+        try:
+            meta = load_run(settings, run.id)
+        except (FileNotFoundError, ValueError):
+            meta = {}
+        if meta.get("blocked_by") == "worktree_git_dir":
+            print(f"blocked: {meta.get('reason')}")
+        else:
+            print(f"host tests: {hostexec.POLICY_LINE}")
     if status == "ready" and args.ship:
         return cmd_ship(argparse.Namespace(run=run.id, executor=args.executor, merge=None), settings)
     return 0 if status == "ready" else 1

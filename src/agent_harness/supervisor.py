@@ -236,6 +236,10 @@ class Supervisor:
             raise  # no longer the owner: write nothing
         except integrate.NeedsHuman as exc:
             self._halt(fence, f"needs_human:{exc}"[:200])
+        except gitops.GitTamperError as exc:
+            # The integration worktree (or an attempt's) has a ``.git`` that git did not write: nothing more is
+            # merged from it. The goal stops for a person with the reason; it is not ``ready``.
+            self._halt(fence, f"blocked:worktree_tampered: {exc}"[:200])
         except Exception as exc:
             # An unexpected error is not a verdict on the goal: park it in a phase ``resume`` accepts, where
             # the next run reconciles the integration branch and the node states.
@@ -402,6 +406,12 @@ class Supervisor:
                 self._end_attempt(fence, node_id, n, exc, run, "budget_stopped", g.BUDGET_STOPPED,
                                   f"role budget: {exc}")
                 return "budget:role"
+            except gitops.GitTamperError as exc:
+                # The attempt's worktree no longer has the ``.git`` git wrote: blocked, never retried on its own and
+                # never merged. The goal halts for a person (``resume`` runs the node again in a new worktree).
+                self._end_attempt(fence, node_id, n, exc, run, "blocked", g.ENV_BLOCKED,
+                                  f"worktree git directory changed: {exc}")
+                return f"blocked:worktree_tampered:{node_id}"
             except Exception as exc:
                 # An unexpected error is not a verdict on the node: close the attempt, give the node back to
                 # ``pending`` while attempts remain (``resume`` runs the next one) and let ``_run`` park the goal.

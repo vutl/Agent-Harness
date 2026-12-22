@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import math
 import os
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .gitops import git_process
+from .gitops import git_process, trust_repository
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = ".agent-harness"
@@ -657,4 +658,10 @@ def load(start: Path | None = None) -> Settings:
         data = merge(data, {"projects": user_tests})
     if allowed is not None:
         data["models"] = {**_table(data.get("models")), "allowed": allowed}
-    return Settings(data=data, root=root, sources=used, warnings=warnings)
+    settings = Settings(data=data, root=root, sources=used, warnings=warnings)
+    if root is not None:
+        # From here on the harness's git calls inside this repository's worktrees are pinned to the git directories
+        # git registered for them (gitops.git_process): a worker-writable ``.git`` pointer is never followed.
+        with contextlib.suppress(OSError):
+            trust_repository(root, settings.state_dir)
+    return settings

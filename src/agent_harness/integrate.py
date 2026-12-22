@@ -237,7 +237,16 @@ def _names(raw: str) -> list[str]:
 
 def merge_node(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> MergeResult:
     with integrator_lock(ctx.settings, ctx.goal):
-        return _merge_locked(ctx, node, attempt)
+        try:
+            return _merge_locked(ctx, node, attempt)
+        except gitops.GitTamperError as exc:
+            # The integration worktree's ``.git`` is not what git wrote. Nothing is restored or committed through
+            # it (``_restore`` would run git there): the node is blocked and the goal halts for a person.
+            reason = f"integration worktree git directory changed: {exc}"
+            with ctx.store.transaction(ctx.fence) as tx:
+                tx.set_node(node["id"], g.ENV_BLOCKED, expect=g.MERGING, result={"reason": reason[:500]},
+                            ended=tx.now)
+            return MergeResult("halt", detail=reason, goal_status=f"blocked:worktree_tampered:{node['id']}")
 
 
 def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> MergeResult:
