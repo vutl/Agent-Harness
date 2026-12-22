@@ -272,7 +272,7 @@ class Service:
                       f"{checks}\n\n{summary.strip()[:1500]}", session=session)
             return "no change"
         problems = gitops.unsafe_changes(self.settings, worktree, base)
-        stat = self._git("diff", "--stat", f"{base}..HEAD", cwd=worktree)
+        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{base}..HEAD", cwd=worktree)
         if problems:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
             self.tell("outcome", f"PR #{pr}: the fix touched protected paths; not offered", "\n".join(problems),
@@ -457,10 +457,24 @@ class Service:
         if not state.get("base") or not worktree.exists():
             return ""
         try:
-            diff = gitops.git("diff", state["base"], cwd=worktree, check=False)
+            # Against the work tree: ``SUBMODULES_SKIP`` (git must not look inside a submodule the session's worker
+            # wrote). A gitlink the session committed is listed below instead (commit against commit is safe).
+            diff = gitops.git("diff", gitops.SUBMODULES_SKIP, state["base"], cwd=worktree, check=False)
+            try:
+                links = [entry.path for entry in gitops.branch_diff(worktree, state["base"], "HEAD")
+                         if gitops.GITLINK_MODE in (entry.old_mode, entry.new_mode)]
+            except gitops.GitTamperError:
+                raise
+            except (gitops.GitError, subprocess.CalledProcessError):  # a base that does not resolve: no note
+                links = []
+            if links:
+                note = "(submodule/gitlink changes, not shown as text: " + ", ".join(links) + ")"
+                diff += ("\n" if diff else "") + note
             # New files the agent has not committed yet (the index is left alone).
             for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree,
                                    check=False).splitlines():
+                if path.endswith("/") or (worktree / path).is_dir():  # a nested repository: never opened
+                    continue
                 added = gitops.git_process("diff", "--no-index", "--", "/dev/null", path, cwd=worktree)
                 diff += ("\n" if diff else "") + added.stdout.strip()
         except gitops.GitTamperError as exc:  # blocked: git is not run in a worktree whose .git was changed
@@ -495,7 +509,7 @@ class Service:
         tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
-        stat = self._git("diff", "--stat", f"{state['base']}..HEAD", cwd=worktree)
+        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{state['base']}..HEAD", cwd=worktree)
         replies = [m.content for m in messages if m.role == "assistant" and m.content.strip()]
         body = ((replies[-1].strip()[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
                 + (f"\n\nNot staged: {', '.join(refused)}" if refused else ""))

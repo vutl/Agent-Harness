@@ -169,7 +169,9 @@ class WebApp:
         if not worktree.exists() or not base:
             return ""
         try:
-            return gitops.git("diff", f"{base}..{detail.get('commit') or 'HEAD'}", cwd=worktree, check=False)
+            # Commit against commit: ``SUBMODULES_SEE`` keeps a gitlink change in the text the person approves.
+            return gitops.git("diff", gitops.SUBMODULES_SEE, f"{base}..{detail.get('commit') or 'HEAD'}",
+                              cwd=worktree, check=False)
         except gitops.GitTamperError as exc:  # blocked: git is not run in a worktree whose .git was changed
             return f"(diff not shown: the worktree's git directory was changed: {exc})"
 

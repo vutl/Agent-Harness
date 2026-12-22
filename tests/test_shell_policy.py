@@ -78,6 +78,35 @@ def test_anything_beyond_a_plain_allowed_command_is_asked(command, root):
     assert decide(command, root) in ("ask", "deny"), command
 
 
+# Options that move git's protection against submodules (``tools.GIT_SAFE_CONFIG``): a status or diff that looks
+# inside a populated submodule runs the config of a git directory a worker may have written.
+SUBMODULE_GIT = [
+    "git status --ignore-submodules=none", "git status --ignore-submodules", "git status --ignore-sub=untracked",
+    "git diff --ignore-submodules=dirty", "git diff HEAD --ignore-submodules=none", "git log --recurse-submodules",
+    "git log --recurse=yes", "git diff --recurse-submodules=on-demand", "git diff --submodule=log",
+    "git diff --sub", "git show --submodule", "git submodule status", "git submodule foreach id",
+    "git log -- vendor/submodule/x.c", "git status -C", "git -C sub status", "git -C sub log",
+    "git -c diff.ignoreSubmodules=none status", "git -c core.fsmonitor=evil status", "git --config-env=a=B status",
+    "git --git-dir=sub/.git status", "git --git-dir sub/.meta log", "git --work-tree=sub status",
+    "git --exec-path=x status", "git diff --git-dir=x", "git log --work-tree=x",
+]
+
+
+@pytest.mark.parametrize("command", SUBMODULE_GIT)
+def test_git_that_could_look_inside_a_submodule_or_change_how_is_asked_never_allowed(command, root):
+    assert decide(command, root) in ("ask", "deny"), command
+    # even with a blanket allow for the whole git command family
+    policy = {**t.DEFAULT_POLICY, "bash(git *)": "allow"}
+    assert decide(command, root, policy) in ("ask", "deny"), command
+
+
+@pytest.mark.parametrize("command", ["git status", "git status --short --branch", "git diff --stat --summary",
+                                     "git diff --cached", "git log --oneline --reverse -3", "git log --stat HEAD~2",
+                                     "git show --stat HEAD", "git diff --ignore-space-change HEAD~1"])
+def test_ordinary_read_only_git_is_still_allowed(command, root):
+    assert decide(command, root) == "allow", command
+
+
 def test_credential_stores_are_denied_even_with_a_blanket_allow(root):
     home = Path.home()
     assert decide("cat ~/.ssh/id_rsa", root) == "deny"

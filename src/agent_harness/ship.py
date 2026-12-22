@@ -202,7 +202,8 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
     try:
         return _ship(settings, run_meta, executor=executor, merge=merge)
     except gitops.GitTamperError as exc:
-        reason = f"the worktree's git directory was changed: {exc}"
+        reason = (f"the worktree's git directory was changed: {exc}" if exc.blocked_by == "worktree_git_dir"
+                  else str(exc))
         run = Run(settings, run_meta["id"], settings.state_dir / "runs" / run_meta["id"], [])
         run.meta(status="blocked", reason=reason)
         run.log(f"BLOCKED — {reason}; nothing further is committed, pushed or merged")

@@ -50,8 +50,15 @@ WRAPPERS = {"env", "xargs", "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "
             "parallel", "script", "stdbuf", "chroot", "unbuffer", "caffeinate", "launchctl", "osascript"}
 
 # git options that write files or run programs, on any subcommand.
-GIT_RISKY = re.compile(r"^(--output(=|$)|--ext-diff$|--textconv$|-c$|--config-env|--exec-path|--upload-pack"
-                       r"|--receive-pack|--git-dir|--work-tree|--open-files-in-pager|-O)")
+#
+# Also the options that move git's own submodule protection (``tools.GIT_SAFE_CONFIG``: git never looks inside a
+# submodule, because that starts a child ``git status`` that runs the config of a git directory a worker may have
+# written): ``-c`` / ``--config-env`` set config, ``-C`` / ``--git-dir`` / ``--work-tree`` pick another repository,
+# ``--ignore-submodules``, ``--recurse-submodules`` and ``--submodule`` (and their unambiguous abbreviations) choose
+# how git treats one. An argument that mentions a submodule anywhere (``git submodule ...``) is asked about too.
+GIT_RISKY = re.compile(r"^(--output(=|$)|--ext-diff$|--textconv$|-c$|-C$|--config-env|--exec-path|--upload-pack"
+                       r"|--receive-pack|--git-dir|--work-tree|--open-files-in-pager|-O"
+                       r"|--ignore-su|--rec|--sub)")
 # git branch is allowed only as a listing.
 GIT_BRANCH_LIST_FLAGS = re.compile(r"^(-a|-r|-l|-v|-vv|--all|--remotes|--list|--verbose|--show-current|--color.*"
                                    r"|--no-color|--column.*|--no-column|--sort=.*|--format=.*|--contains.*"
@@ -317,6 +324,8 @@ def guard_arguments(argv: list[str], root: Path | None) -> tuple[str, str]:
         for arg in args:
             if GIT_RISKY.match(arg):
                 return "ask", f"git option {arg}"
+            if "submodule" in arg.casefold():
+                return "ask", f"git command that involves a submodule: {arg}"
         sub = next((arg for arg in args if not arg.startswith("-")), "")
         if sub == "branch":
             rest = args[args.index("branch") + 1:]

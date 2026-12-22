@@ -281,9 +281,31 @@ def tool_write(ctx: Context, path: str, content: str) -> str:
     return f"wrote {ctx.relative(target)} ({len(content.splitlines())} lines)"
 
 
+# What every ``git`` the chat tool starts gets through the environment (``GIT_CONFIG_COUNT`` ... beat every config
+# file): git never looks inside a submodule (the child ``git status`` it would start follows a ``.git`` the session's
+# worker may have written and runs that git directory's ``filter.*``), and no hook or fsmonitor program runs. The
+# policy asks about the options that could undo this (``shell_policy.GIT_RISKY``).
+GIT_SAFE_CONFIG = (
+    ("diff.ignoreSubmodules", "all"), ("submodule.recurse", "false"), ("status.submoduleSummary", "false"),
+    ("core.fsmonitor", ""), ("core.hooksPath", "/dev/null"),
+)
+
+
+def git_safe_env(env: dict[str, str]) -> dict[str, str]:
+    """``env`` plus ``GIT_CONFIG_COUNT`` / ``GIT_CONFIG_KEY_n`` / ``GIT_CONFIG_VALUE_n`` for ``GIT_SAFE_CONFIG``; any
+    such variables already in it are replaced."""
+    clean = {key: value for key, value in env.items()
+             if key != "GIT_CONFIG_COUNT" and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    clean["GIT_CONFIG_COUNT"] = str(len(GIT_SAFE_CONFIG))
+    for index, (key, value) in enumerate(GIT_SAFE_CONFIG):
+        clean[f"GIT_CONFIG_KEY_{index}"] = key
+        clean[f"GIT_CONFIG_VALUE_{index}"] = value
+    return clean
+
+
 def tool_bash(ctx: Context, command: str, timeout: int | None = None) -> str:
     seconds = min(int(timeout or ctx.bash_timeout), 600)
-    env = scrub_env(dict(os.environ))
+    env = git_safe_env(scrub_env(dict(os.environ)))
     process = subprocess.Popen(command, shell=True, cwd=ctx.root, env=env, stdout=subprocess.PIPE,  # noqa: S602
                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
                                start_new_session=True)

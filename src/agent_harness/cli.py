@@ -664,7 +664,7 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
             base = gitops.check_ref(args.base, "--base") if args.base else gitops.configured_base(settings)
             diff = (gitops.diff_text(root, base, "HEAD", three_dot=True) + "\n"
                     + gitops.git_process("diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                                         gitops.IGNORE_SUBMODULES, "HEAD", cwd=root, errors="replace").stdout)
+                                         gitops.SUBMODULES_SKIP, "HEAD", cwd=root, errors="replace").stdout)
         except gitops.GitError as exc:
             print(f"ah review: {exc}", file=sys.stderr)
             return 1

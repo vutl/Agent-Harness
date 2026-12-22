@@ -508,9 +508,20 @@ def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
 
 
 def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run) -> list[str]:
-    """Stage what the agent changed (safely) and commit; returns refusal notes."""
+    """Stage what the agent changed (safely) and commit; returns refusal notes.
+
+    A gitlink the base does not have that reached the index anyway (the worker ran ``git add`` or ``update-index``
+    itself) is taken out of the index and ends the run ``blocked`` (``gitops.NestedRepositoryError``): the worker is
+    not asked to fix it, and nothing is committed from this round."""
     staged = gitops.stage_safely(settings, worktree)
     notes = [f"{path} ({reason})" for path, reason in staged.refused]
+    dropped = gitops.drop_staged_gitlinks(worktree)
+    if dropped:
+        if notes:
+            run.log("not staged: " + ", ".join(notes))
+        raise gitops.NestedRepositoryError(
+            f"a submodule or nested repository reached the index ({', '.join(dropped[:10])}); removed from the "
+            "index with update-index; nothing is committed from this worktree")
     unsafe = gitops.unsafe_staged(settings, worktree)
     if unsafe:
         notes.extend(unsafe)
@@ -547,6 +558,10 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         worktree = gitops.validate_resume_worktree(settings, resume_worktree, resolved_branch)
         # The registration must still be the one this run recorded when it started.
         gitops.check_recorded_git_dir(worktree, existing_meta.get("git_dir"))
+        if dropped := gitops.drop_staged_gitlinks(worktree):
+            raise gitops.NestedRepositoryError(
+                f"refusing to resume: a submodule or nested repository is in the index ({', '.join(dropped[:10])}); "
+                "removed from the index with update-index")
         staged_problems = gitops.unsafe_staged(settings, worktree)
         if staged_problems:
             raise gitops.GitError("refusing to resume with unsafe staged changes:\n  " + "\n  ".join(staged_problems))
@@ -847,7 +862,7 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
                   gitops.WorktreeCollision: "collision", gitops.GitTamperError: "blocked"}
         terminal = next(value for kind, value in status.items() if isinstance(exc, kind))
         run.meta(status=terminal, reason=str(exc),
-                 **({"blocked_by": "worktree_git_dir"} if isinstance(exc, gitops.GitTamperError) else {}))
+                 **({"blocked_by": exc.blocked_by} if isinstance(exc, gitops.GitTamperError) else {}))
         run.log(f"stopped: {exc}")
         run.finish()
         return run, terminal

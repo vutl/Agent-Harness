@@ -286,11 +286,12 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     # What the child introduced (against the merge-base, so later merges are not reported as reversed
     # changes) and what the merge staged against HEAD (= verified_head, since nothing is committed yet).
     fork = gitops.merge_base(ctx.worktree, verified, child)
-    ignore = gitops.IGNORE_SUBMODULES
-    changed = _names(gitops.git("diff", "--name-only", "-z", "--no-renames", ignore, f"{fork}..{child}",
-                                cwd=ctx.worktree))
-    staged = _names(gitops.git("diff", "--cached", "--name-only", "-z", "--no-renames", ignore, "HEAD",
-                               cwd=ctx.worktree))
+    # Both comparisons are tree against tree (fork..child) or index against a tree (--cached): ``SUBMODULES_SEE`` is
+    # safe there and shows a gitlink. Nothing here compares with the work tree.
+    changed = _names(gitops.git("diff", "--name-only", "-z", "--no-renames", gitops.SUBMODULES_SEE,
+                                f"{fork}..{child}", cwd=ctx.worktree))
+    staged = _names(gitops.git("diff", "--cached", "--name-only", "-z", "--no-renames", gitops.SUBMODULES_SEE,
+                               "HEAD", cwd=ctx.worktree))
     problems = (gitops.history_problems(settings, ctx.worktree, fork, child)
                 + gitops.unsafe_changes(settings, ctx.worktree, fork, child)
                 + gitops.unsafe_staged(settings, ctx.worktree)
@@ -299,6 +300,9 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
                    for path in gitops.local_paths_at_risk(settings, child, fork)])
     problems = list(dict.fromkeys(problems))
     if problems:
+        # A gitlink the merge put in the index goes first, with ``update-index`` (never ``git rm --cached``), so
+        # nothing that follows (the abort, the reset) meets it in the index next to a populated directory.
+        gitops.drop_staged_gitlinks(ctx.worktree)
         _restore(ctx, verified)
         return _integration_failed(ctx, node, attempt, "unsafe merge: " + "; ".join(problems[:10]))
 
