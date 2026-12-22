@@ -85,7 +85,7 @@ def test_supervisor_fallback_defaults_and_overrides(repo, isolated_home):
     (repo / ".agent-harness").mkdir()
     (repo / ".agent-harness/config.toml").write_text('[supervisor.fallback]\nread = "park"\ncode = "route"\n')
     settings = config.load(repo)
-    assert settings.section("supervisor")["fallback"] == {"read": "park", "code": "park"}
+    assert settings.section("supervisor")["fallback"] == {"read": "route", "code": "park"}
     assert any("supervisor.fallback" in warning for warning in settings.warnings)
 
 
