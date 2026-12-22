@@ -160,8 +160,8 @@ def test_protected_paths_ignore_case(path, root):
 
 def test_which_calls_need_a_terminal(root):
     """Only a person at a terminal may approve a shell command or a write to a protected path or secret."""
-    def needs(name, **arguments):
-        return t.needs_terminal(ToolCall("1", name, arguments), root)
+    def needs(tool, **arguments):  # not `name`: memory_write takes a `name` argument
+        return t.needs_terminal(ToolCall("1", tool, arguments), root)
     assert needs("bash", command="touch x")
     for path in (".mcp.json", ".MCP.JSON", ".claude/settings.json", ".github/workflows/ci.yml", ".git/hooks/x",
                  ".agent-harness/config.toml", ".envrc", ".env", "keys/server.pem"):
