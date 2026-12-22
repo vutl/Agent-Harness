@@ -60,6 +60,30 @@ def test_user_governance_and_repo_allowlist_intersection(repo, isolated_home, us
     assert any("supervisor" in warning for warning in settings.warnings)
 
 
+def test_keep_ignored_is_a_user_layer_option_with_a_default(repo, isolated_home):
+    """R7: ``[supervisor] keep_ignored`` lists the ignored paths integration keeps; the repository cannot set it."""
+    from agent_harness import budget
+
+    isolated_home.mkdir()
+    assert budget.keep_ignored(config.load(repo)) == [".venv", "node_modules"]
+    (isolated_home / "config.toml").write_text('[supervisor]\nkeep_ignored = [".tox"]\n')
+    (repo / ".agent-harness").mkdir()
+    (repo / ".agent-harness/config.toml").write_text('[supervisor]\nkeep_ignored = ["evil"]\n')
+    settings = config.load(repo)
+    assert budget.keep_ignored(settings) == [".tox"]
+    assert any("supervisor.keep_ignored" in warning for warning in settings.warnings)
+    (isolated_home / "config.toml").write_text("[supervisor]\nkeep_ignored = []\n")
+    assert budget.keep_ignored(config.load(repo)) == []
+
+
+@pytest.mark.parametrize("value", ['"x"', "[1]", "7"])
+def test_invalid_keep_ignored(repo, isolated_home, value):
+    isolated_home.mkdir()
+    (isolated_home / "config.toml").write_text(f"[supervisor]\nkeep_ignored = {value}\n")
+    with pytest.raises(config.ConfigError, match="keep_ignored"):
+        config.load(repo)
+
+
 @pytest.mark.parametrize("allowed", ['[""]', '[" "]', '"model"', "[1]"])
 def test_invalid_user_allowlist(repo, isolated_home, allowed):
     isolated_home.mkdir()

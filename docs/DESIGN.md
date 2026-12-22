@@ -258,6 +258,21 @@ retrieval and answer pipeline. It takes from the core only what it would otherwi
 Its coding work uses the code product as today. Migration is opt-in per feature; working code
 is not rewritten for the sake of it.
 
+## 12a. Task graphs: `ah orchestrate --graph`, `ah goal status|resume`
+
+The serial graph runner is specified in [SUPERVISOR.md](SUPERVISOR.md); S1a implements it for the
+coding backend only.
+
+- `ah orchestrate --graph g.json [--dry-run] [--approve <graph_hash>]` validates a task graph
+  (`decompose.validate_graph`), prints its nodes, the overlap edges it added and the budget, and runs
+  it only with the exact hash. `core/graph.py` keeps goals, nodes, attempts, receipts and events in
+  `state/serve.db`; every write is fenced by a goal lease token.
+- Each node is `pipeline.execute` on an attempt branch (`write_git=False`, so the agent has no write
+  access to `.git`), merged by `integrate.py` into `<branch_prefix><goal>` only after its tests pass
+  on the merged tree. The base branch and `merge_locally` are never touched.
+- `ah goal status <id> [--json]` and `ah goal resume <id>` show or continue a goal. There is no
+  `cancel` yet.
+
 ## 13. Phases
 
 Status (2026-12-03): phases 1 and 2 done (phase 2's live GitHub run: a failing PR in a private

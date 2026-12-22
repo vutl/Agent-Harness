@@ -444,3 +444,324 @@ def test_commit_if_staged_refuses_unsafe_staged_and_preserves_index(repo, settin
     git(repo, "add", "big.txt")
     with pytest.raises(gitops.GitError, match="larger than"):
         gitops.commit_if_staged(repo, "should refuse large", settings=settings)
+
+
+# --- helpers for fenced integration ---------------------------------------------------------
+
+def git_version():
+    text = git(Path("."), "--version")
+    return tuple(int(part) for part in text.split()[2].split(".")[:2])
+
+
+def two_branches(repo, *, conflict):
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "left")
+    (repo / "left.txt").write_text("left")
+    if conflict:
+        (repo / "app.py").write_text("left\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "left")
+    left = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "right", base)
+    (repo / "right.txt").write_text("right")
+    if conflict:
+        (repo / "app.py").write_text("right\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "right")
+    right = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    return base, left, right
+
+
+def test_update_ref_is_compare_and_swap(repo):
+    base, left, right = two_branches(repo, conflict=False)
+    gitops.update_ref(repo, "refs/heads/cas", left, "0" * 40)  # create: expects the ref not to exist
+    assert git(repo, "rev-parse", "cas") == left
+    with pytest.raises(gitops.GitError):
+        gitops.update_ref(repo, "refs/heads/cas", right, base)  # stale expected-old value
+    assert git(repo, "rev-parse", "cas") == left
+    gitops.update_ref(repo, "refs/heads/cas", right, left)
+    assert git(repo, "rev-parse", "cas") == right
+
+
+def test_write_tree_and_commit_tree(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "new.txt").write_text("n")
+    git(repo, "add", "new.txt")
+    tree = gitops.write_tree(repo)
+    commit_sha = gitops.commit_tree(repo, tree, [base], "plumbing commit")
+    assert git(repo, "rev-parse", f"{commit_sha}^{{tree}}") == tree
+    assert git(repo, "rev-parse", f"{commit_sha}^") == base
+    assert git(repo, "log", "-1", "--format=%s", commit_sha) == "plumbing commit"
+    assert git(repo, "rev-parse", "HEAD") == base  # nothing moved
+
+
+@pytest.mark.skipif(git_version() < (2, 38), reason="merge-tree --write-tree needs git 2.38")
+def test_merge_tree_commit_clean_and_conflict(repo):
+    base, left, right = two_branches(repo, conflict=False)
+    merged = gitops.merge_tree_commit(repo, left, right, "both")
+    assert git(repo, "rev-parse", f"{merged}^1") == left and git(repo, "rev-parse", f"{merged}^2") == right
+    assert {"left.txt", "right.txt"} <= set(git(repo, "ls-tree", "-r", "--name-only", merged).splitlines())
+    assert git(repo, "rev-parse", "HEAD") == base and git(repo, "status", "--porcelain") == ""
+    c_base, c_left, c_right = two_branches_conflict(repo)
+    with pytest.raises(gitops.GitError, match="cannot merge trees"):
+        gitops.merge_tree_commit(repo, c_left, c_right, "conflict")
+
+
+def two_branches_conflict(repo):
+    git(repo, "branch", "-D", "left", "right")
+    return two_branches(repo, conflict=True)
+
+
+def test_merge_tree_commit_fails_closed_without_support(repo, monkeypatch):
+    """An old git (no ``merge-tree --write-tree``) must raise, never produce a commit."""
+    _base, left, right = two_branches(repo, conflict=False)
+    real = gitops.git_process
+
+    def old_git(*args, cwd, check=False):
+        if args[:1] == ("merge-tree",):
+            return SimpleNamespace(returncode=129, stdout="", stderr="usage: git merge-tree <base-tree> ...")
+        return real(*args, cwd=cwd, check=check)
+
+    monkeypatch.setattr(gitops, "git_process", old_git)
+    with pytest.raises(gitops.GitError, match="cannot merge trees"):
+        gitops.merge_tree_commit(repo, left, right, "x")
+    monkeypatch.setattr(gitops, "git_process", lambda *a, cwd, check=False: SimpleNamespace(
+        returncode=0, stdout="not-a-tree\n", stderr=""))
+    with pytest.raises(gitops.GitError, match="unexpected output"):
+        gitops.merge_tree_commit(repo, left, right, "x")
+
+
+def test_merge_base_and_is_ancestor(repo):
+    base, left, right = two_branches(repo, conflict=False)
+    assert gitops.merge_base(repo, left, right) == base
+    assert gitops.is_ancestor(repo, base, left) and gitops.is_ancestor(repo, left, left)
+    assert not gitops.is_ancestor(repo, left, right) and not gitops.is_ancestor(repo, left, base)
+
+
+@pytest.mark.parametrize("path", [
+    ".git/hooks/pre-commit", "a/.GIT/config", ".github/workflows/ci.yml", ".GitHub/Workflows/ci.yml",
+    ".claude/settings.json", ".Codex/config.toml", ".agent-harness/config.toml", ".envrc", ".vscode/tasks.json",
+    ".ssh/id_ed25519", ".aws/credentials", ".config/gcloud/x", "Library/Keychains/x",
+    "config/.env.local", "deep/dir/.env", "keys/server.pem", "x/id_rsa", "svc/service-account-prod.json",
+    "node_modules/x/y.js", "src/secret_cfg.py", "linked/file",
+])
+def test_protected_violations_flags(repo, settings, path):
+    settings.data["safety"]["protect_extra"] = ["src/secret_cfg.py"]
+    settings.data["worktree"] = {"link": ["linked"]}
+    problems = gitops.protected_violations(settings, [path])
+    assert len(problems) == 1 and problems[0].startswith(path + ":")
+
+
+@pytest.mark.parametrize("path", [
+    "src/app.py", ".github/dependabot.yml", ".github/CODEOWNERS", "docs/env.md", ".env.example", "config/.env.sample",
+    "githooks/x", "vscode/tasks.json", ".vscode/settings.json", "credentials_helper.py",
+])
+def test_protected_violations_allows_ordinary_paths(repo, settings, path):
+    assert gitops.protected_violations(settings, [path]) == []
+
+
+def test_protected_violations_lists_each_bad_path_once(repo, settings):
+    problems = gitops.protected_violations(settings, [".claude/a", "ok.py", ".claude/a", "x/.env"])
+    assert [p.split(":")[0] for p in problems] == [".claude/a", "x/.env"]
+
+
+def test_changed_paths_can_skip_untracked(repo):
+    (repo / "scratch.txt").write_text("x")
+    (repo / "app.py").write_text("changed\n")
+    assert ("??", "scratch.txt") in gitops.changed_paths(repo)
+    assert gitops.changed_paths(repo, untracked=False) == [(" M", "app.py")]
+
+
+def test_clean_untracked_keeps_ignored_and_links(repo, settings, tmp_path):
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep")
+    (repo / ".gitignore").write_text("/data\n/ignored.log\n")
+    git(repo, "commit", "-aqm", "ignore")
+    settings.data["worktree"] = {"link": ["data", "extra_link"]}
+    (repo / "data").symlink_to(target)  # ignored and a link entry
+    (repo / "extra_link").symlink_to(target)  # untracked, not ignored: protected only by the link rule
+    (repo / "junk").mkdir()
+    (repo / "junk" / "a.txt").write_text("x")
+    (repo / "loose.txt").write_text("x")
+    (repo / "to_target").symlink_to(target)  # untracked symlink, not a link entry: removed, never followed
+    (repo / "ignored.log").write_text("keep me")
+    gitops.clean_untracked(settings, repo)
+    assert not (repo / "junk").exists() and not (repo / "loose.txt").exists() and not (repo / "to_target").is_symlink()
+    assert (repo / "ignored.log").exists()
+    assert (repo / "data").is_symlink() and (repo / "extra_link").is_symlink()
+    assert (target / "keep.txt").read_text() == "keep"
+
+
+def test_link_entries_are_normalised():
+    assert gitops.normalise_entries(["./data", "data/", ".//data//", "a/./b/", "", ".", "/", "x"]) == [
+        "data", "a/b", "x"]
+
+
+@pytest.mark.parametrize("diff_merges", ["off", "combined", "dense-combined", "first-parent"])
+def test_history_problems_ignores_log_diff_merges_config(repo, settings, diff_merges):
+    git(repo, "config", "log.diffMerges", diff_merges)
+    base = git(repo, "rev-parse", "HEAD")
+
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "side.py").write_text("S = 1\n")
+    git(repo, "add", "side.py")
+    git(repo, "commit", "-q", "-m", "side")
+    side = git(repo, "rev-parse", "HEAD")
+
+    git(repo, "checkout", "-q", "main")
+    (repo / "legit.py").write_text("OK = 1\n")
+    git(repo, "add", "legit.py")
+    git(repo, "commit", "-q", "-m", "main")
+
+    git(repo, "merge", "-q", "--no-ff", "--no-commit", side)
+    (repo / "config").mkdir()
+    (repo / "config" / ".env.local").write_text("SECRET=1\n")
+    git(repo, "add", "-f", "config/.env.local")
+    git(repo, "commit", "-q", "-m", "evil merge")
+
+    git(repo, "rm", "-q", "config/.env.local")
+    git(repo, "commit", "-q", "-m", "delete secret")
+    head = git(repo, "rev-parse", "HEAD")
+
+    problems = gitops.history_problems(settings, repo, base, head)
+    assert any("config/.env.local" in problem for problem in problems)
+
+
+def test_history_problems_rejects_combined_diff_lines(repo, settings, monkeypatch):
+    base = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(
+        gitops, "git_process",
+        lambda *args, cwd, check=False: SimpleNamespace(
+            returncode=0,
+            stdout="::000000 000000 100644 0000000 0000000 deadbee AA\0config/.env.local\0",
+            stderr="",
+        ),
+    )
+    with pytest.raises(gitops.GitError, match="combined diff"):
+        gitops.history_problems(settings, repo, base, base)
+
+
+def test_clean_keeps_link_entries_written_with_dots_and_slashes(repo, settings, tmp_path):
+    """R3: ``./data`` and ``extra/`` used to build ``-e /./data`` and ``-e /extra/`` and the link was removed."""
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep")
+    settings.data["worktree"] = {"link": ["./extra_link", "other_link//", ".//third_link/"]}
+    for name in ("extra_link", "other_link", "third_link"):
+        (repo / name).symlink_to(target)  # untracked and not ignored: only the link rule protects them
+    (repo / "junk.txt").write_text("x")
+    gitops.clean_untracked(settings, repo)
+    assert all((repo / name).is_symlink() for name in ("extra_link", "other_link", "third_link"))
+    assert not (repo / "junk.txt").exists() and (target / "keep.txt").read_text() == "keep"
+    gitops.clean_untracked(settings, repo, keep=[])  # the same with the ignored files cleaned too
+    assert all((repo / name).is_symlink() for name in ("extra_link", "other_link", "third_link"))
+
+
+def test_clean_with_keep_removes_ignored_files_except_kept_entries_and_links(repo, settings, tmp_path):
+    """R7: ``keep`` switches to ``clean -fdx``; the kept entries and the link entries survive, targets are untouched."""
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep")
+    (repo / ".gitignore").write_text("/data\n__pycache__/\n.venv/\nnode_modules/\n*.log\n")
+    git(repo, "commit", "-aqm", "ignore")
+    settings.data["worktree"] = {"link": ["./data/"]}
+    (repo / "data").symlink_to(target)
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__" / "p.pyc").write_text("poison")
+    (repo / "pkg" / "__pycache__").mkdir(parents=True)
+    (repo / "pkg" / "__pycache__" / "q.pyc").write_text("poison")
+    (repo / "run.log").write_text("log")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "bin").write_text("kept")
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "m.js").write_text("kept")
+    (repo / "junk.txt").write_text("x")
+    gitops.clean_untracked(settings, repo, keep=[".venv", "./node_modules/"])
+    assert not (repo / "__pycache__").exists() and not (repo / "pkg" / "__pycache__").exists()
+    assert not (repo / "run.log").exists() and not (repo / "junk.txt").exists()
+    assert (repo / ".venv" / "bin").read_text() == "kept" and (repo / "node_modules" / "m.js").exists()
+    assert (repo / "data").is_symlink() and (target / "keep.txt").read_text() == "keep"
+    assert (repo / "app.py").exists() and (repo / ".git").exists()
+
+
+@pytest.mark.parametrize("ignore", ["none", "all", "dirty", "untracked"])
+def test_gitlinks_are_seen_whatever_diff_ignoresubmodules_says(repo, settings, ignore):
+    """R6a: a repository setting must not hide a gitlink from the raw diff and log calls the checks rely on."""
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "config", "diff.ignoreSubmodules", ignore)
+    git(repo, "checkout", "-q", "-b", "child")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},sub")
+    assert any("sub: stages a submodule/gitlink" in problem for problem in gitops.unsafe_staged(settings, repo))
+    git(repo, "commit", "-qm", "gitlink")
+    assert [entry.path for entry in gitops.branch_diff(repo, base)] == ["sub"]
+    assert any("sub: adds a submodule/gitlink" in p for p in gitops.unsafe_changes(settings, repo, base, "HEAD"))
+    assert any("sub: adds a submodule/gitlink" in p for p in gitops.history_problems(settings, repo, base, "HEAD"))
+    git(repo, "update-index", "--force-remove", "sub")
+    git(repo, "commit", "-qm", "drop it again")  # gone from the final tree, still in the history
+    assert gitops.unsafe_changes(settings, repo, base, "HEAD") == []
+    assert any("sub: adds a submodule/gitlink" in p for p in gitops.history_problems(settings, repo, base, "HEAD"))
+
+
+def test_git_calls_ignore_replace_refs(repo):
+    """R6b: ``git replace`` must not change which commit a check reads."""
+    (repo / "x.txt").write_text("x")
+    git(repo, "add", "x.txt")
+    git(repo, "commit", "-qm", "real")
+    real = git(repo, "rev-parse", "HEAD")
+    fake = git(repo, "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-m", "fake")
+    git(repo, "replace", real, fake)
+    assert git(repo, "log", "-1", "--format=%s", real) == "fake"  # a plain git sees the replacement
+    assert gitops.git("log", "-1", "--format=%s", real, cwd=repo) == "real"
+    assert gitops.git_process("log", "-1", "--format=%s", real, cwd=repo).stdout.strip() == "real"
+
+
+def test_history_unverifiable_for_shallow_and_grafted_repositories(repo):
+    """R6c: parents that are cut or replaced hide commits from ``base..head``: fail closed."""
+    assert gitops.history_unverifiable(repo) == ""
+    common = repo / ".git"
+    (common / "shallow").write_text(git(repo, "rev-parse", "HEAD") + "\n")
+    assert "shallow" in gitops.history_unverifiable(repo)
+    (common / "shallow").unlink()
+    assert gitops.history_unverifiable(repo) == ""
+    (common / "info").mkdir(exist_ok=True)
+    (common / "info" / "grafts").write_text("")
+    assert "grafts" in gitops.history_unverifiable(repo)
+
+
+def test_history_problems_sees_a_path_added_and_deleted_in_the_branch(repo, settings):
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "child")
+    (repo / "config").mkdir()
+    (repo / "config" / ".env.local").write_text("SECRET=1\n")
+    (repo / "ok.py").write_text("x = 1\n")
+    git(repo, "add", "-f", "config/.env.local", "ok.py")
+    git(repo, "commit", "-qm", "round 1")
+    git(repo, "rm", "-q", "config/.env.local")
+    (repo / "later.py").write_text("y = 1\n")
+    git(repo, "add", "later.py")
+    git(repo, "commit", "-qm", "round 2")
+    head = git(repo, "rev-parse", "HEAD")
+    assert gitops.protected_violations(settings, git(repo, "diff", "--name-only", f"{base}..{head}").split()) == []
+    problems = gitops.history_problems(settings, repo, base, head)
+    assert problems == ["protected path in child history: config/.env.local: secret-shaped file name"]
+    assert gitops.history_problems(settings, repo, head, head) == []
+
+
+def test_history_problems_flags_symlinks_and_walks_merge_commits(repo, settings):
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "side.py").write_text("s = 1\n")
+    git(repo, "add", "side.py")
+    git(repo, "commit", "-qm", "side")
+    git(repo, "checkout", "-q", "-b", "child", base)
+    os.symlink("elsewhere", repo / "evil")
+    git(repo, "add", "evil")
+    git(repo, "commit", "-qm", "link")
+    git(repo, "rm", "-q", "evil")
+    git(repo, "commit", "-qm", "unlink")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    head = git(repo, "rev-parse", "HEAD")
+    assert gitops.history_problems(settings, repo, base, head) == [
+        "protected path in child history: evil: commits a symlink"]

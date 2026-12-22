@@ -1,7 +1,9 @@
 # Supervisor: deterministic goal execution
 
 Status: design, approved for implementation slice by slice (2026-12-22). Slices run one at a time
-(§12). Nothing here is implemented yet unless a slice says so.
+(§12). Nothing here is implemented yet unless a slice says so. **S1a is implemented** (serial static
+graph runner, coding backend only): see "S1a: implemented, with deviations" before the resolved
+review issues.
 
 ## Guiding principle
 
@@ -100,13 +102,16 @@ The new tables live in `state/serve.db` (WAL), created with `CREATE TABLE IF NOT
 EventStore `inbox` and `claim()` are unchanged. The supervisor never consumes inbox events.
 
 ```sql
-goals(id PK, spec, status, phase, graph_version, approved_hash, approval_id, approval_mode,
-      base_sha, verified_head, budget, usage, inflight_estimate, cancel_requested INT,
-      wake_at, created, updated, lease_owner, lease_token INT, lease_until)
-nodes(goal, id, version, kind, backend, role, spec, params, deps, replaces, status, attempt INT,
+goals(id PK, spec, status, phase, graph, graph_hash, graph_version, approved_hash, approval_id,
+      approval_mode, base_sha, verified_head, budget, usage, baseline, inflight_estimate,
+      cancel_requested INT, wake_at, created, updated, lease_owner, lease_token INT, lease_until)
+nodes(goal, id, idx, version, kind, backend, role, spec, params, replaces, status, attempt INT,
       escalated INT, idem_key, result, checkpoint, pid, pgid,
       lease_owner, lease_token INT, lease_until, started, ended,
       PRIMARY KEY(goal,id))
+edges(goal, src, dst, kind /*dep|overlap|replaces*/, PRIMARY KEY(goal,src,dst,kind))
+attempts(goal, node, n, branch, base_sha, head_sha, status, token INT, outcome, usage, started, ended,
+         PRIMARY KEY(goal,node,n))
 node_events(seq PK AUTOINCREMENT, goal, node, ts, kind, data)
 effects(goal, node, kind, key UNIQUE, state /*started|verified|done*/, sha, fence INT, ts)
 baselines(goal, node, kind /*acceptance|test_manifest*/, hash, data, created)
@@ -933,6 +938,123 @@ Rules:
 - Non-allowlisted models.
 - A web UI.
 - Cross-goal priorities beyond slots and interactive priority.
+
+## S1a: implemented, with deviations
+
+S1a is the serial runner of S1 without the items that belong to later slices: `ah orchestrate
+--graph FILE [--dry-run] [--approve HASH]`, `ah goal status|resume`, `core/graph.py`,
+`backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
+Not in S1a (seams only): cancel and pgid kill-on-reclaim, quota checkpoint, the crash-injection
+suite, integrity flags, the sanitised report, resolve nodes and escalation (S4), decomposition (S2),
+the scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
+against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
+remain the actual guards.
+
+Deviations from the design above:
+
+- **Tables.** `edges` replaces `nodes.deps`; `attempts` is new; `goals` gains `graph`, `graph_hash`
+  and `baseline`. Per-node lease tokens are not implemented: an attempt records the goal fence taken
+  at dispatch.
+- **Run directory** is flat, `runs/<goal>.<node>.a<N>`, so the ledger session `log_dir.name` equals the
+  attempt name (the design had `runs/<goal>/<name>`).
+- **Integrator lock** is `state/locks/<goal>.int.lock`, not inside the worktree (a file there would
+  dirty the integration worktree).
+- **Fix nodes.** The original node ends `failed`, not `superseded`; the fix node has
+  `replaces = <original>`, a `replaces` edge, and every dependent's edges are rewritten to it in the
+  same transaction. The fix base is `merge-tree --write-tree <verified_head> <child head>` plus
+  `commit-tree` (git 2.38+; otherwise `needs_human`), stored as `params.fix_base_sha` with
+  `params.child_head_sha`, and rebuilt by `integrate.prepare_fix_base` when another node merged first.
+  The fix node's own baseline is sampled on `verified_head`, never on the fix base, and integration
+  judges against the **goal baseline** (the suite run once on `base_sha` at goal start), never a node's
+  `tests.base.log`.
+- **Integration safety** covers the full protected set: `gitops.protected_violations` (a `.git`
+  component, `PROTECTED_WRITE`, credential stores, secret-shaped names at any depth, `[safety] protect`
+  and `[worktree] link`) runs on every path changed in `merge-base..child`, on every staged entry
+  of the `--no-commit` merge **and on every added or modified entry of every single commit** of
+  `merge-base..child` (`git log -z -m --raw`, symlinks and gitlinks included), because the history is
+  what a merge brings in: a secret committed in round 1 and deleted in round 2 is still refused
+  ("protected path in child history: <path>"). It runs in addition to `unsafe_changes` (against the
+  merge-base), `unsafe_staged` and `local_paths_at_risk(child_sha, merge-base)`. `ah do` and `ah ship`
+  keep their defaults.
+- **The tested tree is the committed tree.** After the checks and before the tests the integrator
+  snapshots `write-tree` and HEAD. The tests run arbitrary code in that worktree; if the staged tree
+  differs afterwards, HEAD moved or the merge was ended, the merge is aborted and the node fails with
+  "index changed during tests". The commit is made from the snapshot tree with `commit-tree`.
+- **Test artifacts.** The integration worktree counts as dirty on tracked changes only. After every
+  integration test run (and the goal baseline and final verify), after an abort and in `recover()`,
+  untracked and ignored files are removed with `git clean -fdx`, so a test artifact such as
+  `__pycache__` cannot survive into a later merge. Kept: every `[worktree] link` entry (normalised:
+  `./data/` is `data`) and every entry of the user-layer list `[supervisor] keep_ignored` (default
+  `[".venv", "node_modules"]`; a repository value is ignored with a warning). `clean` does not follow
+  symlinks, so link targets are never touched. Residual risk: a kept directory can still be poisoned by
+  the tests until they run sandboxed (S3).
+- **History that cannot be checked.** Raw diff and log calls pass `--ignore-submodules=none`, git runs
+  with `GIT_NO_REPLACE_OBJECTS=1`, and a node is `needs_human` (`history_unverifiable:<node>`) when the
+  repository is shallow or has `info/grafts`.
+- **Recovery.** `recover()` aborts any merge, moves a branch ref that is ahead of `verified_head` back
+  with a fenced compare-and-swap `update-ref` (only unverified commits are dropped; a branch that is
+  not based on `verified_head`, or a detached HEAD, is `needs_human`), resets the integration worktree
+  to `verified_head` and lets the merge run again for a `started` receipt (the merge is idempotent by
+  its key). It never adopts an `update-ref` that was not recorded.
+- **Branch names** come from `[git] branch_prefix`; the integration branch is `<prefix><goal>`.
+- **Tests that cannot run.** Outcome `blocked` (exit 126/127 or `OSError`) ends the node `env_blocked`
+  at once: no retry, no reviewer call; a blocked baseline returns before the first executor call.
+  `blocked`, `not_configured` and `skipped` are never converted to `passed` by baseline matching.
+  `not_configured`/`skipped` merge with a recorded `limitation` and cap the goal at `partial`.
+- **Tokens.** The budget counts `tokens_quota = input + output + 0.1 x cached`; when `input`/`output`
+  are unknown it falls back to the call's `total`, else the call is **unmeasured** (never estimated).
+  `status` then reports `unmeasured_calls` and a "token budget is a lower bound" note. The Codex
+  stopper keeps its stricter raw `input + output` rule and so never fires later than the budget would.
+  No subprocess is spawned once the remaining cap is 0, and a `capped` call ends the node
+  `budget_stopped` and the goal `needs_human` with `budget:max_tokens`.
+- **Budget caps.** Before each dispatch every remaining limit must be > 0; `execute(max_rounds=...)`
+  is capped by `min(node_rounds, remaining executor rounds - 1, remaining review rounds - 1,
+  remaining executor calls - 1, remaining reviewer calls - 1)`. A fix node is inserted only within
+  `max_nodes_total` and the remaining budget, else the goal is `needs_human` with `budget:<limit>`.
+  `max_model_calls` is kept per role class (`executor`, `reviewer`) in S1a.
+- **Write-set rules** (`decompose.py`): raw `..` and `.git` segments are rejected before any
+  normalisation, and so is any path component with an unbalanced `[` or `]` (`workflows[/]x.yml`);
+  every existing prefix (a dangling symlink included) must resolve inside the repository; literals
+  are checked against the protected set and the `[worktree] link` entries, and a literal that is an
+  ancestor of a protected path (`.github`, `.vscode`, `.config`, `library`, a directory holding a
+  `protect_extra` file) is rejected; globs are judged by what they can *reach* (`glob_reaches`),
+  reject `.git`-matching components and secret-shaped file patterns, and are expanded on disk (at
+  most 2000 matches) with the literal rules applied to each match. **A glob may not pass through a
+  symlink** (fail closed): every directory level in front of its last component is expanded and a
+  symlink among the matches rejects the entry (`elin[k]/x.py`, `ci/w*/x.yml`). `shared_files` follow
+  the same rules. Write sets must therefore name explicit directories; wildcard-only and
+  leading-`**` globs are rejected. The S2 decomposition prompt must say so.
+- **Node fields.** `inputs` and `verify` must be empty in S1a (nothing reads them; they are validated
+  by the slice that does). A node's `role` must be listed in `[supervisor] allowed_roles.<kind>` (user
+  layer only; default `code = ["executor", "coder"]`, kinds without an entry allow no role), so a graph
+  cannot select a reviewer, planner or Claude-engine role for code. A fallback hop of an allowed role
+  is not listed: every hop is checked against `[models] allowed` by `run_role`. Claude-engine roles
+  are not given `add_dirs`, so `write_git=False` relies on their permission mode there. A graph file
+  with a duplicate JSON key is rejected (`decompose.parse_graph`), and `--dry-run` and the approval
+  refusal print every node's `task` and `done_when` and the graph's goal, contract and acceptance
+  text (JSON-escaped, so control and bidirectional characters show up as escapes).
+- **What `graph_hash` covers.** The normalised graph (goal, contract, acceptance, shared files, nodes
+  with their roles, tasks, `done_when`, deps and write sets). It does **not** cover what comes from
+  configuration: the budget limits, the role-to-model mapping and `[models] allowed`, the test
+  command, `[safety] protect` and `[worktree] link`, `[supervisor] allowed_roles`, and the base sha.
+  Those are user or project config, read when the goal starts (the budget is then stored on the goal
+  and used on resume instead of the current settings).
+- **Resume.** `ah goal resume` reclaims an expired lease. A node whose attempt finished (`ready`, head
+  sha recorded) and that was `merging` resumes into integration: after `recover()` the merge runs
+  again, idempotent by its key, with no new executor or reviewer call and no extra attempt. Only
+  attempts that were `running` or `verifying` are discarded (worktree removed, branch kept,
+  `discard:` receipt) and re-run as attempt N+1; if no attempt is left the node ends `failed`.
+  Reconciling a finished-but-unrecorded attempt is S1b.
+- **No dead ends.** An unexpected exception parks the goal in phase `halted` (not terminal, accepted
+  by `resume`) after closing what it can: an exception from `backend.run` ends the attempt and the
+  node `failed` (the usage carried by quota and budget exceptions is added to the goal); a failed
+  compare-and-swap `update-ref` or a database error after `update-ref` leaves the branch ahead of
+  `verified_head`, which `recover()` moves back on resume. A fix base that no longer merges cleanly
+  puts the fix node in `needs_human`. A start that fails before the nodes exist removes the goal row
+  and the worktree and branch it created. `needs_human` stays terminal (a decision for a person).
+- **Lease options.** `[supervisor] heartbeat_seconds` must be positive and less than `lease_seconds`
+  (checked at start and resume), and any error while renewing the lease, not only a lost fence,
+  stops the runner.
 
 ## Resolved review issues
 

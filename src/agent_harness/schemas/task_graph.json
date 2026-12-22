@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["goal_summary", "nodes"],
+  "properties": {
+    "goal_summary": {"type": "string"},
+    "contract": {"type": "string"},
+    "acceptance": {"type": "array", "items": {"type": "string"}},
+    "shared_files": {"type": "array", "items": {"type": "string"}},
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "task"],
+        "properties": {
+          "id": {"type": "string"},
+          "kind": {"type": "string", "enum": ["read", "code", "synthesize"]},
+          "backend": {"type": "string"},
+          "role": {"type": "string"},
+          "task": {"type": "string"},
+          "done_when": {"type": "string"},
+          "deps": {"type": "array", "items": {"type": "string"}},
+          "inputs": {"type": "array", "items": {"type": "string"}},
+          "params": {"type": "object"},
+          "verify": {"type": "array", "items": {"type": "string"}},
+          "size": {"type": "string", "enum": ["s", "m", "l"]}
+        }
+      }
+    }
+  }
+}

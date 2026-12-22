@@ -79,9 +79,10 @@ class QuotaExhausted(RuntimeError):
 
 
 class BudgetExhausted(RuntimeError):
-    def __init__(self, scope: str, period_end: float, *, fallback: bool = False, detail: str | None = None):
+    def __init__(self, scope: str, period_end: float, *, fallback: bool = False, detail: str | None = None,
+                 usage: dict[str, int | None] | None = None):
         super().__init__(f"budget reached: {detail or scope}")
-        self.scope, self.period_end, self.fallback = scope, period_end, fallback
+        self.scope, self.period_end, self.fallback, self.usage = scope, period_end, fallback, usage
 
 
 def _budget_stop(budgets: list[dict[str, Any]], now: float) -> BudgetExhausted:
@@ -159,6 +160,19 @@ class CallResult:
     log_path: Path | None
     rate_limited: bool = False
     usage: dict[str, int | None] = field(default_factory=empty_usage)
+    capped: bool = False  # the call was stopped because it reached its ``max_tokens`` cap
+
+
+def quota_tokens(usage: dict[str, int | None]) -> int | None:
+    """Quota-weighted tokens of one call: uncached input + output + 0.1 x cached input.
+
+    ``None`` means the call is unmeasured: the usage carries neither input/output nor a total.
+    Never a guess.
+    """
+    if usage.get("input") is not None and usage.get("output") is not None:
+        return int(usage["input"]) + int(usage["output"]) + round(0.1 * int(usage.get("cached") or 0))
+    total = usage.get("total")
+    return int(total) if total is not None else None
 
 
 def binary(settings: Settings, name: str) -> str:
@@ -762,7 +776,7 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
             continue
         return CallResult(ok=code == 0 and bool(text.strip()), text=text, role=role, model=config["model"],
                           account=account["name"], seconds=seconds, log_path=log_path,
-                          usage=combine_usage(attempt_usages, keep_last=True))
+                          usage=combine_usage(attempt_usages, keep_last=True), capped=capped)
 
 
 # --- claude ------------------------------------------------------------------
@@ -948,8 +962,14 @@ def extract_json(text: str) -> str:
 def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = None, log_dir: Path | None = None,
              schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
              add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
-             _seen: tuple[str, ...] = ()) -> CallResult:
-    """Run ``role``; when its engine is out of quota, its ``fallback`` takes over."""
+             max_tokens: int | None = None, _seen: tuple[str, ...] = ()) -> CallResult:
+    """Run ``role``; when its engine is out of quota, its ``fallback`` takes over.
+
+    ``max_tokens`` caps a Codex call (also on a fallback hop): the CLI is killed when the raw
+    ``input + output`` of the completed turns reaches it, and ``CallResult.capped`` is set. That
+    rule is stricter than ``quota_tokens`` (it counts cached input in full), so the stopper never
+    fires later than the budget would. Claude and api engines ignore it.
+    """
     config = settings.role(role)
     allowed = settings.section("models").get("allowed")
     if allowed is not None and config.get("model") not in allowed:
@@ -985,15 +1005,26 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
         codex_kwargs: dict[str, Any] = {}
         if on_child is not None:
             codex_kwargs["on_child"] = on_child
+        if max_tokens is not None:
+            codex_kwargs["max_tokens"] = max_tokens
         return run_codex(settings, role, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
                          wait_for_quota=wait_for_quota and not fallback, add_dirs=add_dirs, **codex_kwargs)
     except (BudgetExhausted, QuotaExhausted, FileNotFoundError) as exc:
         if not fallback or (isinstance(exc, BudgetExhausted) and not exc.fallback):
             raise
         hop_usage = getattr(exc, "usage", None)
+        hop_kwargs: dict[str, Any] = {}
+        if max_tokens is not None:
+            # What the failed hop already spent counts against the cap: the fallback gets the rest.
+            left = max_tokens - ((quota_tokens(hop_usage) or 0) if hop_usage else 0)
+            if left <= 0:
+                return CallResult(ok=False, text=str(exc), role=role, model=str(config.get("model", "")),
+                                  account=None, seconds=0.0, log_path=None,
+                                  usage=hop_usage if hop_usage is not None else empty_usage(), capped=True)
+            hop_kwargs["max_tokens"] = left
         next_result = run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
                                wait_for_quota=wait_for_quota, add_dirs=add_dirs, on_child=on_child,
-                               _seen=(*_seen, role))
+                               _seen=(*_seen, role), **hop_kwargs)
         if hop_usage is not None:
             next_result.usage = combine_usage([hop_usage, next_result.usage], keep_last=True)
         return next_result

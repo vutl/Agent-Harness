@@ -6,6 +6,8 @@
   ah run <role> [prompt]         one role call (prompt from argument, --prompt-file or stdin)
   ah research "<question>"       web research brief with sources
   ah do --task task.md           plan → review → execute → test → review (worktree branch)
+  ah orchestrate --graph g.json  run an approved task graph serially (--dry-run, --approve <hash>)
+  ah goal status|resume <id>     show or resume an orchestrated goal
   ah ship <run>                  push, open PR, wait for CI (fix failures), review, merge per policy
   ah review [--pr N] [--post]    review a PR (or the current branch against base)
   ah merge <run>                 guarded local merge of a run's branch
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from . import __version__, gitops
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
@@ -441,6 +444,118 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
     return 0 if status == "ready" else 1
 
 
+# --- orchestrate ---------------------------------------------------------------------
+
+def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
+    from .core.graph import GraphError, LeaseLost
+    from .decompose import parse_graph, validate_graph
+    from .supervisor import ApprovalRefused, StartRefused, Supervisor
+
+    _need_root(settings)
+    if args.graph is None:
+        print("ah orchestrate: decomposition arrives in S2; give a task graph with --graph FILE", file=sys.stderr)
+        return 2
+    try:
+        graph = parse_graph(args.graph.read_text(encoding="utf-8"))
+        validated = validate_graph(graph, settings)
+    except (OSError, ValueError) as exc:
+        errors = getattr(exc, "errors", None) or [str(exc)]
+        print("ah orchestrate: invalid graph:\n  " + "\n  ".join(errors), file=sys.stderr)
+        return 2
+    _print_graph(validated)
+    if args.dry_run:
+        return 0
+    supervisor = Supervisor(settings)
+    try:
+        goal = supervisor.start(graph, approve=args.approve, spec=args.goal or "")
+    except ApprovalRefused as exc:
+        print(f"ah orchestrate: {exc}", file=sys.stderr)
+        print(validated.graph_hash)
+        return 2
+    except (StartRefused, GraphError, gitops.GitError) as exc:
+        print(f"ah orchestrate: {exc}", file=sys.stderr)
+        if isinstance(exc, gitops.GitError) and supervisor.resumable(supervisor.last_goal):
+            return _halted(supervisor.last_goal)  # the goal row exists: this is a halt, not a refusal
+        return 2
+    except LeaseLost as exc:
+        print(f"ah orchestrate: {exc}; stopped without further writes", file=sys.stderr)
+        return 1
+    return _print_goal(settings, goal)
+
+
+def _text(value: Any) -> str:
+    """Graph text for the approver: JSON-escaped, so control and bidirectional characters cannot hide anything."""
+    return json.dumps(str(value))
+
+
+def _print_graph(validated: Any) -> None:
+    """What the approver signs: the hash and every field that tells an agent what to do."""
+    graph = validated.graph
+    print(f"graph {validated.graph_hash}")
+    print(f"  goal: {_text(graph['goal_summary'])}")
+    if graph.get("contract"):
+        print(f"  contract: {_text(graph['contract'])}")
+    for item in graph.get("acceptance") or []:
+        print(f"  acceptance: {_text(item)}")
+    for node in validated.nodes:
+        print(f"  {node['id']} [{node['kind']}, {node['role']}] deps={node['deps']} "
+              f"write_set={node['params']['write_set']}")
+        print(f"    task: {_text(node['task'])}")
+        print(f"    done_when: {_text(node['done_when'])}")
+    for src, dst in validated.overlap_edges:
+        print(f"  added overlap edge {src} -> {dst}")
+    if graph.get("shared_files"):
+        print(f"  shared_files: {graph['shared_files']}")
+    print("budget " + json.dumps(validated.limits, sort_keys=True))
+
+
+def _halted(goal: str) -> int:
+    print(f"goal {goal} is halted and can continue: ah goal resume {goal}", file=sys.stderr)
+    return 1
+
+
+def _print_goal(settings: Settings, goal: str) -> int:
+    from .supervisor import Supervisor
+
+    status = Supervisor(settings).status(goal)
+    print(f"goal {goal}: {status['phase']}" + (f" ({status['status']})" if status["status"] else ""))
+    return 0 if status["phase"] == "ready" else 1
+
+
+def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
+    from .core.graph import LeaseLost
+    from .supervisor import StartRefused, Supervisor
+
+    _need_root(settings)
+    supervisor = Supervisor(settings)
+    try:
+        if args.goal_command == "status":
+            status = supervisor.status(args.id)
+            if args.json:
+                print(json.dumps(status, indent=1, sort_keys=True))
+            else:
+                print(f"goal {status['goal']}: {status['phase']}"
+                      + (f" ({status['status']})" if status["status"] else ""))
+                print(f"  branch {status['branch']}, verified head {str(status['verified_head'])[:10]}")
+                for node in status["nodes"]:
+                    print(f"  {node['id']}: {node['status']} (attempt {node['attempt']}, tests {node['tests']})"
+                          + (f" - {node['reason']}" if node["reason"] else ""))
+                for note in status["notes"]:
+                    print(f"  note: {note}")
+            return 0
+        goal = supervisor.resume(args.id, announce=lambda: print(
+            "resuming: finished attempts are merged again; attempts still running are discarded and re-run as N+1"))
+    except (StartRefused, gitops.GitError) as exc:
+        print(f"ah goal: {exc}", file=sys.stderr)
+        if isinstance(exc, gitops.GitError) and supervisor.resumable(args.id):
+            return _halted(args.id)
+        return 2
+    except LeaseLost as exc:
+        print(f"ah goal: {exc}; stopped without further writes", file=sys.stderr)
+        return 1
+    return _print_goal(settings, goal)
+
+
 # --- ship / review / merge ---------------------------------------------------------
 
 def cmd_ship(args: argparse.Namespace, settings: Settings) -> int:
@@ -785,6 +900,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tests", help="test command for this run")
     p.add_argument("--ship", action="store_true", help="ship when ready")
     p.set_defaults(func=cmd_do)
+
+    p = sub.add_parser("orchestrate", help="run an approved task graph serially on a goal branch")
+    p.add_argument("goal", nargs="?", help="goal description (optional)")
+    p.add_argument("--graph", type=Path, help="task graph JSON file")
+    p.add_argument("--approve", metavar="HASH", help="the graph hash printed by a dry run")
+    p.add_argument("--dry-run", action="store_true", help="validate and print the graph, dispatch nothing")
+    p.set_defaults(func=cmd_orchestrate)
+
+    p = sub.add_parser("goal", help="status or resume of an orchestrated goal")
+    goal_sub = p.add_subparsers(dest="goal_command", required=True)
+    q = goal_sub.add_parser("status", help="print a goal's state")
+    q.add_argument("id")
+    q.add_argument("--json", action="store_true")
+    q = goal_sub.add_parser("resume", help="reclaim an expired lease and continue")
+    q.add_argument("id")
+    p.set_defaults(func=cmd_goal)
 
     p = sub.add_parser("ship", help="push, PR, CI, review, merge per policy")
     p.add_argument("run")

@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["write_set"],
+  "properties": {
+    "write_set": {"type": "array", "items": {"type": "string"}}
+  }
+}
