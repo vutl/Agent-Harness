@@ -586,13 +586,13 @@ def test_a_repo_project_entry_cannot_raise_the_test_timeout_or_opt_in(gated, iso
     settings = config.load(gated.repo)
     assert not hostexec.opt_in(settings)
     assert pipeline.tests_timeout(settings) == 1800  # lowered to the ceiling, never above it
+    # a lower repo value is honoured (narrowing is allowed); loaded before subprocess.run is replaced below
+    path.write_text(path.read_text().replace("999999", "30"))
+    assert pipeline.tests_timeout(config.load(gated.repo)) == 30
     seen = capture_test_timeout(monkeypatch)
     with hostexec.foreground_run():
         result = pipeline.run_tests(settings, worktree_dir(settings), tmp_path / "t.log")
     assert result.outcome == "blocked" and seen == []  # still inert: nothing ran
-    # a lower repo value is honoured (narrowing is allowed)
-    path.write_text(path.read_text().replace("999999", "30"))
-    assert pipeline.tests_timeout(config.load(gated.repo)) == 30
 
 
 def test_a_background_do_with_the_opt_in_asks_for_an_approval_instead_of_using_it(opted, monkeypatch):
