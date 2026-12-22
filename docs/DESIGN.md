@@ -141,8 +141,12 @@ timer merges duplicates and drops stale notes.
 ## 7. Permissions and credentials
 
 - **Tool policy.** `allow`, `ask` or `deny` per tool, with patterns (for example
-  `bash(git push:*) = ask`). Defaults: read and edit are allowed; `ask` covers network writes,
-  `git push` and package installs.
+  `bash(git push*) = ask`). Defaults: read and edit are allowed; `ask` covers network writes,
+  `git push` and package installs. Bash patterns match each simple command of the parsed command
+  line (`core/shell_policy.py`), not the raw string; shell features that could change what runs
+  force `ask`; allowed commands get argument and path checks; test runners need an answer once the
+  session has edited files (`tests_after_edit`). File tools ask about secrets and protected paths
+  (git hooks/config, harness config, CI workflows, case-insensitively) and deny credential stores.
 - **Existing safety stays.** Safe staging, protected paths, no symlinks or submodules, and the
   guarded local merge.
 - **Credentials.** API keys live only in the service process. Tool subprocesses get a scrubbed

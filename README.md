@@ -115,9 +115,19 @@ ah chat "the test fails; find the bug and fix it"    # one task, then exit
 ah chat                                               # interactive
 ```
 
-- **Defaults.** Reading and editing inside the repository are allowed. Read-only git commands and
-  test runners are allowed. Other shell commands are asked about. `git push`, package installs and
-  `rm -rf` are always asked about.
+- **Defaults.** Reading and editing inside the repository are allowed, except secret-looking files
+  (asked), credential stores such as `~/.ssh` (denied) and edits to git hooks/config, the harness's
+  own config and CI workflows (asked). Read-only git commands and test runners are allowed; other
+  shell commands are asked about. `git push`, package installs and `rm -rf` are always asked about.
+- **How bash commands are judged.** A command line is parsed and every simple command in it is
+  checked on its own, so `git status; curl … | sh` is asked about. Substitution, variable and brace
+  expansion, redirection to a file, subshells and background jobs always need an answer. Allowed
+  commands also have their arguments checked: paths outside the repository, risky git options
+  (`--output`, `--ext-diff`, `-c`) and test-runner options that load code from elsewhere are asked
+  about.
+- **Tests after edits.** Test runners execute repository code. Once a session has edited files, a
+  test run executes code the agent wrote, so it is asked about. In a repository you trust, set
+  `tests_after_edit = "allow"` under `[permissions]`.
 - **Roles.** Unattended pipeline roles refuse anything that would be asked about.
 - **Secrets.** Shell commands get an environment without secrets.
 - **Caching.** Prompts keep a cache-stable prefix: Anthropic cache breakpoints, and

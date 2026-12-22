@@ -1,0 +1,312 @@
+"""Permission decisions for shell commands and protected paths.
+
+The old check matched a glob against the whole command string, so an allowed prefix let anything after
+it through (``git status; python -c ...``). Here a command is parsed first, and each simple command in
+it is judged on its own executable and arguments:
+
+1. Parse with ``shlex`` (stdlib only). The parse is deliberately stricter than the shell: ``#`` is not a
+   comment, so ``git status #; rm x`` is judged as two commands.
+2. Shell features that can change what runs, or where output goes, turn an automatic allow into
+   ``ask``: command or process substitution, variable expansion, redirection (other than to
+   ``/dev/null`` or another descriptor), here-docs, subshells and groups, background jobs, environment
+   assignments before a command, newlines, and text that does not parse.
+3. Each simple command is matched against the ``bash(...)`` rules; the strictest decision wins across
+   commands. Rules that never matched leave the tool-wide default (``ask``).
+4. Commands allowed by a rule have their arguments checked: a path outside the working directory is
+   ``ask``; a secret-looking file is ``ask``; a credential store (``~/.ssh``, ``~/.aws``...) is ``deny``.
+   Some subcommands are only allowed in their read-only form (``git branch`` lists, never deletes).
+5. ``ask``/``deny`` rules are also matched against the whole command, so patterns that span operators
+   (``*curl*|*sh*``) keep working.
+
+Allowed commands run in a shell after this check. That is safe because every shell feature that could
+make the shell do something other than what was judged forces a human answer first.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import glob as globlib
+import os
+import re
+import shlex
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ORDER = {"allow": 0, "ask": 1, "deny": 2}
+
+SEPARATORS = {";", "&&", "||", "|", "|&", ";;", "&"}
+# Redirections that cannot write a file or read one: dropped before parsing.
+# ASCII digits and blanks only: bash treats \v, \f, NBSP and non-ASCII digits as part of a file name.
+HARMLESS_REDIRECT = re.compile(r"(?<![\w>&|])(?:[0-9]?>>?|&>>?)[ \t]*/dev/null(?=[ \t;&|()]|$)"
+                               r"|(?<![\w>&])[0-9]?>&[0-9](?=[ \t;&|()]|$)")
+SUBSTITUTION = re.compile(r"\$\(|`|<\(|>\(|\$\{|\$[A-Za-z_0-9@*#?!$'\"-]")
+BRACE = re.compile(r"\{[^{]*?(,|\.\.)[^{]*?\}", re.S)
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+# Programs that run another program from their arguments: never allowed by a prefix rule.
+WRAPPERS = {"env", "xargs", "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "eval", "exec", "source", ".",
+            "nohup", "time", "command", "builtin", "sudo", "doas", "su", "nice", "ionice", "timeout", "watch",
+            "parallel", "script", "stdbuf", "chroot", "unbuffer", "caffeinate", "launchctl", "osascript"}
+
+# git options that write files or run programs, on any subcommand.
+GIT_RISKY = re.compile(r"^(--output(=|$)|--ext-diff$|--textconv$|-c$|--config-env|--exec-path|--upload-pack"
+                       r"|--receive-pack|--git-dir|--work-tree|--open-files-in-pager|-O)")
+# git branch is allowed only as a listing.
+GIT_BRANCH_LIST_FLAGS = re.compile(r"^(-a|-r|-l|-v|-vv|--all|--remotes|--list|--verbose|--show-current|--color.*"
+                                   r"|--no-color|--column.*|--no-column|--sort=.*|--format=.*|--contains.*"
+                                   r"|--no-contains.*|--merged.*|--no-merged.*|--points-at.*|-i|--ignore-case)$")
+
+SECRET_NAMES = ("*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks", "id_rsa*", "id_dsa*", "id_ecdsa*",
+                "id_ed25519*", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "credentials.*",
+                "*.kdbx", "auth.json", "secrets.*", ".htpasswd", ".pgpass", "*.ovpn", "*.tfstate", "*.tfstate.*",
+                "kubeconfig", "token.json", "*service-account*.json", "*serviceaccount*.json", "*.env.local")
+SECRET_EXAMPLES = (".example", ".sample", ".template", ".dist")
+CREDENTIAL_STORES = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".config/gcloud", ".config/gh",
+                     ".password-store", "library/keychains", ".codex", ".claude", ".9router")
+# Paths inside the working directory that change what runs later or what is permitted. Compared
+# case-insensitively (macOS and Windows file systems are); a ".git" component at any depth counts.
+PROTECTED_WRITE = (".agent-harness", ".claude", ".codex", ".github/workflows", ".envrc", ".vscode/tasks.json")
+# Test runners execute code from the repository. Before the session edits anything that is the user's
+# code; after an edit it is code the agent wrote, so the allow rule turns into ask (``tests_after_edit``).
+TEST_RUNNERS = ("python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test")
+# pytest options that load code or configuration from elsewhere or write outside the run.
+PYTEST_RISKY = re.compile(r"^(-o|--override-ini|-c|--config-file|--rootdir|--confcutdir|--basetemp|--pyargs"
+                          r"|--import-mode|--cache-dir|-p|--plugins?"
+                          r"|-exec|--exec|-toolexec|--toolexec|-overlay|--config|-Z|--script-shell|--prefix"
+                          r"|--userconfig|--globalconfig|--node-options)(=.*)?$")
+UNUSUAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f-\u206f"
+                     r"\u3000\ufeff]")
+
+
+@dataclass
+class Parsed:
+    commands: list[list[str]] = field(default_factory=list)
+    risks: list[str] = field(default_factory=list)
+
+
+def strictest(decisions) -> str:
+    return max(decisions, key=lambda decision: ORDER.get(decision, 1), default="allow")
+
+
+def parse(command: str) -> Parsed:
+    """Simple commands (argv lists) plus the shell features that make the parse untrustworthy."""
+    result = Parsed()
+    if "\n" in command or "\r" in command:
+        result.risks.append("newline")
+    if UNUSUAL.search(command):
+        result.risks.append("control or invisible characters")
+    text = HARMLESS_REDIRECT.sub(" ", command)
+    if SUBSTITUTION.search(text):
+        result.risks.append("substitution or expansion")
+    if BRACE.search(text):
+        result.risks.append("brace expansion")
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError as error:
+        result.risks.append(f"unparsed ({error})")
+        return result
+    current: list[str] = []
+    for token in tokens:
+        if token and set(token) <= set(";&|<>()"):
+            if token in SEPARATORS:
+                if token == "&":
+                    result.risks.append("background job")
+                if current:
+                    result.commands.append(current)
+                current = []
+            elif "<" in token or ">" in token:
+                result.risks.append("redirection")
+                current.append(token)
+            else:
+                result.risks.append("subshell or group")
+                if current:
+                    result.commands.append(current)
+                current = []
+            continue
+        if not current and ASSIGNMENT.match(token):
+            result.risks.append("environment assignment")
+            continue
+        if not current and token in ("{", "}", "!"):
+            result.risks.append("subshell or group")
+            continue
+        current.append(token)
+    if current:
+        result.commands.append(current)
+    return result
+
+
+def secret_name(path: Path) -> bool:
+    name = path.name.lower()
+    if name.endswith(SECRET_EXAMPLES):
+        return False
+    if name == ".env" or name.startswith(".env.") or name.endswith(".env"):
+        return True
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in SECRET_NAMES)
+
+
+def credential_store(path: Path) -> bool:
+    home = Path.home().resolve()
+    try:
+        inner = path.relative_to(home)
+    except ValueError:
+        return False
+    text = inner.as_posix().casefold()
+    return any(text == store or text.startswith(store + "/") for store in CREDENTIAL_STORES)
+
+
+def _resolve(value: str, root: Path) -> Path:
+    candidate = Path(os.path.expanduser(value))
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    return candidate.resolve()
+
+
+def path_decision(value: str, root: Path) -> tuple[str, str]:
+    """For one argument that may be a path (globs are expanded inside the root)."""
+    root = root.resolve()
+    if any(char in value for char in "*?["):
+        # The shell may expand a dot-glob to "." or "..", which Python's glob never returns.
+        for part in value.split("/"):
+            if part.startswith(".") and any(char in part for char in "*?[") and (
+                    fnmatch.fnmatchcase(".", part) or fnmatch.fnmatchcase("..", part)):
+                return "ask", f"glob can reach the parent directory: {value}"
+        base = value if Path(os.path.expanduser(value)).is_absolute() else str(root / value)
+        matches = globlib.glob(os.path.expanduser(base), recursive=True)
+        if len(matches) > 500:
+            return "ask", f"glob matches too many paths: {value}"
+        decisions = [_literal_decision(match, root) for match in matches] or [_literal_decision(base, root)]
+        return max(decisions, key=lambda pair: ORDER[pair[0]])
+    return _literal_decision(value, root)
+
+
+def _literal_decision(value: str, root: Path) -> tuple[str, str]:
+    path = _resolve(value, root)
+    if credential_store(path):
+        return "deny", f"credential store {value}"
+    if secret_name(path):
+        return "ask", f"secret-looking file {value}"
+    if not path.is_relative_to(root):
+        return "ask", f"outside the working directory: {value}"
+    return "allow", ""
+
+
+def _argument_values(argv: list[str]) -> list[str]:
+    """Every piece of an argument that could name a path: the argument, each text after an "=", and the
+    value glued to a short option (-c/path)."""
+    values = []
+    for arg in argv[1:]:
+        pieces = arg.split("=")
+        values += pieces[1:]
+        if not arg.startswith("-"):
+            values.append(arg)
+            values.append(pieces[0])
+        elif not arg.startswith("--") and len(pieces[0]) > 2:
+            values.append(pieces[0][2:])
+    return list(dict.fromkeys(value for value in values if value))
+
+
+def guard_arguments(argv: list[str], root: Path | None) -> tuple[str, str]:
+    """Extra checks for a command a rule allowed: risky options and, given a root, paths in its arguments."""
+    program = os.path.basename(argv[0])
+    if program in WRAPPERS:
+        return "ask", f"{program} runs another program"
+    if _is_test_runner(argv):
+        for index, arg in enumerate(argv):
+            match = PYTEST_RISKY.match(arg)
+            glued = arg.startswith("-p") and len(arg) > 2 and not arg.startswith("--")
+            if match or glued:
+                value = arg[2:] if glued else (arg.split("=", 1)[1] if "=" in arg else
+                                               (argv[index + 1] if index + 1 < len(argv) else ""))
+                if arg.startswith("-p") and not arg.startswith("--") and value.startswith("no:"):
+                    continue
+                return "ask", f"test option {arg}"
+    if program == "git":
+        args = argv[1:]
+        for arg in args:
+            if GIT_RISKY.match(arg):
+                return "ask", f"git option {arg}"
+        sub = next((arg for arg in args if not arg.startswith("-")), "")
+        if sub == "branch":
+            rest = args[args.index("branch") + 1:]
+            if any(not GIT_BRANCH_LIST_FLAGS.match(arg) for arg in rest):
+                return "ask", "git branch that changes branches"
+    worst = ("allow", "")
+    if root is None:
+        return worst
+    for value in _argument_values(argv):
+        decision = path_decision(value, root)
+        if ORDER[decision[0]] > ORDER[worst[0]]:
+            worst = decision
+    return worst
+
+
+def _is_test_runner(argv: list[str]) -> bool:
+    text = " ".join(argv)
+    return any(text == runner or text.startswith(runner + " ") for runner in TEST_RUNNERS)
+
+
+def bash_decision(policy: dict[str, str], command: str, root: Path | None, *,
+                  edited: bool = False) -> tuple[str, str]:
+    """(decision, reason) for one bash command. ``edited``: the session has already changed files."""
+    default = policy.get("bash", "ask")
+    rules = [(rule[5:-1], decision) for rule, decision in policy.items()
+             if rule.startswith("bash(") and rule.endswith(")")]
+    found: list[tuple[str, str]] = []
+    whole = [decision for pattern, decision in rules if decision != "allow" and fnmatch.fnmatchcase(command, pattern)]
+    if whole:
+        found.append((strictest(whole), "rule on the whole command"))
+    parsed = parse(command)
+    by_rule = False
+    for argv in parsed.commands:
+        text = " ".join(argv)
+        matched = [decision for pattern, decision in rules if fnmatch.fnmatchcase(text, pattern)]
+        if not matched:
+            found.append((default, f"no rule for {argv[0]}" if default != "allow" else ""))
+            continue
+        decision = strictest(matched)
+        trusted_tests = policy.get("tests_after_edit", "ask") == "allow"
+        if decision == "allow" and edited and _is_test_runner(argv) and not trusted_tests:
+            found.append(("ask", "tests run code this session changed (set tests_after_edit = \"allow\" to trust it)"))
+        elif decision == "allow":
+            by_rule = True
+            found.append(guard_arguments(argv, root))
+        else:
+            found.append((decision, f"rule for {argv[0]}"))
+    if root is not None and default == "allow":
+        # A blanket allow still never reads credential stores.
+        for argv in parsed.commands:
+            for value in _argument_values(argv):
+                if credential_store(_resolve(value, root.resolve())):
+                    found.append(("deny", f"credential store {value}"))
+    if not parsed.commands and not found:
+        found.append((default, "empty command" if default != "allow" else ""))
+    decision = strictest(decision for decision, _reason in found) if found else default
+    reasons = [reason for d, reason in found if d == decision and reason]
+    if decision == "allow" and parsed.risks and by_rule and default != "allow":
+        return "ask", "shell feature: " + ", ".join(dict.fromkeys(parsed.risks))
+    return decision, "; ".join(dict.fromkeys(reasons))
+
+
+def file_decision(tool: str, value: str, root: Path | None) -> tuple[str, str]:
+    """Protected paths for the file tools: secrets are asked about; edits to files that change what runs
+    or what is permitted (git hooks and config, the harness's own config) are asked about."""
+    if root is None or not value:
+        return "allow", ""
+    root = root.resolve()
+    path = _resolve(value, root)
+    if credential_store(path):
+        return "deny", f"credential store {value}"
+    if secret_name(path):
+        return "ask", f"secret-looking file {value}"
+    if tool in ("edit", "write") and path.is_relative_to(root):
+        inner = path.relative_to(root).as_posix()
+        folded = inner.casefold()
+        if ".git" in folded.split("/"):
+            return "ask", f"protected path {inner}"
+        for protected in PROTECTED_WRITE:
+            if folded == protected or folded.startswith(protected + "/"):
+                return "ask", f"protected path {inner}"
+    return "allow", ""

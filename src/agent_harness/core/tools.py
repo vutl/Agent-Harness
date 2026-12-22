@@ -4,12 +4,18 @@ Tools act inside one root directory. Paths that escape it, including through sym
 refused. Every call passes the policy first.
 
 Policy entries map ``tool`` or ``tool(pattern)`` to ``allow``, ``ask`` or ``deny``. The pattern is a
-glob on the call's subject: the command for bash, the path for file tools. When several entries
-match, the strictest wins (deny > ask > allow). Built-in defaults:
+glob on the call's subject: the path for file tools, and for bash each simple command in the parsed
+command line (``core.shell_policy``). When several entries match, the strictest wins
+(deny > ask > allow). Built-in defaults:
 
-- reading, searching and editing inside the root: allowed;
-- bash: ask, except read-only git and listing commands;
+- reading, searching and editing inside the root: allowed, except secret-looking files (ask), credential
+  stores (deny) and edits to git hooks/config or the harness's own config (ask);
+- bash: ask, except read-only git, listing and test commands, judged per simple command; shell features
+  that could change what runs (substitution, redirection, subshells...) need an answer;
 - ``git push``, ``rm -rf`` and package installs: ask.
+
+Test commands (pytest, npm test...) run the repository's own code by design: allow them only in
+repositories you trust, or remove those rules from ``permissions``.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import shell_policy
 from .providers import ToolCall, ToolSpec
 
 MAX_OUTPUT = 20_000
@@ -36,13 +43,16 @@ DEFAULT_POLICY = {
     "read": "allow", "glob": "allow", "grep": "allow", "edit": "allow", "write": "allow",
     "memory_read": "allow", "memory_write": "allow",
     "bash": "ask",
-    **{f"bash({prefix}*)": "allow" for prefix in (
-        "git status", "git diff", "git log", "git show", "git branch", "ls", "pwd", "cat ", "head ", "tail ", "wc ",
-        "python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test")},
+    # Each simple command is matched on its own (see shell_policy): "git status" and "git status ..."
+    # are allowed, "git statusx" and "git status; other" are not.
+    **{f"bash({prefix}{suffix})": "allow" for prefix in (
+        "git status", "git diff", "git log", "git show", "git branch", "ls", "pwd", "cat", "head", "tail", "wc",
+        "python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test") for suffix in ("", " *")},
     **{f"bash({pattern})": "ask" for pattern in (
         "*git push*", "*rm -rf*", "*pip install*", "*npm install*", "*brew install*", "*curl*|*sh*", "*sudo *")},
 }
-ORDER = {"allow": 0, "ask": 1, "deny": 2}
+ORDER = shell_policy.ORDER
+FILE_TOOLS = {"read", "edit", "write", "grep", "glob"}
 
 Approver = Callable[[ToolCall, str], bool]
 
@@ -54,9 +64,9 @@ class ToolError(Exception):
 class ApprovalNeeded(Exception):
     """An ``ask`` call in a deferred run: the session is saved and the run ends until the user answers."""
 
-    def __init__(self, call: ToolCall, subject: str):
+    def __init__(self, call: ToolCall, subject: str, reason: str = ""):
         super().__init__(f"{call.name} {subject}")
-        self.call, self.subject = call, subject
+        self.call, self.subject, self.reason = call, subject, reason
 
 
 @dataclass
@@ -71,6 +81,7 @@ class Context:
     approved: set[str] = field(default_factory=set)
     denied: set[str] = field(default_factory=set)
     memory: Any = None                        # core.memory.Memory for the memory tools
+    edited: bool = False                      # the session changed files: test runners need an answer
 
     def path(self, value: str) -> Path:
         candidate = Path(value).expanduser()
@@ -90,16 +101,27 @@ def subject(call: ToolCall) -> str:
     return str(args.get("command") or args.get("path") or args.get("pattern") or "")
 
 
-def decide(policy: dict[str, str], call: ToolCall) -> str:
-    """allow / ask / deny. Rules with a pattern beat the tool-wide rule; among matching pattern rules
-    the strictest wins (so "git status && git push" is asked about). Unknown tools are asked about."""
+def decide(policy: dict[str, str], call: ToolCall, root: Path | None = None, *, edited: bool = False) -> str:
+    return decide_with_reason(policy, call, root, edited=edited)[0]
+
+
+def decide_with_reason(policy: dict[str, str], call: ToolCall, root: Path | None = None, *,
+                       edited: bool = False) -> tuple[str, str]:
+    """(allow / ask / deny, reason). bash commands are parsed and each simple command is judged on its own
+    (core.shell_policy). For other tools, rules with a pattern beat the tool-wide rule and the strictest
+    matching rule wins; file tools also ask about secret-looking files and protected paths (git hooks and
+    config, the harness's own config) and deny credential stores. Unknown tools are asked about."""
     text = subject(call)
+    if call.name == "bash":
+        return shell_policy.bash_decision(policy, text, root, edited=edited)
     prefix = call.name + "("
     specific = [decision for rule, decision in policy.items()
                 if rule.startswith(prefix) and rule.endswith(")") and fnmatch.fnmatchcase(text, rule[len(prefix):-1])]
-    if specific:
-        return max(specific, key=lambda decision: ORDER.get(decision, 1))
-    return policy.get(call.name, "ask")
+    decision = shell_policy.strictest(specific) if specific else policy.get(call.name, "ask")
+    reason = ""
+    if call.name in FILE_TOOLS and decision == "allow":
+        decision, reason = shell_policy.file_decision(call.name, str(call.arguments.get("path") or ""), root)
+    return decision, reason
 
 
 def _clip(text: str, limit: int = MAX_OUTPUT) -> str:
@@ -145,6 +167,10 @@ def tool_grep(ctx: Context, pattern: str, path: str = ".", glob: str = "") -> st
         command = [rg, "--line-number", "--no-heading", "--color", "never", "--max-columns", "400", "-e", pattern]
         if glob:
             command += ["--glob", glob]
+        if not target.is_file():          # a file named on purpose was already checked by the policy
+            command += [arg for name in (".env", ".env.*", "*.env", *shell_policy.SECRET_NAMES)
+                        for arg in ("--iglob", f"!{name}")]
+            command += [arg for store in shell_policy.CREDENTIAL_STORES for arg in ("--iglob", f"!{store}/**")]
         completed = subprocess.run([*command, str(target)], cwd=ctx.root, capture_output=True, text=True, timeout=60)
         if completed.returncode > 1:
             raise ToolError(completed.stderr.strip()[:500])
@@ -158,6 +184,8 @@ def tool_grep(ctx: Context, pattern: str, path: str = ".", glob: str = "") -> st
         files = [target] if target.is_file() else _walk(target)
         for file in files:
             if glob and not fnmatch.fnmatch(file.name, glob):
+                continue
+            if file != target and (shell_policy.secret_name(file) or shell_policy.credential_store(file.resolve())):
                 continue
             try:
                 text = file.read_text(encoding="utf-8")
@@ -268,17 +296,20 @@ def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, 
     """(output, is_error) after the permission check."""
     if call.name not in available:
         return f"unknown tool {call.name!r}", True
-    decision = decide(ctx.policy, call)
+    decision, reason = decide_with_reason(ctx.policy, call, ctx.root, edited=ctx.edited)
+    because = f" ({reason})" if reason else ""
     if decision == "deny":
-        return f"denied by policy: {call.name} {subject(call)}", True
+        return f"denied by policy: {call.name} {subject(call)}{because}", True
     if call.id in ctx.denied:
         return f"the user declined: {call.name} {subject(call)} (choose another way or ask why)", True
     if decision == "ask" and call.id not in ctx.approved:
         if ctx.defer:
-            raise ApprovalNeeded(call, subject(call))
-        if not (ctx.approve and ctx.approve(call, subject(call))):
+            raise ApprovalNeeded(call, subject(call), reason)
+        if not (ctx.approve and ctx.approve(call, subject(call) + because)):
             return f"not approved: {call.name} {subject(call)} (ask the user or choose another way)", True
     _spec, handler = available[call.name]
+    if call.name in ("edit", "write") or (call.name == "bash" and decision != "allow"):
+        ctx.edited = True             # an approved command may change files too
     try:
         return handler(ctx, **call.arguments), False
     except ToolError as error:
