@@ -514,7 +514,7 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
             meta = load_run(settings, run.id)
         except (FileNotFoundError, ValueError):
             meta = {}
-        if meta.get("blocked_by") == "worktree_git_dir":
+        if meta.get("blocked_by") in ("worktree_git_dir", "nested_repository"):  # GitTamperError, not host tests
             print(f"blocked: {meta.get('reason')}")
         else:
             print(f"host tests: {hostexec.POLICY_LINE}")
