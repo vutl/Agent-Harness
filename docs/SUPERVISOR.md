@@ -399,18 +399,20 @@ When a node hits `QuotaExhausted` after its allowed account failover:
 
    ```toml
    [supervisor.fallback]
-   read = "gemini"     # read, review, plan roles keep their *_gm chain
-   code = "park"       # default for code, resolve and fix in S1/S2
+   read = "route"      # read, review, plan roles follow their fallback chain
+   code = "route"      # default (owner decision 2026-12-22): routing is automatic
    ```
 
-   - `park` (default for code in S1/S2): `quota_parked`, `wake_at` from §3.5, then resume from the
-     checkpoint on the same attempt branch. Keeps benchmark runs comparable across models.
-   - `gemini`: continue from the checkpoint with the role's `*_gm` fallback chain.
-3. **Safety condition for `gemini` on code nodes.** `coder_gm` / `executor_gm` run
+   - `route` (default for every kind): continue from the checkpoint along the role's configured
+     fallback chain (other Codex account, then the `*_gm` Gemini role, then the `*_sonnet` Claude
+     role). Every switch is recorded in the node result (`limitations`, model per round) and in the
+     S1 metrics, so benchmark comparisons can exclude or annotate mixed-model runs.
+   - `park` (opt-in, e.g. for benchmark runs): `quota_parked`, `wake_at` from §3.5, then resume from
+     the checkpoint on the same attempt branch with the same role.
+3. **Safety condition for claude-engine edit roles on code nodes.** `coder_gm` / `executor_gm` run
    `claude -p --permission-mode dontAsk` with interpreter Bash patterns and no OS sandbox, i.e.
    outside `shell_policy`. Therefore:
-   - `code = "gemini"` is honoured only when set explicitly in the user layer; it is never a
-     default and a repo layer cannot set it;
+   - the fallback policy is read from the user layer only; a repo layer cannot set it;
    - the preferred target is an `engine="api"` role through `[providers.9router]`, which applies
      `tools.decide` / `shell_policy`;
    - when the target is a claude-engine edit role, the supervisor warns at start-up and lists the
@@ -765,7 +767,7 @@ Each test kills or stalls the process at a named point (test hook `AH_CRASH_AT=<
 | Merge committed, status not updated | after the merge commit, before `effects(verified)` | Receipt check detects the merge from HEAD ancestry and the recorded sha; writes `verified`; node `done`; no second merge |
 | Lease expired while the process still runs | stall the heartbeat past `lease_until`, then reclaim from a second process | New owner bumps the token; the stale process's commit, effect and status writes are rejected (`LeaseLost` / `stale_write`); its `update-ref` fails the expected-old check; stale pgid killed |
 | Supervisor restart | kill the supervisor between nodes and mid-phase | Resume from the persisted graph and phase; done nodes with unchanged `idem_key` not re-run; same approval reused |
-| Quota exhausted mid-task | inject `QuotaExhausted(rate_limit, reset_at)` during a round | Checkpoint saved; node `quota_parked` with `wake_at ≥ now + 60 s`; no spin; on wake, resumes from the checkpoint; with `code="park"` no `*_gm` call |
+| Quota exhausted mid-task | inject `QuotaExhausted(rate_limit, reset_at)` during a round | Checkpoint saved; node `quota_parked` with `wake_at ≥ now + 60 s`; no spin; on wake, resumes from the checkpoint; with `code="park"` no `*_gm` call; with `code="route"` the next role resumes from the checkpoint |
 | Crash mid-cleanup | kill during §10 steps | Cleanup retryable; link targets intact; receipt written last |
 
 ### 8.3 Goal execution budget (from S1)
@@ -912,7 +914,7 @@ Rules:
 | S1 | Serial static graph runner on the backend registry with the `coding` backend only: `core/graph.py` with fencing tokens and leases; `--graph` with `always` CLI approval; `validate_graph` (backend check, topological overlap edges, protected and secret paths); code nodes on attempt branches from the dependency-containing integration SHA; test-before-commit integration with `verified_head` and recovery; goal execution budget (§8.3); test outcome enum; acceptance baseline, test manifest and deterministic integrity flags (flag → `needs_human`); cancel flag and pgid tracking; checkpoint on quota; sanitised report; `goal status --json`; resume | 2 disjoint nodes → both on `harness/<goal>`, main untouched; cycle, overlap-cycle counterexample, unknown backend, `file:backend/.env` and `.github/workflows` write_set rejected; dependent node's base contains its dep's merge; integration test failure → abort, no history rewrite, fix node created; `blocked` tests never counted as passed; weakened assertion → `assert_weakened` flag; always-failing node stops at a budget limit; crash-injection suite §8.2 (all rows except mid-cleanup) | Real 2-node AH goal: tree done, `git log main` unchanged; **total tokens ≤ 1.3× two sequential `ah do` runs**; S1 metrics (§9) recorded; crash-injection suite passes | 1–2 runs, size l |
 | S2 | Decompose, approval and shared quota accounting: planner plus retry, graph review, estimate from priors, `ApprovalPolicy` with `always` on `request_approval` (`graph_hash` + baseline hashes, approval id reuse), other modes refused; `proposed_changes` validation → `goal_replan`; serve `goal.wake` and `goal_*` handlers; `core/quota.py` account keys for CLI and gateway paths, quota state with `reported/estimated/unknown`; window admission (ledger); MCP tools | Invalid output → retry → `no_plan`; review quota → saved, not run; approval pending → `ah approve` resumes once; MCP graph still needs approval; `risk_based` config refused; worker proposal never enters the graph without approval; gateway call with unknown account → `estimated`, never exact; concurrent `ah serve` still handles a push approval | `--dry-run` on a real feature: a reviewed graph within limits, with an estimate and quota confidence shown | 1–2 runs, size l |
 | S3 | Verifiers and the `research` backend (read and synthesize nodes): registry; strict claims; sandboxed tests and commands with per-project user-layer opt-in; `tests:<project>` slot; `integrity_review` lens; `ext` from the user layer | Claims: missing quote, number not in quote, url-only → unverified; env pattern → `blocked`; no sandbox and no opt-in → `blocked`; sandboxed test cannot write the `data/` link target; flagged integrity change accepted only with a reason | Scout read node feeding a code node; rejection counts and integrity review visible | 1 run, size l |
-| S4 | Failure handling: escalation on the same branch, resolve and fix nodes with `replaces` and dependency rewrite, replan with re-approval and frozen running nodes, fallback policy (`park` or `gemini`) with checkpoint resume, quota park and wake via `reset_at`, cancel via SIGTERM handler | Coder→executor once, then `needs_human`; a dependent of a superseded node runs after its replacement; parked node does not spin; `code="park"` never calls `*_gm`; `code="gemini"` from the user layer resumes from the checkpoint and is listed in `limitations`; repo layer cannot set it; cancel kills Codex children | Forced failing node escalates and passes; budget limit parks the goal; extend resumes it; quota-mid-task crash test passes with both policies | 1 run, size l |
+| S4 | Failure handling: escalation on the same branch, resolve and fix nodes with `replaces` and dependency rewrite, replan with re-approval and frozen running nodes, fallback policy (`route` default or `park`) with checkpoint resume, quota park and wake via `reset_at`, cancel via SIGTERM handler | Coder→executor once, then `needs_human`; a dependent of a superseded node runs after its replacement; parked node does not spin; `code="park"` never calls `*_gm`; `code="route"` resumes from the checkpoint on the next role in the chain and the switch is listed in `limitations`; repo layer cannot set it; cancel kills Codex children | Forced failing node escalates and passes; budget limit parks the goal; extend resumes it; quota-mid-task crash test passes with both policies | 1 run, size l |
 | S5 | Parallel execution and slots (only after S1/S2 cost data): `core/slots.py` pools, interactive priority in the wait queue, configurable reserves, one background coding job per account, slot-aware `pick_account` with waiting, gateway usage read, opt-in `max_parallel>1`, links rule, consumer apps import `core.quota` and `core.slots` | Limit-1 contention serialises; dead child pid frees its slot; interactive request admitted before a waiting background one; running worker not preempted; free slot with exhausted quota does not dispatch; both slots busy → reviewer waits, no `*_gm` | 2 nodes on 2 accounts; goal leaves at least the interactive reserve on both accounts where caps are known; Aya chat answers during the goal | 1–2 runs, size l |
 | S6 | Spans and stats: spans, ledger migration, killed-call reconcile, `stats.py`, stats hint, role choice | Migration keeps old rows; medians and n-thresholds on fixtures | Estimate within 2× of actual on 3 real goals (precondition for `risk_based`) | 1 run, size m |
 | S7 | Cleanup and docs: receipt-last cleanup, `merged_into`, retention, `ah clean --goals` | Merged child removed, failed one kept, crash mid-cleanup retryable, link target intact | `git worktree list` clean; main data intact | 1 run, size s |
@@ -967,7 +969,7 @@ Rules:
 | Issue | Resolution |
 |---|---|
 | Workers can write `.git`, hooks, refs; tests run unsandboxed (blocker) | **Resolved.** Threat model added; `write_git=False` for node runs; hardened git flags; hashes of config, hooks and main; verifier commands in an OS sandbox, refused by default outside it; receipts use supervisor-recorded SHAs; main base check before merge. |
-| `shell_policy` bypassed by codex and claude engines; unsandboxed `*_gm` code path (major) | **Resolved.** Code nodes default to `park`; `gemini` for code only by explicit user-layer policy, preferably through an `engine="api"` role under `shell_policy`, otherwise warned and listed in `limitations`; start-up refusal of interpreter Bash patterns in `[supervisor.roles]`. |
+| `shell_policy` bypassed by codex and claude engines; unsandboxed `*_gm` code path (major) | **Accepted with mitigation (owner decision 2026-12-22: automatic routing).** Fallback targets that run outside `shell_policy` are warned about at start-up and listed in `limitations`; `engine="api"` roles under `shell_policy` are the preferred targets; start-up refusal of interpreter Bash patterns in `[supervisor.roles]`; `park` remains available. |
 | Approval not bound to the executed graph (major) | **Resolved.** `graph_hash`, baseline hashes and estimate in the approval; dispatch checks the hash; growth needs re-approval; worker proposals are validated and go to the human. |
 | serve consumes goal approval events (major) | **Resolved.** Supervisor polls the approvals table; serve handles `goal_*` only by starting a deduplicated resume; concurrent-serve test. |
 | Governance widenable from the repo; fail-open allowlist; protected paths committable (major) | **Resolved.** User-layer-only keys (repo may narrow); fail-closed for `orchestrate`; write_set and scope checks reject `protect ∪ PROTECTED_WRITE`. |
@@ -988,7 +990,7 @@ Rules:
 | 3 | Shared quota accounting | Yes. One quota manager for the consumer app's gateway calls and AH's direct CLI calls, mapped to the same account identity; remaining quota is `reported`, `estimated` or `unknown`, never assumed exact (§3.4). |
 | 4 | 5 h / 7 d caps | No global cap yet. Every goal has a bounded execution budget from S1 (§8.3). |
 | 5 | Tests outside the sandbox | Refused by default; per-project opt-in in the user layer. Outcome enum `passed / failed / blocked / not_configured / skipped`; `blocked` is never passed (§5, §6). |
-| 6 | Quota exhaustion in code nodes | Checkpoint, then the fallback policy: `park` by default in S1/S2; `gemini` only when enabled by user policy. Existing `ah do`/`ah run` chains unchanged (§3.6). |
+| 6 | Quota exhaustion in code nodes | Checkpoint, then the fallback policy (§3.6). Revised 2026-12-22: default `route` (automatic: other Codex account → Gemini → Claude), each switch recorded; `park` is opt-in for benchmark runs. `ah do`/`ah run` use the same chains. |
 | A | Backend-neutral task contract | `backend` field and registry; worktrees belong to the coding backend; S1 implements only coding (§1.1). |
 | B | Worker-spawned work | Never. Proposals are validated, then go to the human (§8.1). |
 | C | Integration verification | Tests run on the candidate merged state; dependents start from the integration SHA containing their deps (§4, §7). |
