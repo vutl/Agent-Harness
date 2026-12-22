@@ -274,6 +274,9 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     merge = gitops.git_process("merge", "--no-ff", "--no-commit", "--no-verify", child, cwd=ctx.worktree)
     if merge.returncode != 0:
         detail = (merge.stdout.strip() or merge.stderr.strip()).splitlines()
+        # A conflicted merge may have put a gitlink in the index too: it goes first (as below), so ``merge --abort``
+        # and ``reset --hard`` never meet it next to a populated directory.
+        gitops.drop_staged_gitlinks(ctx.worktree)
         _restore(ctx, verified)
         return _halt_node(ctx, node, g.NEEDS_HUMAN, f"conflict:{node_id}",
                           "merge conflict: " + (detail[0] if detail else "merge failed"))

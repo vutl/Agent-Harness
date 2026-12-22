@@ -23,7 +23,10 @@ the worker wrote) to a git directory the worker wrote and runs its ``filter.*``.
 look inside a submodule: every call passes ``diff.ignoreSubmodules=all`` and friends (``_SUBMODULE_CONFIG``), a
 comparison with the work tree names ``SUBMODULES_SKIP``, ``SUBMODULES_SEE`` is used only where git compares trees
 or the index with a tree (it is needed there to see a gitlink and runs nothing), and a nested repository or gitlink
-is never added or removed with ``git add`` / ``git rm`` (``stage_safely`` refuses it).
+is never added or removed with ``git add`` / ``git rm`` (``stage_safely`` refuses it). Every path argument is
+literal (``GIT_LITERAL_PATHSPECS=1``): without it a file a worker names ``*`` or ``s*`` is a pattern that matches a
+populated gitlink, and ``git add -- '*'`` would refresh it. ``gh`` runs git too: ``git_environment`` gives it the pin,
+the same settings (``gitsafe.GIT_SAFE_CONFIG``, through ``GIT_CONFIG_COUNT``) and literal pathspecs.
 """
 
 from __future__ import annotations
@@ -38,6 +41,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from . import gitsafe
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -54,7 +59,8 @@ SUBMODULES_SEE = "--ignore-submodules=none"
 SUBMODULES_SKIP = "--ignore-submodules=all"
 # Passed to every harness git call, whatever it runs: the settings that stop git from looking inside a submodule.
 _SUBMODULE_CONFIG = ("-c", "diff.ignoreSubmodules=all", "-c", "submodule.recurse=false",
-                     "-c", "status.submoduleSummary=false")
+                     "-c", "status.submoduleSummary=false", "-c", "push.recurseSubmodules=no",
+                     "-c", "fetch.recurseSubmodules=no")
 NESTED_REASON = "nested repository or submodule"
 # ``<PROJECT_DIR>/state/wt`` (``config.PROJECT_DIR``): where ``Settings.state_dir`` puts the worktrees of a checkout.
 _WORKTREE_DIRS = (".agent-harness", "state", "wt")
@@ -301,6 +307,9 @@ def _environment(cwd: Path, pin: WorktreePin | None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV}
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    # Every path argument is a file name, never a pattern: ``git add -- '*'`` (a file the worker named ``*``) would
+    # otherwise match a populated gitlink and make git look inside it.
+    env["GIT_LITERAL_PATHSPECS"] = "1"
     if pin is not None:
         # git never looks at the worktree's ``.git``: the repository, its shared config and the work tree are named.
         env.update(GIT_DIR=str(pin.git_dir), GIT_COMMON_DIR=str(pin.common), GIT_WORK_TREE=str(pin.worktree),
@@ -315,9 +324,12 @@ def _environment(cwd: Path, pin: WorktreePin | None) -> dict[str, str]:
 
 
 def git_environment(cwd: Path) -> dict[str, str]:
-    """The environment for any program that starts git in ``cwd`` (``gh`` reads remotes through it): the pinned
-    one when ``cwd`` is a harness worktree, after the same check ``git_process`` makes."""
-    return _environment(cwd, _checked_pin(cwd))
+    """The environment for any program that starts git in ``cwd`` (``gh`` reads remotes and the branch through it):
+    the pinned one when ``cwd`` is a harness worktree, after the same check ``git_process`` makes, and the settings
+    that stop git from looking inside a submodule or running a hook (``gitsafe.GIT_SAFE_CONFIG``, through
+    ``GIT_CONFIG_COUNT``: such a program cannot be given ``-c``), with literal pathspecs. Any ``GIT_CONFIG_*`` the
+    caller exported is replaced."""
+    return gitsafe.git_config_env(_environment(cwd, _checked_pin(cwd)))
 
 
 def _checked_pin(cwd: Path) -> WorktreePin | None:

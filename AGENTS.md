@@ -9,6 +9,7 @@ Claude Code agents. Python 3.11+, standard library only (no runtime deps).
 - `engines.py`: `codex exec` / `claude -p` calls, account rotation, cooldowns, fallbacks.
 - `gitops.py`: worktrees, safe staging, branch safety checks, guarded local merge.
 - `pipeline.py`: research → plan → plan review → execute → tests → review rounds.
+- `gitsafe.py`: the git settings (submodules, hooks) shared by `gitops`, `gh` and the chat tool's git.
 - `ship.py`: push, PR, CI watch and fix rounds, PR review, merge policy (via `gh`).
 - `cli.py`: the `ah` command. `prompts/`, `schemas/`, `templates/`: package data.
 

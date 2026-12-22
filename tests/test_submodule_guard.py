@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_harness import cli, config, engines, gitops, pipeline
+from agent_harness import cli, config, engines, gitops, gitsafe, pipeline, ship
 from agent_harness.core import tools as t
 from agent_harness.core.providers import ToolCall
 from conftest import git, tamper_git_dir
@@ -428,6 +428,127 @@ def test_every_harness_git_call_carries_the_submodule_settings(repo, settings, g
     pairs = {argv[index + 1] for index, word in enumerate(argv) if word == "-c"}
     assert {"diff.ignoreSubmodules=all", "submodule.recurse=false", "status.submoduleSummary=false",
             "core.hooksPath=/dev/null", "core.fsmonitor="} <= pairs
+
+
+# --- round 3: a file name is not a pattern, and gh's git is guarded too -------------------------------------
+
+ODD_NAMES = ["*", "s*", "[s]ub", ":(glob)**"]  # as pathspecs each matches ``sub``, a populated gitlink or a nested repo
+
+
+def test_every_harness_git_call_has_literal_pathspecs_and_the_push_fetch_settings(repo, settings, route_b,
+                                                                                  git_spy, monkeypatch):
+    seen = []
+    real = gitops.subprocess.run
+
+    def spy(argv, **kwargs):
+        seen.append(kwargs["env"])
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(gitops.subprocess, "run", spy)
+    gitops.git("rev-parse", "HEAD", cwd=repo)
+    gitops.git("rev-parse", "HEAD", cwd=route_b.path)
+    assert len(seen) == 2 and all(env["GIT_LITERAL_PATHSPECS"] == "1" for env in seen)
+    argv = git_spy.calls[-1]
+    pairs = {argv[index + 1] for index, word in enumerate(argv) if word == "-c"}
+    assert {"push.recurseSubmodules=no", "fetch.recurseSubmodules=no"} <= pairs
+
+
+@pytest.mark.parametrize("name", ["*", "s*", "[s]ub"])
+def test_control_without_literal_pathspecs_a_file_named_like_a_pattern_makes_git_refresh_the_submodule(
+        route_b, sentinel, name):
+    """Even with the submodule settings the harness passes, ``git add -- <name>`` matches the gitlink ``sub``."""
+    (route_b.path / name).write_text("x\n")
+    argv = ["git", *gitops._SUBMODULE_CONFIG, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=",
+            "add", "--", name]
+    env = {key: value for key, value in os.environ.items() if key != "GIT_LITERAL_PATHSPECS"}
+    subprocess.run(argv, cwd=route_b.path, env=env, capture_output=True, check=False)
+    assert sentinel.exists()
+
+
+@pytest.mark.parametrize("route", ["route_a", "route_b"])
+def test_files_named_like_patterns_are_staged_as_literal_paths_and_never_touch_the_submodule(
+        request, settings, sentinel, tmp_path, route):
+    victim = request.getfixturevalue(route)
+    for name in ODD_NAMES:
+        (victim.path / name).write_text(f"{name}\n")
+    tracked = set(filter(None, gitops.git("ls-files", "-z", cwd=victim.path).split("\0")))
+    link_before = gitops.git("ls-files", "-s", "--", "sub", cwd=victim.path)
+    result = gitops.stage_safely(settings, victim.path)
+    assert not sentinel.exists()
+    # every odd name is accounted for, the same way in both routes: staged as itself, or refused
+    refused = {path for path, _reason in result.refused}
+    assert set(ODD_NAMES) <= set(result.staged) | refused
+    index = set(filter(None, gitops.git("ls-files", "-z", cwd=victim.path).split("\0")))
+    assert index == tracked | set(result.staged)
+    assert gitops.git("ls-files", "-s", "--", "sub", cwd=victim.path) == link_before  # ``sub`` was not staged
+    assert gitops.unsafe_staged(settings, victim.path) == []
+    assert gitops.commit_if_staged(victim.path, "odd names", settings=settings)
+    every_read_path(settings, victim, tmp_path)
+    assert not sentinel.exists()
+
+
+def test_a_deleted_tracked_file_named_like_a_pattern_is_removed_alone(settings, route_b, sentinel):
+    victim = route_b
+    (victim.path / "s*").write_text("star\n")
+    assert gitops.stage_safely(settings, victim.path).staged == ["new.txt", "s*"]
+    assert gitops.commit_if_staged(victim.path, "add s*", settings=settings)
+    (victim.path / "s*").unlink()
+    result = gitops.stage_safely(settings, victim.path)
+    assert result.staged == ["s*"] and not sentinel.exists()
+    index = set(filter(None, gitops.git("ls-files", "-z", cwd=victim.path).split("\0")))
+    assert "s*" not in index and "sub" in index  # the gitlink ``s*`` would have matched is still there
+    assert gitops.git("ls-files", "-s", "--", "sub", cwd=victim.path).startswith("160000")
+
+
+def test_the_environment_for_gh_has_the_pin_the_submodule_settings_and_literal_pathspecs(repo, route_b, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")  # what the caller exported must not survive
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "diff.ignoreSubmodules")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "none")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'diff.ignoreSubmodules=none'")
+    wanted = {("diff.ignoreSubmodules", "all"), ("submodule.recurse", "false"), ("status.submoduleSummary", "false"),
+              ("core.fsmonitor", ""), ("core.hooksPath", "/dev/null"), ("push.recurseSubmodules", "no"),
+              ("fetch.recurseSubmodules", "no")}
+    for cwd in (route_b.path, repo):
+        env = gitops.git_environment(cwd)
+        pairs = [(env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"])
+                 for index in range(int(env["GIT_CONFIG_COUNT"]))]
+        assert tuple(pairs) == gitsafe.GIT_SAFE_CONFIG and wanted <= set(pairs)
+        assert "GIT_CONFIG_KEY_7" not in env and "GIT_CONFIG_PARAMETERS" not in env
+        assert env["GIT_LITERAL_PATHSPECS"] == "1"
+    assert gitops.git_environment(route_b.path)["GIT_DIR"] == str(gitops.expected_git_dir(route_b.path))
+    assert gitops.git_environment(route_b.path)["GIT_WORK_TREE"] == str(route_b.path.resolve())
+
+
+FAKE_GH = """#!/bin/sh
+# what ``gh`` does: it runs git in its working directory (remotes, branch, status of the checkout)
+git status --porcelain >/dev/null 2>&1
+git diff --stat >/dev/null 2>&1
+git config --get diff.ignoreSubmodules
+"""
+
+
+@pytest.fixture
+def fake_gh(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "gh"
+    script.write_text(FAKE_GH)
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return script
+
+
+def test_control_a_gh_started_in_the_worktrees_own_environment_runs_the_planted_filter(route_b, sentinel, fake_gh):
+    subprocess.run([str(fake_gh)], cwd=route_b.path, capture_output=True, check=False)
+    assert sentinel.exists()
+
+
+def test_a_gh_that_runs_git_in_a_worktree_with_a_submodule_runs_nothing(route_b, sentinel, fake_gh):
+    done = ship.gh("pr", "list", cwd=route_b.path)
+    assert done.stdout.strip() == "all"  # the settings reached the git that ``gh`` started
+    assert not sentinel.exists()
+    assert ship.gh_ready(route_b.path)[0] is True
+    assert not sentinel.exists()
 
 
 # --- the pin must exist (L2) --------------------------------------------------------------------------------

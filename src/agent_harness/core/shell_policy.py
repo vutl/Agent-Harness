@@ -51,14 +51,52 @@ WRAPPERS = {"env", "xargs", "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "
 
 # git options that write files or run programs, on any subcommand.
 #
-# Also the options that move git's own submodule protection (``tools.GIT_SAFE_CONFIG``: git never looks inside a
+# Also the options that move git's own submodule protection (``GIT_SAFE_CONFIG``: git never looks inside a
 # submodule, because that starts a child ``git status`` that runs the config of a git directory a worker may have
 # written): ``-c`` / ``--config-env`` set config, ``-C`` / ``--git-dir`` / ``--work-tree`` pick another repository,
-# ``--ignore-submodules``, ``--recurse-submodules`` and ``--submodule`` (and their unambiguous abbreviations) choose
-# how git treats one. An argument that mentions a submodule anywhere (``git submodule ...``) is asked about too.
+# ``--ignore-submodules``, ``--recurse-submodules`` and ``--submodule`` choose how git treats one. Their
+# abbreviations are caught by ``git_option_risky``. An argument that mentions a submodule anywhere
+# (``git submodule ...``) is asked about too.
 GIT_RISKY = re.compile(r"^(--output(=|$)|--ext-diff$|--textconv$|-c$|-C$|--config-env|--exec-path|--upload-pack"
                        r"|--receive-pack|--git-dir|--work-tree|--open-files-in-pager|-O"
                        r"|--ignore-su|--rec|--sub)")
+# git accepts any unambiguous abbreviation of a long option on a parse-options command (``status``, ``add``,
+# ``commit``, ``rm``, ``stash``, ``clean`` ...): ``--ignore-=none`` is ``--ignore-submodules=none``. So a long option
+# whose name (the part before ``=``) is a prefix, three characters or longer after ``--``, of one of these is risky.
+GIT_RISKY_LONG = ("--ignore-submodules", "--recurse-submodules", "--submodule", "--output", "--ext-diff",
+                  "--textconv", "--config-env", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir",
+                  "--work-tree", "--open-files-in-pager")
+# ``git add -u`` and ``git commit -a`` refresh every tracked gitlink in the work tree: that is what starts the child
+# ``git status`` inside a populated submodule, whatever the configuration says.
+GIT_REFRESHING = {"add": ("u", "--update"), "commit": ("a", "--all")}
+
+
+def git_option_risky(arg: str) -> bool:
+    """Is ``arg`` a git option that could undo ``GIT_SAFE_CONFIG`` or run a program, spelled in full or abbreviated?"""
+    if GIT_RISKY.match(arg):
+        return True
+    if not arg.startswith("--"):
+        return False
+    name = arg.split("=", 1)[0]
+    return len(name) >= 5 and any(option.startswith(name) for option in GIT_RISKY_LONG)
+
+
+def git_refreshes_gitlinks(args: list[str], sub: str) -> bool:
+    """``git add -u|--update`` and ``git commit -a|--all`` (a bundle of short flags such as ``-am``, or an
+    abbreviation of the long name, counts). Only the arguments before a ``--`` are options."""
+    flag, long_name = GIT_REFRESHING.get(sub, ("", ""))
+    if not flag:
+        return False
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name = arg.split("=", 1)[0]
+            if len(name) >= 3 and long_name.startswith(name):
+                return True
+        elif arg.startswith("-") and flag in arg[1:]:
+            return True
+    return False
 # git branch is allowed only as a listing.
 GIT_BRANCH_LIST_FLAGS = re.compile(r"^(-a|-r|-l|-v|-vv|--all|--remotes|--list|--verbose|--show-current|--color.*"
                                    r"|--no-color|--column.*|--no-column|--sort=.*|--format=.*|--contains.*"
@@ -322,11 +360,13 @@ def guard_arguments(argv: list[str], root: Path | None) -> tuple[str, str]:
     if program == "git":
         args = argv[1:]
         for arg in args:
-            if GIT_RISKY.match(arg):
+            if git_option_risky(arg):
                 return "ask", f"git option {arg}"
             if "submodule" in arg.casefold():
                 return "ask", f"git command that involves a submodule: {arg}"
         sub = next((arg for arg in args if not arg.startswith("-")), "")
+        if git_refreshes_gitlinks(args[args.index(sub) + 1:] if sub else [], sub):
+            return "ask", f"git {sub} that refreshes every tracked submodule"
         if sub == "branch":
             rest = args[args.index("branch") + 1:]
             if any(not GIT_BRANCH_LIST_FLAGS.match(arg) for arg in rest):

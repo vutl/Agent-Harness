@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import subprocess
 import threading
 
 import pytest
@@ -522,6 +523,42 @@ def test_integration_unsafe_changes_on_uncommitted_merge(sup_settings, repo):
     assert seen == [(git(repo, "merge-base", attempt["base_sha"], attempt["head_sha"]), attempt["head_sha"])]
     assert old_shape == [[]]
     assert supervisor.store.goal(goal)["verified_head"] == attempt["base_sha"]
+
+
+def test_a_conflicted_merge_drops_a_staged_gitlink_before_it_restores(sup_settings, repo, monkeypatch):
+    """The conflict path restores like the unsafe-merge path: a gitlink the merge staged is taken out of the index
+    first, so ``merge --abort`` and ``reset --hard`` never meet it."""
+    supervisor, goal, ctx, node_row, attempt = unsafe_setup(sup_settings, repo, put("x.txt"))
+    verified = git(ctx.worktree, "rev-parse", "HEAD")
+    order = []
+    real_process = gitops.git_process
+    real_drop = gitops.drop_staged_gitlinks
+    real_restore = integrate._restore
+
+    def conflicting(*args, cwd, **kwargs):
+        if args[:1] == ("merge",) and "--no-commit" in args:
+            # what a conflicted merge can leave behind: a gitlink in the index, and a failing exit status
+            real_process("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},evil", cwd=cwd, check=True)
+            return subprocess.CompletedProcess(["git", *args], 1, "", "CONFLICT (content): Merge conflict in x.txt\n")
+        return real_process(*args, cwd=cwd, **kwargs)
+
+    def drop(cwd):
+        order.append("drop")
+        return real_drop(cwd)
+
+    def restore(ctx_, verified_):
+        order.append("restore")
+        assert "160000" not in git(ctx_.worktree, "ls-files", "-s")  # already out of the index
+        return real_restore(ctx_, verified_)
+
+    monkeypatch.setattr(gitops, "git_process", conflicting)
+    monkeypatch.setattr(gitops, "drop_staged_gitlinks", drop)
+    monkeypatch.setattr(integrate, "_restore", restore)
+    result = integrate.merge_node(ctx, node_row, attempt)
+    assert order == ["drop", "restore"]
+    assert result.status == "halt" and "merge conflict" in result.detail
+    assert git(ctx.worktree, "rev-parse", "HEAD") == verified
+    assert "160000" not in git(ctx.worktree, "ls-files", "-s") and git(ctx.worktree, "status", "--porcelain") == ""
 
 
 def test_local_paths_at_risk_called_with_child_sha(sup_settings, monkeypatch, repo):
