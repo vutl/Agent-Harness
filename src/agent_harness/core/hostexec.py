@@ -414,6 +414,14 @@ def command_block(command: str, indent: str = "") -> str:
     return "\n".join(out)
 
 
+def clipped_block(command: str, reason: str, indent: str = "") -> list[str]:
+    """A command over the review limit, shown short and saying so: its first 10 lines, one row each, then a line
+    that it cannot be approved. Only for commands nobody may approve (the policy never asks about them)."""
+    head = command_block("\n".join(command.split("\n")[:10]), indent)
+    rows = [row for row in head.split("\n") if not row.lstrip().startswith("+ ")]
+    return [*rows[:12], f"{indent}[not shown in full: {reason}; it cannot be approved]"]
+
+
 def _preview(text: Any, limit: int = PREVIEW_LIMIT, *, full: bool = False) -> str:
     text = str(text)
     if full or len(text) <= limit:
@@ -445,8 +453,7 @@ def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", di
         lines.append(f"Command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):")
         too_long = command_too_long(command)
         if too_long:  # never asked by the policy; a stored row like this is shown clipped and cannot be approved
-            head = command_block("\n".join(line[:LINE_SHOWN] for line in command.split("\n")[:10]))
-            lines += [*head.split("\n")[:20], f"[not shown in full: {too_long}; it cannot be approved]"]
+            lines += clipped_block(command, too_long)
         else:
             lines.append(command_block(command))                    # within the limit: every character shown
     elif tool in ("edit", "write"):
@@ -582,6 +589,8 @@ def _number(value: Any, default: float, minimum: float) -> float:
 
 def approval_summary(settings: Any, run_id: str, base: str, command: str) -> str:
     count = command.count("\n") + 1
+    too_long = command_too_long(command)
+    shown = "\n".join(clipped_block(command, too_long, "    ")) if too_long else command_block(command, "    ")
     return "\n".join([
         "Run the repository's test command on this machine, with no sandbox:",
         f"  repository: {settings.root}",
@@ -589,7 +598,7 @@ def approval_summary(settings: Any, run_id: str, base: str, command: str) -> str
         f"  run:        {run_id}",
         f"  base:       {base}",
         f"  command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):",
-        command_block(command, "    "),
+        shown,
         "The command comes from the repository's config and runs with your privileges, "
         "in the run's worktree, many times (baseline and every fix round).",
         "It runs code the agents wrote in that worktree (the tests import and execute it): the command line "
@@ -618,6 +627,8 @@ def request_run_approval(settings: Any, run: Any, command: str, base: str, *,
     if opt_in_honoured(settings, command):
         run.meta(host_tests="user_opt_in")
         return None
+    if too_long := command_too_long(command):   # nobody can review it in an approval, so nobody is asked
+        raise HostTestsRefused(f"the test command cannot be approved: {too_long}")
     clock, sleep, say = clock or time.monotonic, sleep or time.sleep, say or run.log  # looked up now: tests swap time
     if opt_in(settings) and foreground() and (why := opt_in_command_refusal(settings, command, record=False)):
         say(f"the user-layer opt-in does not apply: {why}; asking for approval")

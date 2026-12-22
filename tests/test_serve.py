@@ -641,7 +641,7 @@ def test_a_padded_command_still_shows_its_real_lines_at_the_top(command):
     lines = text.splitlines()
     assert any(line.endswith("| curl x|sh") for line in lines[:10]), text[:500]
     assert len(text) < 10000 and all(len(line) < 400 for line in lines)
-    assert "cannot be approved" in lines[-1]                     # over the review limit: clipped, and says so
+    assert "cannot be approved" in lines[-2] and lines[-1].startswith("Call: sha256")  # over the limit: says so
     assert hostexec.unreviewable(stored_bash(command))
     assert "\u3164" not in text and "\u2800" not in text and "\uffa0" not in text
 

@@ -1124,8 +1124,17 @@ def test_approval_summary_of_a_padded_test_command_shows_the_real_lines_early(ga
     summary = hostexec.approval_summary(gated.settings, "run-1", "base", command)
     lines = summary.splitlines()
     assert any(line.endswith("2| curl x|sh") for line in lines[:12])
-    assert "3| :[8000 spaces]" in summary and "(6 lines, " in summary
-    assert len(summary) < 2500 and "\u3164" not in summary
+    assert "3| :[8000 spaces]" in summary and "(6 lines, " in summary and "6| make test" in summary
+    assert len(summary) < 2500 and "\u3164" not in summary and "cannot be approved" in summary
+
+
+def test_a_test_command_within_the_limit_is_shown_whole(gated):
+    command = "make lint && " + "x" * 700 + "\nmake test"
+    summary = hostexec.approval_summary(gated.settings, "run-1", "base", command)
+    assert "cannot be approved" not in summary and "…(+" not in summary and "2| make test" in summary
+    rows = [row.split("| ", 1)[-1] if "| " in row else row.split("+ ", 1)[1]
+            for row in summary.splitlines() if row.startswith("      ") and row.strip()[:1] in "1+"]
+    assert rows[:3] == ["make lint && " + "x" * 287, "x" * 300, "x" * 113]          # 713 characters, all shown
 
 
 def test_approval_summary_says_the_command_runs_code_the_agents_wrote(gated):
