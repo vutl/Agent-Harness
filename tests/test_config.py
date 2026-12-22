@@ -1,3 +1,5 @@
+import pytest
+
 from agent_harness import config
 from conftest import git
 
@@ -30,3 +32,72 @@ def test_rules_text_lists_existing_rule_files(repo):
     (repo / "AGENTS.md").write_text("rules")
     text = config.load(repo).rules_text()
     assert "AGENTS.md" in text and "CLAUDE.md" not in text
+
+
+@pytest.mark.parametrize(("user_list", "repo_list", "expected"), [
+    (None, '["extra"]', None),
+    ("[]", '["extra"]', None),
+    ('["model", "other"]', '["model", "extra"]', ["model"]),
+    ('["model"]', '["extra"]', []),
+    ('["model"]', '"malformed"', ["model"]),
+])
+def test_user_governance_and_repo_allowlist_intersection(repo, isolated_home, user_list, repo_list, expected):
+    isolated_home.mkdir()
+    (isolated_home / "config.toml").write_text(
+        '[supervisor]\nmax_model_calls = {planner = 7}\n'
+        + (f"[models]\nallowed = {user_list}\n" if user_list is not None else ""))
+    (repo / ".agent-harness").mkdir()
+    (repo / ".agent-harness/config.toml").write_text(
+        f'[models]\nallowed = {repo_list}\n[supervisor]\napprove_plan = "preauthorized"\n'
+        'interactive_reserve = 0.01\n[supervisor.fallback]\ncode = "switch"\n')
+    settings = config.load(repo)
+    assert settings.section("models").get("allowed") == expected
+    assert settings.section("supervisor") == {
+        "approve_plan": "always", "interactive_reserve": 0.3, "fallback": {"code": "park"},
+        "max_model_calls": {"planner": 7},
+    }
+    assert any("models.allowed" in warning for warning in settings.warnings)
+    assert any("supervisor" in warning for warning in settings.warnings)
+
+
+@pytest.mark.parametrize("allowed", ['[""]', '[" "]', '"model"', "[1]"])
+def test_invalid_user_allowlist(repo, isolated_home, allowed):
+    isolated_home.mkdir()
+    (isolated_home / "config.toml").write_text(f"[models]\nallowed = {allowed}\n")
+    with pytest.raises(config.ConfigError, match="models.allowed"):
+        config.load(repo)
+
+
+@pytest.mark.parametrize(("mode", "message"), [
+    ("risk_based", "not implemented yet"), ("preauthorized", "not implemented yet"), ("other", "invalid"),
+])
+def test_supervisor_rejects_unavailable_approval_modes(repo, isolated_home, mode, message):
+    isolated_home.mkdir()
+    (isolated_home / "config.toml").write_text(f'[supervisor]\napprove_plan = "{mode}"\n')
+    with pytest.raises(config.ConfigError, match=message):
+        config.load(repo)
+
+
+def test_repo_cannot_set_test_sandbox_opt_outs(repo, isolated_home):
+    isolated_home.mkdir()
+    (isolated_home / "config.toml").write_text(
+        '[projects."one".tests]\nunsandboxed = false\nnetwork = true\ntimeout = 10\n')
+    (repo / ".agent-harness").mkdir()
+    path = repo / ".agent-harness/config.toml"
+    path.write_text(
+        '[tests]\ncommand = "base tests"\n[projects."one".tests]\nunsandboxed = true\nnetwork = false\n'
+        'command = "one tests"\n[projects."two".tests]\nunsandboxed = true\nnetwork = true\ntimeout = 20\n')
+    settings = config.load(repo)
+    assert settings.section("tests")["command"] == "base tests"
+    assert settings.section("projects") == {
+        "one": {"tests": {"unsandboxed": False, "network": True, "timeout": 10, "command": "one tests"}},
+        "two": {"tests": {"timeout": 20}},
+    }
+    for project in ("one", "two"):
+        for option in ("unsandboxed", "network"):
+            assert any(f'projects."{project}".tests.{option}' in warning for warning in settings.warnings)
+    for replacement in ('projects = false', '[projects]\none = []', '[projects.one]\ntests = "replace"'):
+        path.write_text(replacement)
+        assert config.load(repo).section("projects")["one"]["tests"] == {
+            "unsandboxed": False, "network": True, "timeout": 10,
+        }

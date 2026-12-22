@@ -3,6 +3,32 @@ import json
 from agent_harness import cli, config
 
 
+def test_doctor_warns_about_ignored_governance(repo, monkeypatch, capsys):
+    import shutil
+    from pathlib import Path
+
+    (repo / "AGENTS.md").write_text("rules")
+    (repo / ".agent-harness").mkdir()
+    (repo / ".agent-harness/config.toml").write_text(
+        '[tests]\ncommand = "true"\n[models]\nallowed = ["m"]\n[supervisor]\napprove_plan = "risk_based"\n'
+        '[projects.example.tests]\nunsandboxed = true\nnetwork = true\n')
+    monkeypatch.setattr(cli, "_used_providers", lambda settings: set())
+    monkeypatch.setattr(cli, "binary", lambda *args: "/bin/tool")
+    monkeypatch.setattr(cli, "_version", lambda path: "1.0")
+    monkeypatch.setattr(cli, "accounts", lambda settings: [{"name": "example"}])
+    monkeypatch.setattr(cli, "gh_ready", lambda root: (True, "ready"))
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(Path, "home", lambda: repo)
+    skill = repo / ".claude/skills/agent-harness/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("installed")
+    assert cli.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    for key in ("models.allowed", "supervisor", 'projects."example".tests.unsandboxed',
+                'projects."example".tests.network'):
+        assert f"warning: ignored repository {key}" in out
+
+
 def test_init_writes_config_gitignore_agents_and_ci(repo, capsys):
     (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
     assert cli.main(["init", "--ci", "--project"]) == 0

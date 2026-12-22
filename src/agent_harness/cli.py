@@ -167,6 +167,8 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         print(f"  {mark} {text}")
 
     print(f"agent-harness {__version__}; config layers: " + ", ".join(str(p) for p in settings.sources))
+    for warning in settings.warnings:
+        line(None, f"warning: {warning}")
     line(sys.version_info >= (3, 11), f"python {sys.version.split()[0]}")
     line(bool(shutil.which("git")), "git")
     used = _used_providers(settings)
@@ -453,7 +455,7 @@ def cmd_ship(args: argparse.Namespace, settings: Settings) -> int:
 
 def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
     root = _need_root(settings)
-    run = Run.new(settings, args.run_id or f"review-{time.strftime('%Y%m%d-%H%M%S')}")
+    run = Run.new(settings, args.run_id, prefix="review-")
     run.meta(id=run.id, kind="review", pr=args.pr)
     if args.pr:
         try:

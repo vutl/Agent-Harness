@@ -17,6 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .gitops import path_occupied
+
+
+class JobCollision(ValueError):
+    pass
 
 
 def jobs_dir(settings: Settings) -> Path:
@@ -25,18 +30,33 @@ def jobs_dir(settings: Settings) -> Path:
     return path
 
 
+def check_name(settings: Settings, job_id: str) -> None:
+    directory = jobs_dir(settings)
+    for suffix in (".json", ".log", ".exit"):
+        if path_occupied(directory / f"{job_id}{suffix}"):
+            raise JobCollision(f"job {job_id!r} already exists")
+
+
 def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: Path) -> dict[str, Any]:
     directory = jobs_dir(settings)
-    if (directory / f"{job_id}.json").exists():
-        raise ValueError(f"job {job_id!r} already exists")
-    log = open(directory / f"{job_id}.log", "w", encoding="utf-8")  # noqa: SIM115 (handed to the child)
+    check_name(settings, job_id)
+    log_path = directory / f"{job_id}.log"
     command = [sys.executable, "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
     env = {**os.environ, "AGENT_HARNESS_SURFACE": "mcp"}
-    process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                               env=env, start_new_session=True)
-    log.close()
+    try:
+        log = log_path.open("x", encoding="utf-8")
+    except FileExistsError as exc:
+        raise JobCollision(f"job {job_id!r} already exists") from exc
+    with log:
+        try:
+            process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                                       stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        except OSError:
+            log_path.unlink()
+            raise
     meta = {"id": job_id, "kind": kind, "argv": argv, "pid": process.pid, "cwd": str(cwd), "started": time.time()}
-    (directory / f"{job_id}.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    with (directory / f"{job_id}.json").open("x", encoding="utf-8") as stored:
+        json.dump(meta, stored, indent=1)
     _children[job_id] = process
     return meta
 

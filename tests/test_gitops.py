@@ -1,9 +1,110 @@
 import os
+import shlex
+import stat
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agent_harness import gitops
 from conftest import commit, git
+
+
+def test_harness_git_ignores_hooks_and_fsmonitor(repo, settings, tmp_path):
+    worktree, _, branch = gitops.create_worktree(settings, "hook-test")
+    hooks = repo / ".git/hooks"
+    git(repo, "config", "core.hooksPath", str(hooks))
+    fsmonitor = tmp_path / "fsmonitor"
+    git(repo, "config", "core.fsmonitor", str(fsmonitor))
+    markers = []
+    for hook in (hooks / "pre-commit", hooks / "post-commit", hooks / "post-merge", fsmonitor):
+        marker = tmp_path / f"{hook.name}-ran"
+        hook.write_text(f"#!/bin/sh\nprintf ran > {shlex.quote(str(marker))}\nexit 0\n")
+        hook.chmod(0o755)
+        markers.append(marker)
+    (worktree / "new").write_text("change")
+    assert ("??", "new") in gitops.changed_paths(worktree)
+    assert gitops.stage_safely(settings, worktree).staged == ["new"]
+    assert gitops.commit_if_staged(worktree, "add new")
+    assert gitops.merge_locally(settings, branch)
+    assert (repo / "new").read_text() == "change"
+    assert all(not marker.exists() for marker in markers)
+
+
+def test_git_fingerprint_tracks_config_hooks_and_base(repo, settings):
+    worktree, _, _ = gitops.create_worktree(settings, "fingerprint")
+    git(repo, "pack-refs", "--all")
+    initial = gitops.git_fingerprint(repo, "main")
+    assert gitops.git_fingerprint(worktree, "main") == initial
+    git(repo, "config", "test.setting", "new value")
+    with_config = gitops.git_fingerprint(worktree, "main")
+    assert with_config != initial
+    hook = repo / ".git/hooks/nested/worker"
+    hook.parent.mkdir()
+    with_directory = gitops.git_fingerprint(repo, "main")
+    assert with_directory != with_config
+    hook.write_text("first")
+    with_hook = gitops.git_fingerprint(repo, "main")
+    assert with_hook != with_directory
+    hook.write_text("second")
+    with_content = gitops.git_fingerprint(repo, "main")
+    assert with_content != with_hook
+    hook.chmod(0o755)
+    with_mode = gitops.git_fingerprint(repo, "main")
+    assert with_mode != with_content
+    commit(repo, "advance")
+    assert gitops.git_fingerprint(worktree, "main") != with_mode
+    assert gitops.git_fingerprint(repo, "missing") != gitops.git_fingerprint(repo, "main")
+
+
+@pytest.mark.parametrize("relative", ["config", "hooks", "hooks/worker"])
+def test_git_fingerprint_rejects_symlink_at_baseline(repo, monkeypatch, relative):
+    lstat = Path.lstat
+    simulated = repo / ".git" / relative
+
+    def linked(path):
+        if path == simulated:
+            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
+        return lstat(path)
+
+    if relative == "hooks/worker":
+        simulated.write_text("worker")
+    monkeypatch.setattr(Path, "lstat", linked)
+    with pytest.raises(gitops.GitFingerprintError, match="symlink"):
+        gitops.git_fingerprint(repo, "main")
+
+
+def test_worktree_add_reports_collision_after_preflight(repo, settings, monkeypatch):
+    real_git = gitops.git
+    worktree, branch = gitops.worktree_names(settings, "raced")
+
+    def coincident_branch(*args, cwd, **kwargs):
+        if args[:2] == ("worktree", "add"):
+            git(repo, "branch", branch)
+        return real_git(*args, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(gitops, "git", coincident_branch)
+    with pytest.raises(gitops.WorktreeCollision, match="branch already occupied"):
+        gitops.create_worktree(settings, "raced")
+    assert not worktree.exists()
+    assert git(repo, "show-ref", "--verify", f"refs/heads/{branch}")
+
+
+def test_worktree_add_preserves_unrelated_failure_with_partial_branch(repo, settings, monkeypatch):
+    real_git = gitops.git
+    _, branch = gitops.worktree_names(settings, "partial")
+
+    def interrupted_add(*args, cwd, **kwargs):
+        if args[:2] == ("worktree", "add"):
+            git(repo, "branch", branch)
+            raise gitops.GitError("unable to update the index")
+        return real_git(*args, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(gitops, "git", interrupted_add)
+    with pytest.raises(gitops.GitError, match="unable to update the index") as stop:
+        gitops.create_worktree(settings, "partial")
+    assert not isinstance(stop.value, gitops.WorktreeCollision)
+    assert git(repo, "show-ref", "--verify", f"refs/heads/{branch}")
 
 
 @pytest.mark.parametrize("path,expected", [
@@ -202,7 +303,7 @@ def test_failed_worktree_removal_restores_links_and_keeps_branch(repo, settings,
     assert (worktree / "data").resolve() == repo / "data"
     assert git(repo, "show-ref", "--verify", f"refs/heads/{branch}")
     assert not git_spy.ran("branch", "-D")
-    removal = next(argv for argv in git_spy.calls if argv[1:3] == ["worktree", "remove"])
+    removal = next(argv for argv in git_spy.calls if git_spy.args(argv)[:2] == ("worktree", "remove"))
     assert "--force" not in removal
 
 
@@ -219,6 +320,7 @@ def test_remove_worktree_force_ignores_check(repo, settings, git_spy):
     worktree, _base, branch = gitops.create_worktree(settings, "forced")
     commit(worktree, "committed.py")
     (worktree / "new.py").write_text("unfinished\n")
+    git_spy.calls.clear()
     gitops.remove_worktree(settings, worktree, branch, force=True)
     assert not worktree.exists()
     assert f"refs/heads/{branch}" not in git(repo, "for-each-ref", "--format=%(refname)").splitlines()

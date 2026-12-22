@@ -64,22 +64,28 @@ def git_spy(monkeypatch):
     calls = []
     failures = []
 
+    def args(argv):
+        offset = 1
+        while argv[offset:offset + 1] == ["-c"]:
+            offset += 2
+        return tuple(argv[offset:])
+
     def run(argv, **kwargs):
         calls.append(argv)
-        if argv[0] == "git" and any(tuple(argv[1:1 + len(prefix)]) == prefix for prefix in failures):
+        if argv[0] == "git" and any(args(argv)[:len(prefix)] == prefix for prefix in failures):
             if kwargs.get("check"):
                 raise subprocess.CalledProcessError(128, argv, output="", stderr="fatal: injected")
             return subprocess.CompletedProcess(argv, 128, "", "fatal: injected")
         return subprocess.run(argv, **kwargs)
 
     def ran(*prefix):
-        return any(argv[0] == "git" and tuple(argv[1:1 + len(prefix)]) == prefix for argv in calls)
+        return any(argv[0] == "git" and args(argv)[:len(prefix)] == prefix for argv in calls)
 
     # Isolate gitops from subprocess users in test setup and other harness modules.
     monkeypatch.setattr(gitops, "subprocess", SimpleNamespace(
         run=run, CalledProcessError=subprocess.CalledProcessError,
     ))
-    return SimpleNamespace(calls=calls, fail=lambda *prefix: failures.append(prefix), ran=ran)
+    return SimpleNamespace(calls=calls, args=args, fail=lambda *prefix: failures.append(prefix), ran=ran)
 
 
 __all__ = ["git", "os", "Path"]

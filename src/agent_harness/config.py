@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .gitops import git_process
+
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = ".agent-harness"
 
@@ -34,18 +36,15 @@ def user_dir() -> Path:
 def project_root(start: Path | None = None) -> Path | None:
     """Main checkout of the repository containing ``start`` (also from inside a worktree)."""
     try:
-        common = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            cwd=start or Path.cwd(), check=True, capture_output=True, text=True,
-        ).stdout.strip()
+        common = git_process("rev-parse", "--path-format=absolute", "--git-common-dir",
+                             cwd=start or Path.cwd(), check=True).stdout.strip()
     except (subprocess.CalledProcessError, FileNotFoundError, NotADirectoryError):
         return None
     common_path = Path(common)
     if common_path.name == ".git":
         return common_path.parent
     # Bare repository or unusual layout: fall back to the current top level.
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=start or Path.cwd(),
-                         capture_output=True, text=True).stdout.strip()
+    top = git_process("rev-parse", "--show-toplevel", cwd=start or Path.cwd()).stdout.strip()
     return Path(top) if top else None
 
 
@@ -75,6 +74,7 @@ class Settings:
     data: dict[str, Any]
     root: Path | None
     sources: list[Path] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def state_dir(self) -> Path:
@@ -119,16 +119,104 @@ class Settings:
         return str(name or (self.root.name if self.root else "this repository"))
 
 
+_TEST_OPT_OUTS = ("unsandboxed", "network")
+
+
+def _table(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _extract_test_options(layer: dict[str, Any]) -> dict[str, Any]:
+    protected = {}
+    for project, config in _table(layer.get("projects")).items():
+        tests = _table(_table(config).get("tests"))
+        options = {key: tests.pop(key) for key in _TEST_OPT_OUTS if key in tests}
+        if options:
+            protected[project] = {"tests": options}
+    return protected
+
+
+def _allowlist(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(model, str) and model.strip() for model in value)
+
+
+def _key_paths(value: Any, path: str):
+    if isinstance(value, dict) and value:
+        for key, child in value.items():
+            yield from _key_paths(child, f"{path}.{key}")
+    else:
+        yield path
+
+
 def load(start: Path | None = None) -> Settings:
     root = project_root(start)
     paths = [PACKAGE_DIR / "defaults.toml", user_dir() / "config.toml"]
     if root is not None:
         paths.append(root / PROJECT_DIR / "config.toml")
-    data: dict[str, Any] = {}
-    used = []
-    for path in paths:
-        layer = _load(path)
-        if layer:
-            used.append(path)
-        data = merge(data, layer)
-    return Settings(data=data, root=root, sources=used)
+    layers = [_load(path) for path in paths]
+    used = [path for path, layer in zip(paths, layers, strict=True) if layer]
+    package, user, *repo_layers = layers
+    repo = repo_layers[0] if repo_layers else {}
+    warnings = []
+
+    package.pop("supervisor", None)
+    supervisor = user.pop("supervisor", {})
+    if not isinstance(supervisor, dict):
+        raise ConfigError("[supervisor] must be a table")
+    supervisor = merge({"approve_plan": "always", "interactive_reserve": 0.3, "fallback": {"code": "park"}},
+                       supervisor)
+    approval = supervisor["approve_plan"]
+    if approval in ("risk_based", "preauthorized"):
+        raise ConfigError(f"supervisor.approve_plan {approval!r}: not implemented yet")
+    if approval != "always":
+        raise ConfigError(f"invalid supervisor.approve_plan: {approval!r}")
+    if "supervisor" in repo:
+        for key in _key_paths(repo.pop("supervisor"), "supervisor"):
+            warnings.append(f"ignored repository {key}; configure it in the user layer")
+
+    _extract_test_options(package)
+    user_tests = _extract_test_options(user)
+    repo_tests = _extract_test_options(repo)
+    for project, config in repo_tests.items():
+        for key in config["tests"]:
+            warnings.append(f'ignored repository projects."{project}".tests.{key}; configure it in the user layer')
+
+    # A replacement of a parent table must not erase protected user values or their siblings.
+    for project in user_tests:
+        node = repo
+        path = ("projects", project, "tests")
+        for index, key in enumerate(path):
+            if key not in node:
+                break
+            if not isinstance(node[key], dict):
+                node.pop(key)
+                warnings.append(f"ignored repository {'.'.join(path[:index + 1])}; contains user-owned test options")
+                break
+            node = node[key]
+
+    _table(package.get("models")).pop("allowed", None)
+    user_models = user.get("models", {})
+    if not isinstance(user_models, dict):
+        raise ConfigError("[models] in the user layer must be a table")
+    allowed = user_models.pop("allowed", [])
+    if not _allowlist(allowed):
+        raise ConfigError("models.allowed in the user layer must be a list of nonempty model IDs")
+    allowed = allowed or None
+    if "models" in repo and not isinstance(repo["models"], dict):
+        repo.pop("models")
+        warnings.append("ignored repository models; expected a table")
+    elif "allowed" in _table(repo.get("models")):
+        requested = repo["models"].pop("allowed")
+        if not allowed or not _allowlist(requested):
+            warnings.append("ignored repository models.allowed; requires a valid list and an active user allowlist")
+        else:
+            if extra := sorted(set(requested) - set(allowed)):
+                warnings.append(f"ignored repository models.allowed entries outside the user allowlist: {extra}")
+            allowed = [model for model in allowed if model in requested]
+    data = merge(merge(package, user), repo)
+    data["supervisor"] = supervisor
+    if user_tests:
+        data = merge(data, {"projects": user_tests})
+    if allowed is not None:
+        data["models"] = {**_table(data.get("models")), "allowed": allowed}
+    return Settings(data=data, root=root, sources=used, warnings=warnings)

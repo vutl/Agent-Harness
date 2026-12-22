@@ -5,6 +5,27 @@ import pytest
 from agent_harness.core import providers as p
 from agent_harness.core.usage import Ledger
 
+
+@pytest.mark.parametrize(("header", "delta"), [("45", 45), ("Fri, 15 Jan 2027 08:00:00 GMT", 120), ("bad", None)])
+def test_terminal_retry_after_is_provider_reset(monkeypatch, header, delta):
+    from email.utils import parsedate_to_datetime
+
+    now = parsedate_to_datetime("Fri, 15 Jan 2027 07:58:00 GMT").timestamp()
+    monkeypatch.setattr(p.time, "time", lambda: now)
+    monkeypatch.setattr(p.time, "sleep", lambda seconds: None)
+    calls = []
+
+    def transport(*args):
+        calls.append(args)
+        return 429, {"error": "limited"}, {"rEtRy-AfTeR": "2" if len(calls) == 1 else header}
+
+    provider = p.GeminiProvider("test", base_url="https://example.invalid", retries=1, transport=transport)
+    with pytest.raises(p.ProviderError) as stop:
+        provider.complete(model="test", system="", messages=[p.Message("user", "prompt")])
+    assert len(calls) == 2 and stop.value.rate_limited
+    assert stop.value.reset_at == (None if delta is None else now + delta)
+
+
 TOOLS = [p.ToolSpec("write", "Write a file", {"type": "object", "properties": {"path": {"type": "string"}},
                                                 "additionalProperties": False}),
          p.ToolSpec("read", "Read a file", {"type": "object", "properties": {"path": {"type": "string"}}})]

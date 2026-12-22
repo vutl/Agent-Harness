@@ -13,12 +13,16 @@ branch is not removed without force.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .config import Settings
+if TYPE_CHECKING:
+    from .config import Settings
 
 SYMLINK_MODE = "120000"
 GITLINK_MODE = "160000"
@@ -28,11 +32,27 @@ class GitError(RuntimeError):
     pass
 
 
+class WorktreeCollision(GitError):
+    pass
+
+
+class GitFingerprintError(GitError):
+    pass
+
+
+def git_process(*args: str, cwd: Path, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *args],
+        cwd=cwd, capture_output=True, text=True, check=check,
+        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"},
+    )
+
+
 def git(*args: str, cwd: Path, check: bool = True) -> str:
-    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    completed = git_process(*args, cwd=cwd)
     if check and completed.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {completed.stderr.strip() or completed.stdout.strip()}")
-    return completed.stdout.strip()
+    return completed.stdout if "-z" in args else completed.stdout.strip()
 
 
 def is_protected(path: str, patterns: list[str]) -> bool:
@@ -50,14 +70,54 @@ def is_protected(path: str, patterns: list[str]) -> bool:
 
 # --- worktrees ---------------------------------------------------------------
 
+def worktree_names(settings: Settings, run: str) -> tuple[Path, str]:
+    prefix = settings.section("git").get("branch_prefix", "harness/")
+    return settings.state_dir / "wt" / run, f"{prefix}{run}"
+
+
+def path_occupied(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _head_refs(cwd: Path, branch: str, format: str) -> list[str]:
+    return git("for-each-ref", f"--format={format}", f"refs/heads/{branch}", cwd=cwd).splitlines()
+
+
+def check_worktree_names(settings: Settings, run: str) -> None:
+    worktree, branch = worktree_names(settings, run)
+    if path_occupied(worktree):
+        raise WorktreeCollision(f"worktree path already occupied: {worktree}")
+    if f"refs/heads/{branch}" in _head_refs(_root(settings), branch, "%(refname)"):
+        raise WorktreeCollision(f"worktree branch already occupied: {branch}")
+
+
 def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD") -> tuple[Path, str, str]:
     """New branch ``<prefix><run>`` in ``state/wt/<run>``; links the configured runtime inputs."""
     root = _root(settings)
     base = git("rev-parse", base_ref, cwd=root)
-    branch = f"{settings.section('git').get('branch_prefix', 'harness/')}{run}"
-    worktree = settings.state_dir / "wt" / run
+    worktree, branch = worktree_names(settings, run)
     worktree.parent.mkdir(parents=True, exist_ok=True)
-    git("worktree", "add", "-q", "-b", branch, str(worktree), base, cwd=root)
+    check_worktree_names(settings, run)
+    try:
+        git("worktree", "add", "-q", "-b", branch, str(worktree), base, cwd=root)
+    except GitError as error:
+        # An unrelated failure may leave a branch created by Git itself.
+        # Confirm occupancy only when Git also reported a name conflict.
+        if not any(message in str(error) for message in (
+            "already exists", "already registered", "already used by worktree", "not an empty directory",
+        )):
+            raise
+        try:
+            check_worktree_names(settings, run)
+        except WorktreeCollision as collision:
+            raise collision from error
+        except GitError:
+            raise error from None
+        raise
     for relative in settings.section("worktree").get("link") or []:
         source, target = root / relative, worktree / relative
         if source.exists() and not target.exists() and not target.is_symlink():
@@ -134,8 +194,7 @@ class StageResult:
 
 def changed_paths(cwd: Path) -> list[tuple[str, str]]:
     """(status, path) for every change in the working tree, untracked files listed one by one."""
-    raw = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                         cwd=cwd, capture_output=True, text=True, check=True).stdout
+    raw = git_process("status", "--porcelain=v1", "-z", "--untracked-files=all", cwd=cwd, check=True).stdout
     entries = raw.split("\0")
     result = []
     index = 0
@@ -179,7 +238,7 @@ def stage_safely(settings: Settings, cwd: Path) -> StageResult:
 def commit_if_staged(cwd: Path, message: str) -> bool:
     if not git("diff", "--cached", "--name-only", cwd=cwd):
         return False
-    git("commit", "-q", "-m", message, cwd=cwd)
+    git("commit", "--no-verify", "-q", "-m", message, cwd=cwd)
     return True
 
 
@@ -194,8 +253,7 @@ class DiffEntry:
 
 
 def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
-    raw = subprocess.run(["git", "diff", "--raw", "-z", "--no-renames", f"{base}..{head}"],
-                         cwd=cwd, capture_output=True, text=True, check=True).stdout
+    raw = git_process("diff", "--raw", "-z", "--no-renames", f"{base}..{head}", cwd=cwd, check=True).stdout
     fields = raw.split("\0")
     entries = []
     for index in range(0, len(fields) - 1, 2):
@@ -262,8 +320,57 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
         problems += [f"{path}: exists locally (untracked/ignored); the merge would overwrite it" for path in risky]
     if problems:
         raise GitError("refusing to merge:\n  " + "\n  ".join(problems))
-    git("merge", "--no-ff", "-q", "-m", f"Merge {branch}", branch, cwd=root)
+    git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", branch, cwd=root)
     return git("rev-parse", "--short", "HEAD", cwd=root)
+
+
+def git_fingerprint(cwd: Path, base: str) -> str:
+    """Fingerprint the common Git config, hooks, and exact local base tip."""
+    digest = hashlib.sha256()
+
+    def record(*fields: bytes) -> None:
+        for value in fields:
+            digest.update(len(value).to_bytes(8, "big"))
+            digest.update(value)
+
+    try:
+        common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd))
+    except GitError as exc:
+        raise GitFingerprintError(f"cannot resolve common Git directory: {exc}") from exc
+
+    def include(path: Path, expected: int | None = None) -> None:
+        name = os.fsencode(path.relative_to(common))
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            record(name, b"missing")
+            return
+        if stat.S_ISLNK(mode):
+            raise GitFingerprintError(f"symlink in Git fingerprint: {path}")
+        if expected is not None and stat.S_IFMT(mode) != expected:
+            raise GitFingerprintError(f"unexpected file type in Git fingerprint: {path}")
+        executable = bytes([mode & 0o111])
+        if stat.S_ISDIR(mode):
+            record(name, b"directory", executable)
+            for child in sorted(path.iterdir()):
+                include(child)
+        elif stat.S_ISREG(mode):
+            with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as handle:
+                record(name, b"file", executable, handle.read())
+        else:
+            raise GitFingerprintError(f"unexpected file type in Git fingerprint: {path}")
+
+    try:
+        include(common / "config", stat.S_IFREG)
+        include(common / "hooks", stat.S_IFDIR)
+    except OSError as exc:
+        raise GitFingerprintError(f"cannot read Git fingerprint input: {exc}") from exc
+
+    ref = f"refs/heads/{base}"
+    tip = next((sha for name, sha in (line.split() for line in _head_refs(cwd, base, "%(refname) %(objectname)"))
+                if name == ref), "")
+    record(ref.encode(), tip.encode())
+    return digest.hexdigest()
 
 
 def _root(settings: Settings) -> Path:

@@ -289,11 +289,22 @@ Agent sessions re-send their context every turn, so the harness keeps it small:
   route = "gateway:router"   # also: engine, model, role, project, surface (globs)
   period = "day"             # day | week | month
   tokens = 5_000_000         # and/or usd = 10.0
+  fallback = true            # optional; every exhausted budget must opt in
   ```
 
-  An exhausted budget makes the role's fallback take over (a Codex account cools down until the
-  period ends).
+  An exhausted budget leaves account state alone. Codex can still select an eligible account on
+  another route. The configured role fallback requires explicit opt-in from every exhausted budget.
 - Other applications can record into the same ledger: `agent_harness.core.usage.Ledger().record(...)`.
+
+Set `[models] allowed` in the user config to restrict model dispatch, including fallback roles.
+An empty or absent user list leaves dispatch unrestricted. When the user list is active, a
+repository list narrows it by intersection. An empty intersection blocks all models.
+`ah doctor` warns about ignored repository governance settings.
+
+The user config owns `[supervisor]`, including `approve_plan = "always"`,
+`interactive_reserve = 0.3`, `[supervisor.fallback] code = "park"`, and future goal caps.
+It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`.
+These supervisor and test sandbox policies are stored for later slices.
 
 ## Development
 

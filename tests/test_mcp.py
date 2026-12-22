@@ -2,8 +2,9 @@ import io
 import json
 import sys
 import time
+from pathlib import Path
 
-from agent_harness import config, jobs, mcp
+from agent_harness import config, jobs, mcp, pipeline
 
 
 def rpc(method, params=None, msg_id=1):
@@ -68,6 +69,57 @@ def test_do_starts_one_background_job_at_a_time(repo, monkeypatch):
     monkeypatch.setattr(jobs, "running", lambda s, kinds=(): [{"id": "do-1", "kind": "do"}])
     busy = call("harness_research", repo=str(repo), question="q")
     assert busy["isError"] and "already running" in busy["content"][0]["text"]
+
+
+def test_same_second_mcp_jobs_keep_separate_inputs(settings, monkeypatch):
+    stamp = "20261222-010203"
+    monkeypatch.setattr(pipeline.time, "strftime", lambda *args: stamp)
+    suffixes = iter(("task", "plan", "sidecar", "first", "first", "second"))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    inputs = settings.state_dir / "tasks"
+    inputs.mkdir(parents=True)
+    orphans = [inputs / f"do-{stamp}-task.md", inputs / f"do-{stamp}-plan.plan.md",
+               jobs.jobs_dir(settings) / f"do-{stamp}-sidecar.exit"]
+    for path in orphans:
+        path.write_text("keep")
+    started = []
+    monkeypatch.setattr(jobs, "start", lambda settings, run_id, kind, argv, **kwargs: started.append((run_id, argv)))
+    for text in ("first", "second"):
+        response = mcp.call_tool("harness_do", {"repo": str(settings.root), "task": text, "plan": f"{text} plan"})
+        run_id, argv = started[-1]
+        assert run_id == f"do-{stamp}-{text}" and f"run_id={run_id!r}" in response
+        assert argv[argv.index("--run-id") + 1] == run_id
+    for run_id, _argv in started:
+        text = run_id.rsplit("-", 1)[-1]
+        assert (inputs / f"{run_id}.md").read_text() == text
+        assert (inputs / f"{run_id}.plan.md").read_text() == f"{text} plan"
+        assert (settings.state_dir / "runs" / run_id).is_dir()
+    assert all(path.read_text() == "keep" for path in orphans)
+    assert not (inputs / f"do-{stamp}-plan.md").exists()
+
+
+def test_mcp_retries_exclusive_plan_collision_after_task_reservation(settings, monkeypatch):
+    monkeypatch.setattr(pipeline.time, "strftime", lambda *args: "stamp")
+    suffixes = iter(("raced", "free"))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    monkeypatch.setattr(jobs, "start", lambda *args, **kwargs: None)
+    path_open = Path.open
+    inputs = settings.state_dir / "tasks"
+    collided = inputs / "do-stamp-raced.plan.md"
+
+    def race(path, mode="r", *args, **kwargs):
+        if path == collided and mode == "x":
+            with path_open(path, "x", encoding="utf-8") as other:
+                other.write("racing plan")
+        return path_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", race)
+    response = mcp.call_tool("harness_do", {"repo": str(settings.root), "task": "task", "plan": "plan"})
+    assert "run_id='do-stamp-free'" in response
+    assert collided.read_text() == "racing plan"
+    assert not (inputs / "do-stamp-raced.md").exists()
+    assert not (settings.state_dir / "runs/do-stamp-raced").exists()
+    assert (inputs / "do-stamp-free.plan.md").read_text() == "plan"
 
 
 def wait_for(predicate, seconds=10):

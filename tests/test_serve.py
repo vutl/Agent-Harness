@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness import serve, ship
+from agent_harness import gitops, pipeline, serve, ship
 from agent_harness.core.providers import Reply, ToolCall, Usage
 from conftest import git
 
@@ -109,6 +109,30 @@ def test_denied_fix_is_discarded(service, remote):
     service.tick()
     assert remote_sha(remote) == before
     assert not (service.settings.state_dir / "wt").exists() or not any((service.settings.state_dir / "wt").iterdir())
+
+
+def test_ci_event_retry_reuses_run_after_failed_worktree_creation(service, remote, monkeypatch):
+    assert service.poll_github() == 1
+    event = service.store.claim("test-worker")
+    create = gitops.create_worktree
+    attempts = []
+
+    def fail_once(settings, run_id, **kwargs):
+        attempts.append(run_id)
+        if len(attempts) == 1:
+            raise gitops.GitError("worktree creation interrupted")
+        return create(settings, run_id, **kwargs)
+
+    monkeypatch.setattr(gitops, "create_worktree", fail_once)
+    with pytest.raises(gitops.GitError, match="interrupted"):
+        service.on_ci_failed(event)
+    run_id = f"serve-ci-7-{remote_sha(remote)[:8]}"
+    run_dir = service.settings.state_dir / "runs" / run_id
+    (run_dir / "existing.txt").write_text("existing work")
+    assert service.on_ci_failed(event).startswith("asked approval")
+    assert attempts == [run_id, run_id]
+    assert (run_dir / "existing.txt").read_text() == "existing work"
+    assert service.store.approvals()[0]["detail"]["run"] == run_id
 
 
 def test_branch_moved_while_waiting_is_not_overwritten(service, remote, repo):
@@ -258,6 +282,30 @@ def test_declined_ship_keeps_the_session_and_pushes_nothing(chat_service, remote
     _messages, state = svc.sessions.load("web-2")
     assert Path(state["worktree"]).exists() and not svc.created
     assert git(remote, "branch", "--list", state["branch"]) == ""
+
+
+def test_same_second_ship_approvals_keep_their_run(chat_service, monkeypatch):
+    svc = chat_service
+    serve.send(svc.settings, "feature", "same-second")
+    while svc.tick():
+        pass
+    monkeypatch.setattr(pipeline.time, "strftime", lambda *args: "20261222-010203")
+    suffixes = iter(("repeat", "repeat", "next"))
+    monkeypatch.setattr(pipeline.secrets, "token_hex", lambda size: next(suffixes))
+    for title in ("First title", "Second title"):
+        serve.request_ship(svc.settings, "same-second", title)
+        assert svc.tick()
+    approvals = svc.store.approvals()
+    assert len(approvals) == 2
+    assert len({approval["detail"]["run"] for approval in approvals}) == 2
+    assert len({approval["detail"]["worktree"] for approval in approvals}) == 1
+    for approval in approvals:
+        assert svc.store.decide(approval["id"], True)
+        assert svc.tick()
+        detail = approval["detail"]
+        body = svc.settings.state_dir / "runs" / detail["run"] / "pr-body.md"
+        assert body.read_text() == detail["body"]
+    assert {call[call.index("--title") + 1] for call in svc.created} == {"First title", "Second title"}
 
 
 def test_nothing_to_ship_says_so(chat_service):
