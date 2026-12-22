@@ -428,3 +428,192 @@ def test_configured_tests_keep_their_state(settings, monkeypatch, command, statu
     meta = pipeline.load_run(settings, run.id)
     assert meta["tests_status"] == expected
     assert f"tests: {expected}" in (run.dir / "report.md").read_text()
+
+
+def test_execute_resumes_existing_worktree(repo, settings, monkeypatch):
+    worktree, base, branch = gitops.create_worktree(settings, "resume-wt", branch="custom/resume")
+    (worktree / "first.py").write_text("first = 1\n")
+    git(worktree, "add", "first.py")
+    git(worktree, "commit", "-q", "-m", "prior commit")
+    (worktree / "wip.txt").write_text("keep me")
+    run = pipeline.Run.new(settings, "resume-run")
+    run.meta(id=run.id, base=base, branch=branch, worktree=str(worktree))
+    run.save("execute.r1.md", "round 1")
+    run.save("review.r1.json", '{"verdict":"changes","issues":[]}')
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "executor":
+            assert (cwd / "wip.txt").read_text() == "keep me"
+            (cwd / "second.py").write_text("second = 2\n")
+            text = "resumed"
+        else:
+            text = json.dumps({"verdict": "approve", "issues": []})
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    outcome = pipeline.execute(
+        settings, run=run, task="task", plan="plan", executor="executor",
+        max_rounds=1, branch=branch, resume_worktree=worktree,
+    )
+    assert outcome.status == "ready"
+    assert outcome.branch == "custom/resume"
+    assert outcome.worktree == worktree.resolve()
+    assert outcome.base == base
+    assert outcome.rounds == 1
+    assert outcome.open_issues == []
+    assert (run.dir / "execute.r2.md").is_file()
+    assert (run.dir / "review.r2.json").is_file()
+    changed = set(git(worktree, "diff", "--name-only", f"{base}..HEAD").split())
+    assert changed == {"first.py", "wip.txt", "second.py"}
+
+
+def test_execute_resume_reuses_and_samples_baseline(repo, settings, monkeypatch):
+    command = (
+        """sh -c 'test -f linked.txt && """
+        """echo "FAILED t.py::old - boom"; """
+        """test -f new_fail.py && echo "FAILED t.py::new - boom"; exit 1'"""
+    )
+    (repo / "linked.txt").write_text("shared\n")
+    settings.data["worktree"] = {"link": ["linked.txt"]}
+    settings.data["tests"] = {"command": command, "baseline": True}
+
+    run1 = pipeline.Run.new(settings, "reuse-base")
+    execution_roles(monkeypatch, lambda cwd, n: (cwd / "feature.py").write_text("1\n"), verdict="changes")
+    outcome1 = pipeline.execute(settings, run=run1, task="task", plan="plan", executor="executor", max_rounds=0)
+    assert outcome1.status == "changes"
+    meta1 = pipeline.load_run(settings, run1.id)
+    assert meta1["baseline_base"] == outcome1.base
+    assert meta1["baseline_passed"] is False
+
+    sampled = []
+    real_sample = pipeline._sample_baseline_on_base
+    monkeypatch.setattr(
+        pipeline, "_sample_baseline_on_base",
+        lambda *a, **k: (sampled.append(1), real_sample(*a, **k))[1],
+    )
+    execution_roles(monkeypatch, lambda cwd, n: (cwd / "fix.py").write_text("2\n"), verdict="approve")
+    outcome_reused = pipeline.execute(
+        settings, run=run1, task="task", plan="plan", executor="executor",
+        max_rounds=0, resume_worktree=outcome1.worktree,
+    )
+    assert outcome_reused.status == "ready"
+    assert sampled == []
+
+    # Fresh resume without baseline metadata samples base in a temp detached worktree.
+    worktree2, base2, branch2 = gitops.create_worktree(settings, "sample-base")
+    (worktree2 / "new_fail.py").write_text("boom\n")
+    git(worktree2, "add", "new_fail.py")
+    git(worktree2, "commit", "-q", "-m", "introduce new failure")
+    run2 = pipeline.Run.new(settings, "sample-base")
+    execution_roles(monkeypatch, lambda cwd, n: (cwd / "other.py").write_text("3\n"), verdict="approve")
+    outcome_sampled = pipeline.execute(
+        settings, run=run2, task="task", plan="plan", executor="executor",
+        max_rounds=0, base_ref=base2, branch=branch2, resume_worktree=worktree2,
+    )
+    assert sampled == [1]
+    assert outcome_sampled.status == "changes"
+    assert (run2.dir / "tests.base.log").is_file()
+    worktrees = [line for line in git(repo, "worktree", "list", "--porcelain").splitlines()
+                 if line.startswith("worktree ")]
+    assert len(worktrees) == 3  # main, reuse-base, sample-base (no leaked temp worktree)
+
+
+def test_execute_resume_rejects_pre_staged_protected_file(repo, settings, monkeypatch):
+    worktree, _base, branch = gitops.create_worktree(settings, "unsafe-resume")
+    (worktree / ".env").write_text("SECRET=1\n")
+    (worktree / "ok.py").write_text("ok\n")
+    git(worktree, "add", "-f", ".env", "ok.py")
+    head_before = git(worktree, "rev-parse", "HEAD")
+    staged_before = git(worktree, "diff", "--cached", "--name-only")
+    monkeypatch.setattr(pipeline, "run_role", lambda *a, **k: pytest.fail("dispatched despite unsafe staged"))
+    run = pipeline.Run.new(settings, "unsafe-resume")
+    with pytest.raises(gitops.GitError, match="protected path"):
+        pipeline.execute(
+            settings, run=run, task="task", plan="plan", executor="executor",
+            max_rounds=0, branch=branch, resume_worktree=worktree,
+        )
+    assert git(worktree, "rev-parse", "HEAD") == head_before
+    assert git(worktree, "diff", "--cached", "--name-only") == staged_before
+    assert (worktree / ".env").read_text() == "SECRET=1\n"
+
+
+def test_execute_rejects_invalid_resume(repo, settings, tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline, "run_role", lambda *a, **k: pytest.fail("dispatched on invalid resume"))
+    other = tmp_path / "foreign"
+    other.mkdir()
+    git(other, "init", "-q", "-b", "main")
+    git(other, "config", "user.email", "t@example.com")
+    git(other, "config", "user.name", "T")
+    (other / "x").write_text("1")
+    git(other, "add", "x")
+    git(other, "commit", "-q", "-m", "init")
+    foreign_wt = tmp_path / "foreign-wt"
+    git(other, "worktree", "add", "-q", "-b", "harness/bad", str(foreign_wt))
+    run = pipeline.Run.new(settings, "bad")
+    for bad_wt in (foreign_wt, repo):
+        with pytest.raises(gitops.GitError):
+            pipeline.execute(
+                settings, run=run, task="t", plan="p", executor="executor",
+                max_rounds=0, branch="harness/bad", resume_worktree=bad_wt,
+            )
+
+    worktree, _base, branch = gitops.create_worktree(settings, "bad")
+    git(worktree, "checkout", "--detach")
+    with pytest.raises(gitops.GitError):
+        pipeline.execute(
+            settings, run=run, task="t", plan="p", executor="executor",
+            max_rounds=0, branch=branch, resume_worktree=worktree,
+        )
+    git(worktree, "checkout", "-q", "-b", "wrong-branch")
+    with pytest.raises(gitops.GitError):
+        pipeline.execute(
+            settings, run=run, task="t", plan="p", executor="executor",
+            max_rounds=0, branch=branch, resume_worktree=worktree,
+        )
+
+    git(worktree, "checkout", "-q", branch)
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "side.txt").write_text("side")
+    git(repo, "add", "side.txt")
+    git(repo, "commit", "-q", "-m", "side")
+    side_sha = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    with pytest.raises(gitops.GitError, match="not an ancestor"):
+        pipeline.execute(
+            settings, run=run, task="t", plan="p", executor="executor",
+            max_rounds=0, base_ref=side_sha, branch=branch, resume_worktree=worktree,
+        )
+
+
+def test_execute_outcome_and_on_child_pgid(repo, settings, monkeypatch):
+    seen_pgids = []
+
+    def run_role(settings, role, prompt, *, cwd=None, on_child=None, **kwargs):
+        assert on_child is not None
+        if role == "executor":
+            on_child(424242)
+            (cwd / "feature.py").write_text("ok\n")
+            return engines.CallResult(
+                ok=True, text="done", role=role, model="f", account="t", seconds=0, log_path=None,
+                usage={"input": 100, "output": 20, "cached": 10, "total": 130},
+            )
+        on_child(434343)
+        return engines.CallResult(
+            ok=True, text=json.dumps({"verdict": "approve", "issues": []}), role=role,
+            model="f", account="t", seconds=0, log_path=None,
+            usage={"input": 50, "output": 5, "cached": 0, "total": None},
+        )
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    run = pipeline.Run.new(settings, "outcome-pgid")
+    outcome = pipeline.execute(
+        settings, run=run, task="task", plan="plan", executor="executor",
+        max_rounds=0, on_child=seen_pgids.append,
+    )
+    assert isinstance(outcome, pipeline.ExecOutcome)
+    assert seen_pgids == [424242, 434343]
+    assert outcome.status == "ready"
+    assert outcome.rounds == 1
+    assert outcome.open_issues == []
+    assert outcome.head == git(outcome.worktree, "rev-parse", "HEAD")
+    assert outcome.usage == {"input": 150, "output": 25, "cached": 10, "total": None}

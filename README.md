@@ -302,7 +302,8 @@ repository list narrows it by intersection. An empty intersection blocks all mod
 `ah doctor` warns about ignored repository governance settings.
 
 The user config owns `[supervisor]`, including `approve_plan = "always"`,
-`interactive_reserve = 0.3`, `[supervisor.fallback] code = "park"`, and future goal caps.
+`interactive_reserve = 0.3`, `[supervisor.fallback] read = "route", code = "route"`
+(or `"park"` to opt in to parking), and future goal caps.
 It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`.
 These supervisor and test sandbox policies are stored for later slices.
 

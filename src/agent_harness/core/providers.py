@@ -81,6 +81,17 @@ class Usage:
                 "reasoning_tokens": self.reasoning_tokens}
 
 
+def _empty_reported_usage() -> dict[str, int | None]:
+    return {"input": None, "output": None, "cached": None, "total": None}
+
+
+def _opt_int(mapping: dict[str, Any], key: str) -> int | None:
+    value = mapping.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    return int(value)
+
+
 @dataclass
 class Reply:
     text: str
@@ -88,6 +99,7 @@ class Reply:
     usage: Usage
     stop: str            # "end", "tool_use", "max_tokens", "other"
     model: str
+    reported_usage: dict[str, int | None] = field(default_factory=_empty_reported_usage)
 
 
 class ProviderError(RuntimeError):
@@ -236,13 +248,19 @@ class AnthropicProvider(_Base):
         calls = [ToolCall(block["id"], block["name"], block.get("input") or {})
                  for block in data.get("content") or [] if block.get("type") == "tool_use"]
         counts = data.get("usage") or {}
+        reported_usage = {
+            "input": _opt_int(counts, "input_tokens"),
+            "output": _opt_int(counts, "output_tokens"),
+            "cached": _opt_int(counts, "cache_read_input_tokens"),
+            "total": None,
+        }
         usage = Usage(input_tokens=int(counts.get("input_tokens") or 0),
                       output_tokens=int(counts.get("output_tokens") or 0),
                       cache_read_tokens=int(counts.get("cache_read_input_tokens") or 0),
                       cache_write_tokens=int(counts.get("cache_creation_input_tokens") or 0))
         stop = {"end_turn": "end", "stop_sequence": "end", "tool_use": "tool_use",
                 "max_tokens": "max_tokens"}.get(data.get("stop_reason"), "other")
-        return Reply(text, calls, usage, stop, data.get("model") or model)
+        return Reply(text, calls, usage, stop, data.get("model") or model, reported_usage=reported_usage)
 
 
 def anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
@@ -309,6 +327,15 @@ class OpenAIProvider(_Base):
             calls.append(ToolCall(call.get("id") or f"call_{uuid.uuid4().hex[:12]}", function.get("name", ""),
                                   arguments if isinstance(arguments, dict) else {"value": arguments}))
         counts = data.get("usage") or {}
+        prompt_tokens = _opt_int(counts, "prompt_tokens")
+        cached_tokens = _opt_int(counts.get("prompt_tokens_details") or {}, "cached_tokens")
+        uncached = None if prompt_tokens is None else max(0, prompt_tokens - (cached_tokens or 0))
+        reported_usage = {
+            "input": uncached,
+            "output": _opt_int(counts, "completion_tokens"),
+            "cached": cached_tokens,
+            "total": _opt_int(counts, "total_tokens"),
+        }
         cached = int((counts.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
         usage = Usage(input_tokens=max(0, int(counts.get("prompt_tokens") or 0) - cached),
                       output_tokens=int(counts.get("completion_tokens") or 0), cache_read_tokens=cached,
@@ -318,7 +345,8 @@ class OpenAIProvider(_Base):
                                                                                      "other")
         if calls:
             stop = "tool_use"
-        return Reply(message.get("content") or "", calls, usage, stop, data.get("model") or model)
+        return Reply(message.get("content") or "", calls, usage, stop, data.get("model") or model,
+                     reported_usage=reported_usage)
 
 
 # --- Google Gemini ---------------------------------------------------------------
@@ -376,13 +404,22 @@ class GeminiProvider(_Base):
                           {"thoughtSignature": part["thoughtSignature"]} if part.get("thoughtSignature") else {})
                  for part in parts if "functionCall" in part]
         counts = data.get("usageMetadata") or {}
+        prompt_tokens = _opt_int(counts, "promptTokenCount")
+        cached_tokens = _opt_int(counts, "cachedContentTokenCount")
+        uncached = None if prompt_tokens is None else max(0, prompt_tokens - (cached_tokens or 0))
+        reported_usage = {
+            "input": uncached,
+            "output": _opt_int(counts, "candidatesTokenCount"),
+            "cached": cached_tokens,
+            "total": _opt_int(counts, "totalTokenCount"),
+        }
         cached = int(counts.get("cachedContentTokenCount") or 0)
         usage = Usage(input_tokens=max(0, int(counts.get("promptTokenCount") or 0) - cached),
                       output_tokens=int(counts.get("candidatesTokenCount") or 0), cache_read_tokens=cached,
                       reasoning_tokens=int(counts.get("thoughtsTokenCount") or 0))
         stop = "tool_use" if calls else {"STOP": "end", "MAX_TOKENS": "max_tokens"}.get(
             candidate.get("finishReason"), "other")
-        return Reply(text, calls, usage, stop, data.get("modelVersion") or model)
+        return Reply(text, calls, usage, stop, data.get("modelVersion") or model, reported_usage=reported_usage)
 
 
 KINDS: dict[str, type[_Base]] = {"anthropic": AnthropicProvider, "openai": OpenAIProvider, "gemini": GeminiProvider}

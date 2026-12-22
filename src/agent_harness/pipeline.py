@@ -10,15 +10,18 @@ import json
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import gitops
 from .config import PACKAGE_DIR, Settings
-from .engines import BudgetExhausted, QuotaExhausted, run_role
+from .engines import BudgetExhausted, QuotaExhausted, combine_usage, empty_usage, run_role
 
 PROMPTS = PACKAGE_DIR / "prompts"
 VERDICT_SCHEMA = PACKAGE_DIR / "schemas" / "verdict.json"
@@ -293,62 +296,158 @@ def make_plan(settings: Settings, task: str, *, run: Run, planner: str, max_roun
     return plan
 
 
+@dataclass
+class ExecOutcome:
+    status: str
+    branch: str
+    worktree: Path
+    base: str
+    head: str
+    rounds: int
+    tests_status: str
+    tests_summary: str
+    open_issues: list[dict[str, Any]]
+    usage: dict[str, int | None]
+
+
+def _next_round(run_dir: Path) -> int:
+    highest = 0
+    for pattern in ("execute.r*.md", "review.r*.json"):
+        for path in run_dir.glob(pattern):
+            parts = path.name.split(".")
+            if len(parts) >= 3 and parts[1].startswith("r") and parts[1][1:].isdigit():
+                highest = max(highest, int(parts[1][1:]))
+    return highest + 1
+
+
+def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
+                             tests_override: str | None) -> tuple[bool, str]:
+    root = gitops._root(settings)
+    wt_dir = settings.state_dir / "wt"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    temp_root = Path(tempfile.mkdtemp(prefix="base-", dir=wt_dir))
+    sample_wt = temp_root / "wt"
+    linked: list[Path] = []
+    try:
+        gitops.git("worktree", "add", "--detach", "-q", str(sample_wt), base, cwd=root)
+        for relative in settings.section("worktree").get("link") or []:
+            source, target = root / relative, sample_wt / relative
+            if source.exists() and not target.exists() and not target.is_symlink():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(source)
+                linked.append(target)
+        return run_tests(settings, sample_wt, base_log, tests_override)
+    finally:
+        for target in linked:
+            if target.is_symlink():
+                target.unlink()
+        gitops.git("worktree", "remove", "--force", str(sample_wt), cwd=root, check=False)
+        gitops.git("worktree", "prune", cwd=root, check=False)
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
 def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run) -> list[str]:
     """Stage what the agent changed (safely) and commit; returns refusal notes."""
     staged = gitops.stage_safely(settings, worktree)
     notes = [f"{path} ({reason})" for path, reason in staged.refused]
+    unsafe = gitops.unsafe_staged(settings, worktree)
+    if unsafe:
+        notes.extend(unsafe)
+        run.log("not staged: " + ", ".join(notes))
+        return notes
     if notes:
         run.log("not staged: " + ", ".join(notes))
-    gitops.commit_if_staged(worktree, message)
+    gitops.commit_if_staged(worktree, message, settings=settings)
     return notes
 
 
 def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str, max_rounds: int,
-            tests_override: str | None = None) -> str:
-    worktree, base, branch = gitops.create_worktree(settings, run.id)
-    run.meta(worktree=str(worktree), base=base, branch=branch, task=task[:2000])
+            tests_override: str | None = None, base_ref: str = "HEAD", branch: str | None = None,
+            resume_worktree: Path | None = None,
+            on_child: Callable[[int], None] | None = None) -> ExecOutcome:
+    meta_path = run.dir / "run.json"
+    existing_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    if resume_worktree is not None:
+        resolved_branch = branch or gitops.worktree_names(settings, run.id)[1]
+        worktree = gitops.validate_resume_worktree(settings, resume_worktree, resolved_branch)
+        staged_problems = gitops.unsafe_staged(settings, worktree)
+        if staged_problems:
+            raise gitops.GitError("refusing to resume with unsafe staged changes:\n  " + "\n  ".join(staged_problems))
+        root = gitops._root(settings)
+        base_candidate = str(existing_meta["base"]) if base_ref == "HEAD" and existing_meta.get("base") else base_ref
+        base = gitops.git("rev-parse", "--verify", "--end-of-options", f"{base_candidate}^{{commit}}", cwd=root)
+        ancestor_check = gitops.git_process("merge-base", "--is-ancestor", base, "HEAD", cwd=worktree)
+        if ancestor_check.returncode != 0:
+            raise gitops.GitError(f"base {base} is not an ancestor of HEAD in {worktree}")
+        start_round = _next_round(run.dir)
+    else:
+        worktree, base, resolved_branch = gitops.create_worktree(settings, run.id, base_ref=base_ref, branch=branch)
+        start_round = 1
+    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000])
     protect = ", ".join(settings.protect() + list(settings.section("worktree").get("link") or []))
-    tests = tests_command(settings, tests_override) or "no test command configured"
+    command = tests_command(settings, tests_override)
+    tests = command or "no test command configured"
     feedback = ""
     status = "changes"
     open_issues: list[dict[str, Any]] = []
     # Failures already on the base are not this change's to fix; agents told to
     # "make the suite pass" otherwise rewrite unrelated tests or fixtures.
     baseline: set[str] = set()
-    if tests_command(settings, tests_override) and settings.section("tests").get("baseline", True):
+    if command and settings.section("tests").get("baseline", True):
         base_log = run.dir / "tests.base.log"
-        base_passed, base_summary = run_tests(settings, worktree, base_log, tests_override)
-        if not base_passed:
-            baseline = failing_tests(base_log.read_text(encoding="utf-8"))
-            run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block")
-    for round_number in range(1, max_rounds + 2):
+        can_reuse = (resume_worktree is not None and base_log.exists()
+                     and existing_meta.get("baseline_base") == base
+                     and existing_meta.get("baseline_command") == command)
+        if can_reuse:
+            base_passed = bool(existing_meta.get("baseline_passed"))
+            if not base_passed:
+                baseline = failing_tests(base_log.read_text(encoding="utf-8"))
+        else:
+            if resume_worktree is not None:
+                base_passed, base_summary = _sample_baseline_on_base(settings, base, base_log, tests_override)
+            else:
+                base_passed, base_summary = run_tests(settings, worktree, base_log, tests_override)
+            run.meta(baseline_base=base, baseline_command=command, baseline_passed=base_passed)
+            if not base_passed:
+                baseline = failing_tests(base_log.read_text(encoding="utf-8"))
+                run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block")
+    role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
+    call_usages: list[dict[str, int | None]] = []
+    rounds_run = 0
+    tests_status = "not configured" if not command else "unknown"
+    tests_summary = "no test command configured ([tests] command)" if not command else ""
+    for round_number in range(start_round, start_round + max_rounds + 1):
+        rounds_run += 1
         round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
         result = run_role(settings, executor,
                           prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
                           cwd=worktree, log_dir=run.dir, add_dirs=[settings.root / ".git"], timeout=5400,
-                          wait_for_quota=False)
+                          wait_for_quota=False, **role_kwargs)
+        call_usages.append(result.usage)
         run.save(f"execute.r{round_number}.md", result.text)
         stage_and_commit(settings, worktree, f"harness {run.id}: round {round_number}", run)
         test_log = run.dir / f"tests.r{round_number}.log"
         passed, summary = run_tests(settings, worktree, test_log, tests_override)
         passed, summary, new_failures = judge_tests(passed, summary, test_log.read_text(encoding="utf-8"), baseline)
         tests_status = test_state(settings, passed, tests_override)
+        tests_summary = summary
         run.meta(tests_status=tests_status, tests_summary=summary)
         test_report = format_tests(tests_status, summary)
         unsafe = gitops.unsafe_changes(settings, worktree, base)
         run.log(f"execute round {round_number} ({result.model} via {result.account}): "
                 f"{test_report}")
         if round_number == 1 or not open_issues:
-            review_prompt = prompt("review", settings, branch=branch, base=base, task=task, plan=plan,
+            review_prompt = prompt("review", settings, branch=resolved_branch, base=base, task=task, plan=plan,
                                    tests=test_report)
         else:
             # Re-reviewing the whole branch every round costs the most tokens and
             # finds new nits each time; check the fixes and their side effects.
-            review_prompt = prompt("review_fix", settings, branch=branch, since=round_start, task=task,
+            review_prompt = prompt("review_fix", settings, branch=resolved_branch, since=round_start, task=task,
                                    issues=feedback_text(open_issues), tests=test_report)
         review_call = run_role(
             settings, "reviewer", review_prompt,
-            cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False)
+            cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False, **role_kwargs)
+        call_usages.append(review_call.usage)
         run.save(f"review.r{round_number}.raw.txt", review_call.text)
         review = parse_verdict(review_call.text, ok=review_call.ok)
         run.save(f"review.r{round_number}.json", json.dumps(review, indent=1))
@@ -378,14 +477,28 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             issues.append({"severity": "blocking", "file": None, "line": None, "problem": problem, "fix": fix})
         if not issues:
             status = "ready"
+            open_issues = []
             break
         open_issues = issues
         feedback = feedback_text(issues)
+    head = gitops.git("rev-parse", "HEAD", cwd=worktree)
     commits = gitops.git("log", "--oneline", f"{base}..HEAD", cwd=worktree)
     run.meta(status=status)
-    run.log(f"status: {status}; branch {branch} in {worktree}")
+    run.log(f"status: {status}; branch {resolved_branch} in {worktree}")
     run.finish(["", "## Commits", "", commits or "(none)"])
-    return status
+    total_usage = combine_usage(call_usages, ignore_empty=False) if call_usages else empty_usage()
+    return ExecOutcome(
+        status=status,
+        branch=resolved_branch,
+        worktree=worktree,
+        base=base,
+        head=head,
+        rounds=rounds_run,
+        tests_status=tests_status,
+        tests_summary=tests_summary,
+        open_issues=open_issues,
+        usage=total_usage,
+    )
 
 
 def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run_id: str | None = None,
@@ -410,8 +523,9 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
                 run.meta(status="no_plan")
                 run.finish()
                 return run, "no_plan"
-        return run, execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
-                            tests_override=tests_override)
+        outcome = execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
+                          tests_override=tests_override)
+        return run, outcome.status
     except (BudgetExhausted, QuotaExhausted, gitops.WorktreeCollision) as exc:
         status = {BudgetExhausted: "budget", QuotaExhausted: "quota", gitops.WorktreeCollision: "collision"}
         terminal = next(value for kind, value in status.items() if isinstance(exc, kind))

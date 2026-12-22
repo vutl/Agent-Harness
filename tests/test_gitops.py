@@ -399,3 +399,48 @@ def test_unsaved_work_summarizes_changes_and_commits(settings):
     assert reasons[0] == "4 uncommitted changes (a.py, b.py, c.py, …)"
     assert reasons[1].startswith("2 commits not merged or pushed (")
     assert "add second.py" in reasons[1]
+
+
+def test_create_worktree_explicit_branch(repo, settings):
+    commit(repo, "second.py")
+    first_sha = git(repo, "rev-parse", "HEAD~1")
+    worktree, base, branch = gitops.create_worktree(settings, "explicit", base_ref="HEAD~1", branch="custom/feat")
+    assert worktree == settings.state_dir / "wt" / "explicit"
+    assert base == first_sha
+    assert branch == "custom/feat"
+    assert git(worktree, "rev-parse", "HEAD") == first_sha
+    assert git(worktree, "symbolic-ref", "-q", "HEAD") == "refs/heads/custom/feat"
+    with pytest.raises(gitops.WorktreeCollision, match="path already occupied"):
+        gitops.create_worktree(settings, "explicit", branch="custom/other")
+    with pytest.raises(gitops.WorktreeCollision, match="branch already occupied"):
+        gitops.create_worktree(settings, "other-wt", branch="custom/feat")
+    with pytest.raises(gitops.GitError):
+        gitops.create_worktree(settings, "bad-ref", base_ref="--all")
+
+
+def test_commit_if_staged_refuses_unsafe_staged_and_preserves_index(repo, settings):
+    (repo / ".env").write_text("SECRET=1\n")
+    (repo / "app.py").write_text("changed\n")
+    git(repo, "add", "-f", ".env", "app.py")
+    head_before = git(repo, "rev-parse", "HEAD")
+    staged_before = git(repo, "diff", "--cached", "--name-only")
+    with pytest.raises(gitops.GitError, match="protected path"):
+        gitops.commit_if_staged(repo, "should refuse", settings=settings)
+    assert git(repo, "rev-parse", "HEAD") == head_before
+    assert git(repo, "diff", "--cached", "--name-only") == staged_before
+    assert (repo / ".env").read_text() == "SECRET=1\n"
+
+    git(repo, "reset", "-q", "HEAD", "--", ".env")
+    (repo / ".env").unlink()
+    os.symlink(repo / "app.py", repo / "sym")
+    git(repo, "add", "sym")
+    with pytest.raises(gitops.GitError, match="symlink"):
+        gitops.commit_if_staged(repo, "should refuse symlink", settings=settings)
+    git(repo, "reset", "-q", "HEAD", "--", "sym")
+    (repo / "sym").unlink()
+
+    settings.data["safety"]["max_file_mb"] = 0.0001
+    (repo / "big.txt").write_bytes(b"x" * 512)
+    git(repo, "add", "big.txt")
+    with pytest.raises(gitops.GitError, match="larger than"):
+        gitops.commit_if_staged(repo, "should refuse large", settings=settings)

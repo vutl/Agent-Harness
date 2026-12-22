@@ -7,6 +7,7 @@ takes over. Claude roles may run through an Anthropic-compatible gateway.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import fcntl
 import glob
@@ -15,14 +16,15 @@ import math
 import os
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -70,9 +72,10 @@ _BUNDLED = {
 class QuotaExhausted(RuntimeError):
     """Every account for an engine is cooling down, or a gateway failed."""
 
-    def __init__(self, message: str, *, cause: str = "rate_limit", reset_at: float | None = None):
+    def __init__(self, message: str, *, cause: str = "rate_limit", reset_at: float | None = None,
+                 usage: dict[str, int | None] | None = None):
         super().__init__(message)
-        self.cause, self.reset_at = cause, reset_at
+        self.cause, self.reset_at, self.usage = cause, reset_at, usage
 
 
 class BudgetExhausted(RuntimeError):
@@ -114,6 +117,37 @@ def _reserve_logs(log_dir: Path, role: str, route: str, *, last_message: bool = 
         return log_path, out_file
 
 
+USAGE_KEYS = ("input", "output", "cached", "total")
+
+
+def empty_usage() -> dict[str, int | None]:
+    return {key: None for key in USAGE_KEYS}
+
+
+def combine_usage(*items: dict[str, int | None] | Iterable[dict[str, int | None]],
+                  ignore_empty: bool = True, keep_last: bool = True) -> dict[str, int | None]:
+    if len(items) == 1 and not isinstance(items[0], dict):
+        entries = [entry for entry in items[0] if isinstance(entry, dict)]
+    else:
+        entries = [item for item in items if isinstance(item, dict)]
+    if not entries:
+        return empty_usage()
+    if ignore_empty:
+        contributing = [
+            entry for index, entry in enumerate(entries)
+            if (keep_last and index == len(entries) - 1) or any(entry.get(key) is not None for key in USAGE_KEYS)
+        ]
+    else:
+        contributing = entries
+    if not contributing:
+        return empty_usage()
+    result: dict[str, int | None] = {}
+    for key in USAGE_KEYS:
+        values = [entry.get(key) for entry in contributing]
+        result[key] = None if any(v is None for v in values) else sum(int(v) for v in values)
+    return result
+
+
 @dataclass
 class CallResult:
     ok: bool
@@ -124,6 +158,7 @@ class CallResult:
     seconds: float
     log_path: Path | None
     rate_limited: bool = False
+    usage: dict[str, int | None] = field(default_factory=empty_usage)
 
 
 def binary(settings: Settings, name: str) -> str:
@@ -152,27 +187,175 @@ def accounts(settings: Settings) -> list[dict[str, str]]:
     return result
 
 
+def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        if pipe is not None:
+            with contextlib.suppress(OSError):
+                pipe.close()
+    with contextlib.suppress(OSError):
+        process.wait()
+
+
 def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None = None,
-            env: dict[str, str] | None = None) -> tuple[str, str, int]:
+            env: dict[str, str] | None = None, on_child: Callable[[int], None] | None = None,
+            max_output_chars: int | None = None,
+            stop_when: Callable[[str], bool] | None = None) -> tuple[str, str, int]:
     """Run a vendor CLI with a hard wall-clock limit: (stdout, stderr, exit code).
 
     The CLI runs in its own process group and the whole group is killed on
-    timeout. ``subprocess.run(timeout=...)`` only kills the direct child, and a
-    grandchild that keeps the pipes open makes it wait indefinitely.
+    timeout, output cap, or ``stop_when`` trigger/error. ``subprocess.run(timeout=...)``
+    only kills the direct child, and a grandchild that keeps the pipes open makes
+    it wait indefinitely.
     """
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, cwd=cwd, env=env, start_new_session=True)
-    try:
-        out, err = process.communicate(prompt, timeout=timeout)
-        return out or "", err or "", process.returncode
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
+                               cwd=cwd, env=env, start_new_session=True)
+    if on_child is not None:
         try:
-            out, err = process.communicate(timeout=30)
-        except subprocess.TimeoutExpired:
-            out, err = "", ""
-        return out or "", f"TIMEOUT after {timeout}s\n{err or ''}", -1
+            on_child(process.pid)
+        except Exception:
+            _kill_and_reap(process)
+            raise
+
+    prompt_bytes = prompt.encode("utf-8")
+    stdin_offset = 0
+    selector = selectors.DefaultSelector()
+    out_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    err_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    total_chars = 0
+    line_buf = ""
+    cap_reason: str | None = None
+    timed_out = False
+
+    def append_text(target: list[str], text: str) -> bool:
+        nonlocal total_chars, cap_reason
+        if not text:
+            return True
+        if max_output_chars is not None and total_chars + len(text) > max_output_chars:
+            remaining = max(0, max_output_chars - total_chars)
+            if remaining:
+                target.append(text[:remaining])
+                total_chars += remaining
+            cap_reason = f"output exceeded {max_output_chars} chars"
+            return False
+        target.append(text)
+        total_chars += len(text)
+        return True
+
+    def check_stop(line: str) -> bool:
+        nonlocal cap_reason
+        if stop_when is None:
+            return False
+        try:
+            if stop_when(line):
+                cap_reason = "stop condition reached"
+                return True
+        except Exception as exc:
+            cap_reason = f"stop_when error: {exc}"
+            return True
+        return False
+
+    def close_pipe(pipe: Any) -> None:
+        if pipe is None:
+            return
+        with contextlib.suppress(KeyError, ValueError):
+            selector.unregister(pipe)
+        with contextlib.suppress(OSError):
+            pipe.close()
+
+    try:
+        if process.stdin is not None:
+            if prompt_bytes:
+                os.set_blocking(process.stdin.fileno(), False)
+                selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+            else:
+                with contextlib.suppress(OSError):
+                    process.stdin.close()
+        if process.stdout is not None:
+            os.set_blocking(process.stdout.fileno(), False)
+            selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+        if process.stderr is not None:
+            os.set_blocking(process.stderr.fileno(), False)
+            selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+
+        deadline = time.monotonic() + timeout
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(timeout=remaining)
+            if not events:
+                timed_out = True
+                break
+            for key, _mask in events:
+                tag = key.data
+                if tag == "stdin":
+                    try:
+                        written = os.write(key.fd, memoryview(prompt_bytes)[stdin_offset:])
+                        stdin_offset += written
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        close_pipe(process.stdin)
+                        continue
+                    if stdin_offset >= len(prompt_bytes):
+                        close_pipe(process.stdin)
+                elif tag in ("stdout", "stderr"):
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    is_out = tag == "stdout"
+                    decoder = out_decoder if is_out else err_decoder
+                    target = out_chunks if is_out else err_chunks
+                    if not chunk:
+                        close_pipe(key.fileobj)
+                        flushed = decoder.decode(b"", final=True)
+                        if not append_text(target, flushed):
+                            break
+                        if is_out:
+                            line_buf += flushed
+                            if line_buf and check_stop(line_buf):
+                                line_buf = ""
+                                break
+                            line_buf = ""
+                        continue
+                    decoded = decoder.decode(chunk, final=False)
+                    if not append_text(target, decoded):
+                        break
+                    if is_out and stop_when is not None and decoded:
+                        line_buf += decoded
+                        while "\n" in line_buf:
+                            line, line_buf = line_buf.split("\n", 1)
+                            if check_stop(line):
+                                break
+                        if cap_reason is not None:
+                            break
+            if timed_out or cap_reason is not None:
+                break
+    finally:
+        selector.close()
+
+    if timed_out or cap_reason is not None:
+        _kill_and_reap(process)
+        out = "".join(out_chunks)
+        err = "".join(err_chunks)
+        if timed_out:
+            return out, f"TIMEOUT after {timeout}s\n{err}", -1
+        return out, f"CAPPED: {cap_reason}\n{err}", -2
+
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        if pipe is not None:
+            with contextlib.suppress(OSError):
+                pipe.close()
+    code = process.wait()
+    return "".join(out_chunks), "".join(err_chunks), code
 
 
 # --- shared state (cooldowns, call log) -------------------------------------
@@ -364,6 +547,27 @@ def codex_tokens(output: str) -> int | None:
     return int(matches[-1].replace(",", "")) if matches else None
 
 
+def _opt_int(mapping: dict[str, Any], key: str) -> int | None:
+    value = mapping.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    return int(value)
+
+
+def _codex_turn_counts(output: str) -> list[dict[str, Any]]:
+    turns: list[dict[str, Any]] = []
+    for line in (output or "").splitlines():
+        if not line.startswith("{") or '"turn.completed"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and isinstance(event.get("usage"), dict):
+            turns.append(event["usage"])
+    return turns
+
+
 def codex_usage(output: str) -> dict[str, int]:
     """Ledger token fields from ``codex exec --json`` events, summed over turns.
 
@@ -371,24 +575,50 @@ def codex_usage(output: str) -> dict[str, int]:
     uncached input separately. Falls back to the plain "tokens used" total.
     """
     totals: dict[str, int] = {}
-    for line in (output or "").splitlines():
-        if not line.startswith("{") or '"turn.completed"' not in line:
-            continue
-        try:
-            counts = json.loads(line).get("usage") or {}
-        except ValueError:
-            continue
+    for counts in _codex_turn_counts(output):
         cached = int(counts.get("cached_input_tokens") or 0)
         written = int(counts.get("cache_write_input_tokens") or 0)
-        for field, value in (("input_tokens", int(counts.get("input_tokens") or 0) - cached - written),
-                             ("cache_read_tokens", cached), ("cache_write_tokens", written),
-                             ("output_tokens", int(counts.get("output_tokens") or 0)),
-                             ("reasoning_tokens", int(counts.get("reasoning_output_tokens") or 0))):
-            totals[field] = totals.get(field, 0) + max(value, 0)
+        for field_name, value in (("input_tokens", int(counts.get("input_tokens") or 0) - cached - written),
+                                  ("cache_read_tokens", cached), ("cache_write_tokens", written),
+                                  ("output_tokens", int(counts.get("output_tokens") or 0)),
+                                  ("reasoning_tokens", int(counts.get("reasoning_output_tokens") or 0))):
+            totals[field_name] = totals.get(field_name, 0) + max(value, 0)
     if not totals:
         total = codex_tokens(output)
         return {"total_tokens": total} if total is not None else {}
     return totals
+
+
+def codex_call_usage(output: str) -> dict[str, int | None]:
+    """4-key CallResult usage from Codex JSONL events and/or session footer."""
+    turns = _codex_turn_counts(output)
+    total = codex_tokens(output)
+    if not turns:
+        return {"input": None, "output": None, "cached": None, "total": total}
+    turn_dicts: list[dict[str, int | None]] = []
+    for counts in turns:
+        raw_in = _opt_int(counts, "input_tokens")
+        cached = _opt_int(counts, "cached_input_tokens")
+        written = _opt_int(counts, "cache_write_input_tokens")
+        uncached = None if raw_in is None else max(0, raw_in - (cached or 0) - (written or 0))
+        turn_dicts.append({
+            "input": uncached,
+            "output": _opt_int(counts, "output_tokens"),
+            "cached": cached,
+            "total": None,
+        })
+    combined = combine_usage(turn_dicts, keep_last=True)
+    combined["total"] = total
+    return combined
+
+
+def _claude_call_usage(reported: dict[str, Any]) -> dict[str, int | None]:
+    return {
+        "input": _opt_int(reported, "input_tokens"),
+        "output": _opt_int(reported, "output_tokens"),
+        "cached": _opt_int(reported, "cache_read_tokens"),
+        "total": None,
+    }
 
 
 def parse_claude_json(raw: str) -> tuple[str, dict[str, Any], bool]:
@@ -450,31 +680,69 @@ def codex_command(settings: Settings, config: dict[str, Any], *, cwd: Path, out_
     return command
 
 
+def _make_codex_token_stopper(limit: int, totals: list[int]) -> Callable[[str], bool]:
+    def stop_when(line: str) -> bool:
+        if not line.startswith("{") or '"turn.completed"' not in line:
+            return False
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(event, dict) or event.get("type") != "turn.completed":
+            return False
+        counts = event.get("usage")
+        if not isinstance(counts, dict):
+            return False
+        turn_tokens = int(counts.get("input_tokens") or 0) + int(counts.get("output_tokens") or 0)
+        totals[0] += max(0, turn_tokens)
+        return totals[0] >= limit
+
+    return stop_when
+
+
 def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path,
               schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
-              add_dirs: list[Path] | None = None) -> CallResult:
+              add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
+              max_tokens: int | None = None) -> CallResult:
     config = settings.role(role)
     identity = _call_identity(settings, role, "codex", config["model"], None)
+    attempt_usages: list[dict[str, int | None]] = []
+    seen_tokens = [0]
+    stopper = _make_codex_token_stopper(max_tokens, seen_tokens) if max_tokens is not None else None
     while True:
         try:
             account = pick_account(settings, identity)
-        except QuotaExhausted:
+        except QuotaExhausted as exc:
             if not wait_for_quota:
+                if attempt_usages:
+                    exc.usage = combine_usage(attempt_usages, keep_last=False)
                 raise
             time.sleep(120)
             continue
+        except BudgetExhausted as exc:
+            if attempt_usages:
+                exc.usage = combine_usage(attempt_usages, keep_last=False)
+            raise
         log_path, out_file = _reserve_logs(log_dir, role, account["name"], last_message=True)
         command = codex_command(settings, config, cwd=cwd, out_file=out_file, schema=schema, add_dirs=add_dirs or [])
         started = time.time()
         env = {**os.environ, "CODEX_HOME": account["codex_home"]}
-        out, err, code = run_cli(command, prompt, timeout=timeout, env=env)
+        cli_kwargs: dict[str, Any] = {}
+        if on_child is not None:
+            cli_kwargs["on_child"] = on_child
+        if stopper is not None:
+            cli_kwargs["stop_when"] = stopper
+        out, err, code = run_cli(command, prompt, timeout=timeout, env=env, **cli_kwargs)
         finished = time.time()
         output = out + "\n" + err
         log_path.write_text(output, encoding="utf-8")
         text = out_file.read_text(encoding="utf-8") if out_file.exists() else ""
         seconds = round(finished - started, 1)
-        limited = code != 0 and bool(_RATE_LIMIT_RE.search(output))
-        auth_failed = not text.strip() and bool(_AUTH_ERROR_RE.search(output))
+        capped = code == -2
+        limited = not capped and code != 0 and bool(_RATE_LIMIT_RE.search(output))
+        auth_failed = not capped and not text.strip() and bool(_AUTH_ERROR_RE.search(output))
+        attempt_usage = codex_call_usage(out)
+        attempt_usages.append(attempt_usage)
         record_call(settings, {**identity, "route": account["name"]}, session=log_dir.name, seconds=seconds,
                     outcome=("rate_limited" if limited else "auth_failed" if auth_failed
                              else "ok" if code == 0 and text.strip() else "error"),
@@ -486,7 +754,8 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
             mark_cooldown(settings, account["name"], output, failed_at=finished)
             continue
         return CallResult(ok=code == 0 and bool(text.strip()), text=text, role=role, model=config["model"],
-                          account=account["name"], seconds=seconds, log_path=log_path)
+                          account=account["name"], seconds=seconds, log_path=log_path,
+                          usage=combine_usage(attempt_usages, keep_last=True))
 
 
 # --- claude ------------------------------------------------------------------
@@ -555,7 +824,7 @@ def claude_command(settings: Settings, config: dict[str, Any]) -> list[str]:
 
 
 def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path,
-               timeout: int = 3600) -> CallResult:
+               timeout: int = 3600, on_child: Callable[[int], None] | None = None) -> CallResult:
     """Claude has one login: no account failover. A gateway role raises
     QuotaExhausted on any failure so its fallback runs."""
     config = settings.role(role)
@@ -567,13 +836,17 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
     env = gateway_env(settings, gateway) if gateway else None
     log_path, _ = _reserve_logs(log_dir, role, "claude")
     started = time.time()
-    raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env)
+    cli_kwargs: dict[str, Any] = {}
+    if on_child is not None:
+        cli_kwargs["on_child"] = on_child
+    raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env, **cli_kwargs)
     finished = time.time()
     log_path.write_text(f"{err}\n---\n{raw}", encoding="utf-8")
     text, reported, is_error = parse_claude_json(raw)
+    call_usage = _claude_call_usage(reported)
     seconds = round(finished - started, 1)
     # Some limits arrive as a normal short reply with exit code 0.
-    limited = bool(_RATE_LIMIT_RE.search(err + text)) and (code != 0 or is_error or len(text) < 400)
+    limited = code != -2 and bool(_RATE_LIMIT_RE.search(err + text)) and (code != 0 or is_error or len(text) < 400)
     ok = code == 0 and not is_error and bool(text.strip())
     record_call(settings, identity, session=log_dir.name, seconds=seconds,
                 outcome="rate_limited" if limited else "ok" if ok else "error",
@@ -581,15 +854,15 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
     if limited:
         reset, _ = _quota_timing(f"{err}\n{text}", finished)
         raise QuotaExhausted(f"{account} {config['model']}: {(err or text)[:200]}",
-                             reset_at=reset)
+                             reset_at=reset, usage=call_usage)
     if gateway:
         route = ("claude", gateway)
         if not ok:
             raise QuotaExhausted(f"{account} {config['model']}: {(err or text)[:200]}", cause="gateway",
-                                 reset_at=_gateway_reset(route, finished))
+                                 reset_at=_gateway_reset(route, finished), usage=call_usage)
         _gateway_reset(route)
     return CallResult(ok=ok, text=text, role=role, model=config["model"], account=account,
-                      seconds=seconds, log_path=log_path, rate_limited=limited)
+                      seconds=seconds, log_path=log_path, rate_limited=limited, usage=call_usage)
 
 
 # --- api (the harness's own agent loop) -------------------------------------------
@@ -621,14 +894,18 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
     log_path, _ = _reserve_logs(log_dir, role, "api")
     route = (provider.kind, provider.name)
     transcript: list[str] = []
+    turn_usages: list[dict[str, int | None]] = []
 
     def on_event(kind: str, *args: Any) -> None:
         if kind == "tool_call":
             transcript.append(f"> {args[0].name} {json.dumps(args[0].arguments)[:500]}")
         elif kind == "tool_result":
             transcript.append(("! " if args[2] else "< ") + args[1][:2000])
-        elif kind == "reply" and args[0].text:
-            transcript.append(args[0].text)
+        elif kind == "reply":
+            reply = args[0]
+            turn_usages.append(dict(reply.reported_usage))
+            if reply.text:
+                transcript.append(reply.text)
 
     agent = Agent(provider, config["model"], CODING_SYSTEM.format(root=cwd, rules=settings.rules_text()),
                   tool_set(config.get("tools", "read")), Context(root=cwd, policy=policy(settings, config)),
@@ -640,15 +917,18 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
     except providers.ProviderError as error:
         failed_at = time.time()
         log_path.write_text("\n".join(transcript + [f"ERROR {error}"]), encoding="utf-8")
+        partial_usage = combine_usage(turn_usages, keep_last=False) if turn_usages else None
         if error.rate_limited:
-            raise QuotaExhausted(str(error), reset_at=error.reset_at) from error
-        raise QuotaExhausted(str(error), cause="gateway", reset_at=_gateway_reset(route, failed_at)) from error
+            raise QuotaExhausted(str(error), reset_at=error.reset_at, usage=partial_usage) from error
+        raise QuotaExhausted(str(error), cause="gateway", reset_at=_gateway_reset(route, failed_at),
+                             usage=partial_usage) from error
     finally:
         seconds = round(time.time() - started, 1)
     log_path.write_text("\n".join(transcript + [f"[{result.stop} after {result.turns} turns]"]), encoding="utf-8")
     _gateway_reset(route)
     return CallResult(ok=result.stop == "done" and bool(result.text.strip()), text=result.text, role=role,
-                      model=config["model"], account=provider.name, seconds=seconds, log_path=log_path)
+                      model=config["model"], account=provider.name, seconds=seconds, log_path=log_path,
+                      usage=combine_usage(turn_usages, keep_last=True))
 
 
 # --- roles -------------------------------------------------------------------
@@ -660,7 +940,8 @@ def extract_json(text: str) -> str:
 
 def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = None, log_dir: Path | None = None,
              schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
-             add_dirs: list[Path] | None = None, _seen: tuple[str, ...] = ()) -> CallResult:
+             add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
+             _seen: tuple[str, ...] = ()) -> CallResult:
     """Run ``role``; when its engine is out of quota, its ``fallback`` takes over."""
     config = settings.role(role)
     allowed = settings.section("models").get("allowed")
@@ -672,26 +953,40 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
     cwd = Path(cwd or settings.root or Path.cwd())
     log_dir = Path(log_dir or settings.state_dir / "logs")
     try:
-        if config.get("engine", "codex") == "api":
+        engine = config.get("engine", "codex")
+        if engine == "api":
+            call_prompt = prompt
             if schema:
-                prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"
-                           + Path(schema).read_text(encoding="utf-8"))
-            result = run_api(settings, role, prompt, cwd=cwd, log_dir=log_dir)
-            if schema:
-                result.text = extract_json(result.text)
-            return result
-        if config.get("engine", "codex") == "claude":
-            if schema:
-                prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"
-                           + Path(schema).read_text(encoding="utf-8"))
-            result = run_claude(settings, role, prompt, cwd=cwd, log_dir=log_dir, timeout=timeout)
+                call_prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"
+                                + Path(schema).read_text(encoding="utf-8"))
+            result = run_api(settings, role, call_prompt, cwd=cwd, log_dir=log_dir)
             if schema:
                 result.text = extract_json(result.text)
             return result
+        if engine == "claude":
+            call_prompt = prompt
+            if schema:
+                call_prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"
+                                + Path(schema).read_text(encoding="utf-8"))
+            claude_kwargs: dict[str, Any] = {}
+            if on_child is not None:
+                claude_kwargs["on_child"] = on_child
+            result = run_claude(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, timeout=timeout, **claude_kwargs)
+            if schema:
+                result.text = extract_json(result.text)
+            return result
+        codex_kwargs: dict[str, Any] = {}
+        if on_child is not None:
+            codex_kwargs["on_child"] = on_child
         return run_codex(settings, role, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
-                         wait_for_quota=wait_for_quota and not fallback, add_dirs=add_dirs)
+                         wait_for_quota=wait_for_quota and not fallback, add_dirs=add_dirs, **codex_kwargs)
     except (BudgetExhausted, QuotaExhausted, FileNotFoundError) as exc:
         if not fallback or (isinstance(exc, BudgetExhausted) and not exc.fallback):
             raise
-        return run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
-                        wait_for_quota=wait_for_quota, add_dirs=add_dirs, _seen=(*_seen, role))
+        hop_usage = getattr(exc, "usage", None)
+        next_result = run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
+                               wait_for_quota=wait_for_quota, add_dirs=add_dirs, on_child=on_child,
+                               _seen=(*_seen, role))
+        if hop_usage is not None:
+            next_result.usage = combine_usage([hop_usage, next_result.usage], keep_last=True)
+        return next_result

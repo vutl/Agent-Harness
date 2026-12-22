@@ -20,7 +20,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -71,9 +71,9 @@ def is_protected(path: str, patterns: list[str]) -> bool:
 
 # --- worktrees ---------------------------------------------------------------
 
-def worktree_names(settings: Settings, run: str) -> tuple[Path, str]:
+def worktree_names(settings: Settings, run: str, *, branch: str | None = None) -> tuple[Path, str]:
     prefix = settings.section("git").get("branch_prefix", "harness/")
-    return settings.state_dir / "wt" / run, f"{prefix}{run}"
+    return settings.state_dir / "wt" / run, branch if branch is not None else f"{prefix}{run}"
 
 
 def path_occupied(path: Path) -> bool:
@@ -88,23 +88,26 @@ def _head_refs(cwd: Path, branch: str, format: str) -> list[str]:
     return git("for-each-ref", f"--format={format}", f"refs/heads/{branch}", cwd=cwd).splitlines()
 
 
-def check_worktree_names(settings: Settings, run: str) -> None:
-    worktree, branch = worktree_names(settings, run)
+def check_worktree_names(settings: Settings, run: str, *, branch: str | None = None) -> None:
+    worktree, target_branch = worktree_names(settings, run, branch=branch)
     if path_occupied(worktree):
         raise WorktreeCollision(f"worktree path already occupied: {worktree}")
-    if f"refs/heads/{branch}" in _head_refs(_root(settings), branch, "%(refname)"):
-        raise WorktreeCollision(f"worktree branch already occupied: {branch}")
+    if f"refs/heads/{target_branch}" in _head_refs(_root(settings), target_branch, "%(refname)"):
+        raise WorktreeCollision(f"worktree branch already occupied: {target_branch}")
 
 
-def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD") -> tuple[Path, str, str]:
-    """New branch ``<prefix><run>`` in ``state/wt/<run>``; links the configured runtime inputs."""
+def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD", *,
+                    branch: str | None = None) -> tuple[Path, str, str]:
+    """New branch ``branch`` (or ``<prefix><run>``) in ``state/wt/<run>``; links the configured runtime inputs."""
     root = _root(settings)
-    base = git("rev-parse", base_ref, cwd=root)
-    worktree, branch = worktree_names(settings, run)
+    base = git("rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}", cwd=root)
+    worktree, target_branch = worktree_names(settings, run, branch=branch)
+    if not target_branch:
+        raise GitError("branch name must not be empty")
     worktree.parent.mkdir(parents=True, exist_ok=True)
-    check_worktree_names(settings, run)
+    check_worktree_names(settings, run, branch=target_branch)
     try:
-        git("worktree", "add", "-q", "-b", branch, str(worktree), base, cwd=root)
+        git("worktree", "add", "-q", "-b", target_branch, str(worktree), base, cwd=root)
     except GitError as error:
         # An unrelated failure may leave a branch created by Git itself.
         # Confirm occupancy only when Git also reported a name conflict.
@@ -113,7 +116,7 @@ def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD") -> tup
         )):
             raise
         try:
-            check_worktree_names(settings, run)
+            check_worktree_names(settings, run, branch=target_branch)
         except WorktreeCollision as collision:
             raise collision from error
         except GitError:
@@ -124,7 +127,65 @@ def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD") -> tup
         if source.exists() and not target.exists() and not target.is_symlink():
             target.parent.mkdir(parents=True, exist_ok=True)
             target.symlink_to(source)
-    return worktree, base, branch
+    return worktree, base, target_branch
+
+
+def _worktree_entries(root: Path) -> list[dict[str, Any]]:
+    raw = git("worktree", "list", "--porcelain", "-z", cwd=root)
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    for token in raw.split("\0"):
+        if not token:
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        key, _, value = token.partition(" ")
+        if key == "worktree":
+            if current:
+                entries.append(current)
+            current = {"path": value, "prunable": False, "detached": False, "bare": False}
+        elif key in ("prunable", "detached", "bare"):
+            current[key] = True
+        elif key in ("branch", "HEAD"):
+            current[key] = value
+    if current:
+        entries.append(current)
+    return entries
+
+
+def validate_resume_worktree(settings: Settings, worktree: Path, expected_branch: str) -> Path:
+    """Verify ``worktree`` is a live linked worktree of this repo with HEAD on ``expected_branch``."""
+    root = _root(settings)
+    try:
+        resolved_wt = worktree.resolve(strict=True)
+        resolved_root = root.resolve(strict=True)
+    except OSError as exc:
+        raise GitError(f"resume worktree does not exist: {worktree}") from exc
+    if not resolved_wt.is_dir():
+        raise GitError(f"resume worktree is not a directory: {resolved_wt}")
+    if resolved_wt == resolved_root:
+        raise GitError(f"cannot resume in main checkout: {resolved_wt}")
+
+    entries = _worktree_entries(root)
+    match = next((entry for entry in entries if Path(entry["path"]).resolve() == resolved_wt), None)
+    if match is None:
+        raise GitError(f"worktree is not registered with repository {resolved_root}: {resolved_wt}")
+    if match.get("prunable") or match.get("bare"):
+        raise GitError(f"resume worktree is not a live linked worktree: {resolved_wt}")
+
+    root_common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root)).resolve()
+    wt_common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=resolved_wt)).resolve()
+    if wt_common != root_common:
+        raise GitError(f"worktree {resolved_wt} does not share git common dir with {resolved_root}")
+
+    expected_ref = f"refs/heads/{expected_branch}"
+    if match.get("detached") or match.get("branch") != expected_ref:
+        raise GitError(f"resume worktree {resolved_wt} is not on branch {expected_branch!r}")
+    actual_ref = git("symbolic-ref", "-q", "HEAD", cwd=resolved_wt, check=False)
+    if actual_ref != expected_ref:
+        raise GitError(f"resume worktree {resolved_wt} HEAD is {actual_ref or 'detached'!r}, expected {expected_ref!r}")
+    return resolved_wt
 
 
 def unsaved_work(settings: Settings, worktree: Path, branch: str | None = None) -> list[str]:
@@ -236,7 +297,38 @@ def stage_safely(settings: Settings, cwd: Path) -> StageResult:
     return result
 
 
-def commit_if_staged(cwd: Path, message: str) -> bool:
+def unsafe_staged(settings: Settings, cwd: Path) -> list[str]:
+    """Reasons currently staged index entries must not be committed."""
+    protect = settings.protect() + list(settings.section("worktree").get("link") or [])
+    max_bytes = int(float(settings.section("safety").get("max_file_mb", 5)) * 1024 * 1024)
+    raw = git_process("diff", "--cached", "--raw", "-z", "--no-renames", "HEAD", cwd=cwd, check=True).stdout
+    fields = raw.split("\0")
+    problems: list[str] = []
+    for index in range(0, len(fields) - 1, 2):
+        meta, path = fields[index], fields[index + 1]
+        if not meta.startswith(":"):
+            continue
+        _old_mode, new_mode, _old_sha, new_sha, status = meta[1:].split()
+        if status == "D":
+            continue
+        if new_mode == SYMLINK_MODE:
+            problems.append(f"{path}: stages a symlink")
+        elif new_mode == GITLINK_MODE:
+            problems.append(f"{path}: stages a submodule/gitlink")
+        elif new_mode.startswith("100") and new_sha != "0" * 40:
+            size = int(git("cat-file", "-s", new_sha, cwd=cwd))
+            if size > max_bytes:
+                problems.append(f"{path}: larger than {max_bytes // (1024 * 1024)} MB")
+        if is_protected(path, protect):
+            problems.append(f"{path}: protected path")
+    return problems
+
+
+def commit_if_staged(cwd: Path, message: str, settings: Settings | None = None) -> bool:
+    if settings is not None:
+        problems = unsafe_staged(settings, cwd)
+        if problems:
+            raise GitError("refusing to commit unsafe staged changes:\n  " + "\n  ".join(problems))
     if not git("diff", "--cached", "--name-only", cwd=cwd):
         return False
     git("commit", "--no-verify", "-q", "-m", message, cwd=cwd)
