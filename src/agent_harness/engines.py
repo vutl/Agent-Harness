@@ -274,24 +274,26 @@ def pick_account(settings: Settings, identity: dict[str, Any] | None = None) -> 
         independent = _exhausted_budgets(settings, identity or {}, [b for b in budgets if "route" not in b], now)
         routes = [budget for budget in budgets if "route" in budget]
         eligible, blocked = [], []
+        blocked_available = False
         # Inspect all routes even with a shared denial, so an overlapping budget
         # can veto fallback. No account is reserved until every limit is known.
         candidates = accounts(settings) if not independent or routes else []
         for account in candidates:
+            slot = state.get(account["name"], {})
             exhausted = _exhausted_budgets(settings, {**(identity or {}), "route": account["name"]}, routes, now)
             if exhausted:
                 blocked.extend(exhausted)
+                blocked_available |= slot.get("cooldown_until", 0) <= now
             elif not independent:
-                eligible.append(account)
-        if independent or (blocked and not eligible):
+                eligible.append((account, slot))
+        usable = [account for account, slot in eligible if slot.get("cooldown_until", 0) <= now]
+        if independent or (blocked and (not eligible or (blocked_available and not usable))):
             raise _budget_stop(independent + blocked, now)
         if not eligible:
             raise QuotaExhausted("no logged-in Codex account (run `codex login`, or set CODEX_HOME per [[accounts]])")
 
-        slots = [state.get(account["name"], {}) for account in eligible]
-        usable = [account for account, slot in zip(eligible, slots, strict=True)
-                  if slot.get("cooldown_until", 0) <= now]
         if not usable:
+            slots = [slot for _, slot in eligible]
             wake = min(slot["cooldown_until"] for slot in slots)
             resets = [reset for slot in slots if type(reset := slot.get("reset_at")) in (int, float)
                       and math.isfinite(reset)]

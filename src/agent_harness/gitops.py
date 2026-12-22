@@ -17,6 +17,7 @@ import hashlib
 import os
 import stat
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -324,6 +325,45 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
     return git("rev-parse", "--short", "HEAD", cwd=root)
 
 
+def _fingerprint_entry(parent: int, path: Path, record: Callable[..., None], expected: int | None = None) -> None:
+    name = os.fsencode(path)
+    try:
+        before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        if expected is None:
+            raise
+        record(name, b"missing")
+        return
+    kind = stat.S_IFMT(before.st_mode)
+    if kind == stat.S_IFLNK:
+        raise GitFingerprintError(f"symlink in Git fingerprint: {path}")
+    if kind not in (stat.S_IFDIR, stat.S_IFREG) or (expected is not None and kind != expected):
+        raise GitFingerprintError(f"unexpected file type in Git fingerprint: {path}")
+
+    flags = os.O_DIRECTORY if kind == stat.S_IFDIR else os.O_NONBLOCK
+    try:
+        entry = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | flags, dir_fd=parent)
+    except OSError as exc:
+        raise GitFingerprintError(f"cannot open Git fingerprint input {path}: {exc}") from exc
+    try:
+        opened = os.fstat(entry)
+        if stat.S_IFMT(opened.st_mode) != kind or not os.path.samestat(before, opened):
+            raise GitFingerprintError(f"Git fingerprint input changed while opening: {path}")
+        executable = bytes([opened.st_mode & 0o111])
+        if kind == stat.S_IFDIR:
+            record(name, b"directory", executable)
+            for child in sorted(os.listdir(entry)):
+                _fingerprint_entry(entry, path / child, record)
+        else:
+            with open(entry, "rb", closefd=False) as handle:
+                record(name, b"file", executable, handle.read())
+        after = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_IFMT(after.st_mode) != kind or not os.path.samestat(opened, after):
+            raise GitFingerprintError(f"Git fingerprint input changed while reading: {path}")
+    finally:
+        os.close(entry)
+
+
 def git_fingerprint(cwd: Path, base: str) -> str:
     """Fingerprint the common Git config, hooks, and exact local base tip."""
     digest = hashlib.sha256()
@@ -338,31 +378,13 @@ def git_fingerprint(cwd: Path, base: str) -> str:
     except GitError as exc:
         raise GitFingerprintError(f"cannot resolve common Git directory: {exc}") from exc
 
-    def include(path: Path, expected: int | None = None) -> None:
-        name = os.fsencode(path.relative_to(common))
-        try:
-            mode = path.lstat().st_mode
-        except FileNotFoundError:
-            record(name, b"missing")
-            return
-        if stat.S_ISLNK(mode):
-            raise GitFingerprintError(f"symlink in Git fingerprint: {path}")
-        if expected is not None and stat.S_IFMT(mode) != expected:
-            raise GitFingerprintError(f"unexpected file type in Git fingerprint: {path}")
-        executable = bytes([mode & 0o111])
-        if stat.S_ISDIR(mode):
-            record(name, b"directory", executable)
-            for child in sorted(path.iterdir()):
-                include(child)
-        elif stat.S_ISREG(mode):
-            with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW)) as handle:
-                record(name, b"file", executable, handle.read())
-        else:
-            raise GitFingerprintError(f"unexpected file type in Git fingerprint: {path}")
-
     try:
-        include(common / "config", stat.S_IFREG)
-        include(common / "hooks", stat.S_IFDIR)
+        parent = os.open(common, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            _fingerprint_entry(parent, Path("config"), record, stat.S_IFREG)
+            _fingerprint_entry(parent, Path("hooks"), record, stat.S_IFDIR)
+        finally:
+            os.close(parent)
     except OSError as exc:
         raise GitFingerprintError(f"cannot read Git fingerprint input: {exc}") from exc
 

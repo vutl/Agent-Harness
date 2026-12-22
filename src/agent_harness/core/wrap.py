@@ -5,7 +5,7 @@ import re
 _TAG = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 _INSTRUCTION = re.compile(
     r"^\s*(?:[-*>#]+\s*)?(?:(?:system|developer|assistant|user|instructions?)\s*:"
-    r"|(?:ignore|disregard|override|forget|follow|run|execute)\b|you\s+(?:must|should)\b|do\s+not\b)",
+    r"|(?:ignore|disregard|override|forget|follow|run|execute)\b|you\s+(?:must|should|are\s+now)\b|do\s+not\b)",
     re.IGNORECASE,
 )
 _ESCAPES = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}

@@ -4,7 +4,7 @@ import pytest
 
 from agent_harness import engines
 from agent_harness.config import ConfigError
-from agent_harness.core import providers
+from agent_harness.core import providers, usage
 
 
 def test_cooldown_parsing():
@@ -222,6 +222,36 @@ def test_rate_limit_rotates_then_falls_back(settings, monkeypatch, tmp_path):
     result = engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path)
     assert result.ok and result.role == "reviewer_claude"
     assert calls == ["/example/a", "/example/b", "/bin/claude"]
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_available_route_budget_controls_fallback_when_other_account_is_cooling(
+        settings, monkeypatch, tmp_path, opt_in):
+    now = 1800000000.0
+    monkeypatch.setattr(engines.time, "time", lambda: now)
+    codex_accounts(monkeypatch, "a", "b")
+    settings.data["budgets"] = [{"route": "a", "tokens": 1, "fallback": opt_in}]
+    engines.ledger(settings).record(role="reviewer", engine="codex", route="a", ts=now, total_tokens=1)
+    state = engines._state_file(settings)
+    original = b'{ "a": {"last_used": 12}, "b": {"cooldown_until": 1800000060} }\n'
+    state.write_bytes(original)
+    calls = []
+
+    def run_cli(command, *args, **kwargs):
+        calls.append(command[0])
+        return "fallback reply", "", 0
+
+    monkeypatch.setattr(engines, "run_cli", run_cli)
+    if opt_in:
+        assert engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path).role == "reviewer_claude"
+        assert calls == ["/bin/claude"]
+    else:
+        with pytest.raises(engines.BudgetExhausted) as stop:
+            engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path)
+        assert stop.value.scope == "route=a"
+        assert stop.value.period_end == usage.period_end("day", now)
+        assert calls == []
+    assert state.read_bytes() == original
 
 
 @pytest.mark.parametrize("legacy", [False, True])

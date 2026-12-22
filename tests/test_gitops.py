@@ -1,6 +1,7 @@
 import os
 import shlex
 import stat
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -59,19 +60,68 @@ def test_git_fingerprint_tracks_config_hooks_and_base(repo, settings):
 
 @pytest.mark.parametrize("relative", ["config", "hooks", "hooks/worker"])
 def test_git_fingerprint_rejects_symlink_at_baseline(repo, monkeypatch, relative):
-    lstat = Path.lstat
+    real_stat = os.stat
     simulated = repo / ".git" / relative
 
-    def linked(path):
-        if path == simulated:
+    def linked(path, *, dir_fd=None, follow_symlinks=True):
+        if dir_fd is not None and path == simulated.name and not follow_symlinks:
             return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
-        return lstat(path)
+        return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
 
     if relative == "hooks/worker":
         simulated.write_text("worker")
-    monkeypatch.setattr(Path, "lstat", linked)
+    monkeypatch.setattr(os, "stat", linked)
     with pytest.raises(gitops.GitFingerprintError, match="symlink"):
         gitops.git_fingerprint(repo, "main")
+
+
+@pytest.mark.parametrize("expected", [stat.S_IFREG, stat.S_IFDIR, None])
+def test_git_fingerprint_entry_rejects_existing_filesystem_symlink(expected):
+    candidates = (Path(sys.executable), Path("/tmp"), Path("/etc"), Path("/bin"), Path("/var"))
+    symlink = next((path for path in candidates if path.is_symlink()), None)
+    if symlink is None:
+        pytest.skip("no existing filesystem symlink available")
+    directory = os.open(symlink.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(gitops.GitFingerprintError, match="symlink"):
+            gitops._fingerprint_entry(directory, Path(symlink.name), lambda *fields: pytest.fail("hashed link"),
+                                      expected)
+    finally:
+        os.close(directory)
+
+
+@pytest.mark.parametrize("relative", ["hooks", "hooks/nested"])
+@pytest.mark.parametrize("replace_after_open", [False, True])
+def test_git_fingerprint_rejects_directory_replacement(repo, tmp_path, monkeypatch, relative, replace_after_open):
+    target = repo / ".git" / relative
+    target.mkdir(exist_ok=True)
+    (target / "worker").write_text("original hook")
+    target_stat = target.stat()
+    moved = tmp_path / "moved"
+    real_open, listdir = os.open, os.listdir
+
+    def replace_directory():
+        target.rename(moved)
+        target.write_text("replacement")
+
+    def race_open(path, flags, *args, dir_fd=None, **kwargs):
+        if not replace_after_open and dir_fd is not None and path == target.name:
+            assert flags & os.O_NOFOLLOW and flags & os.O_DIRECTORY
+            replace_directory()
+        return real_open(path, flags, *args, dir_fd=dir_fd, **kwargs)
+
+    def race_listdir(path):
+        if replace_after_open and isinstance(path, int) and os.path.samestat(os.fstat(path), target_stat):
+            replace_directory()
+            assert "worker" in listdir(path)
+        return listdir(path)
+
+    monkeypatch.setattr(os, "open", race_open)
+    monkeypatch.setattr(os, "listdir", race_listdir)
+    with pytest.raises(gitops.GitFingerprintError, match=target.name):
+        gitops.git_fingerprint(repo, "main")
+    assert target.read_text() == "replacement"
+    assert (moved / "worker").read_text() == "original hook"
 
 
 def test_worktree_add_reports_collision_after_preflight(repo, settings, monkeypatch):
