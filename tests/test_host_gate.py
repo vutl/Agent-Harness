@@ -133,8 +133,10 @@ def test_do_requests_approval_before_any_model_call(gated, monkeypatch, capsys):
     assert detail["command"] == gated.command and detail["run"] == "ask-first"
     assert detail["base"] == git(gated.repo, "rev-parse", "HEAD") and detail["root"] == str(gated.settings.root)
     assert detail["project"] == hostexec.project_id(gated.settings)
-    for text in (detail["root"], detail["project"], "ask-first", detail["base"], gated.command):
+    for text in (detail["root"], detail["project"], "ask-first", detail["base"]):
         assert text in detail["summary"]
+    # the whole command, as the display shows it (numbered, wrapped into 100-character rows on a long temp path)
+    assert hostexec.command_block(gated.command, "    ") in detail["summary"]
     assert f"host tests need approval: ah approve {approval['id']}" in capsys.readouterr().out
 
 
