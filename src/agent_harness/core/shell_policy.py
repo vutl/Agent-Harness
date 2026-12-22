@@ -139,7 +139,7 @@ def parse(command: str) -> Parsed:
 
 
 def secret_name(path: Path) -> bool:
-    name = path.name.lower()
+    name = path.name.casefold()  # not lower(): "ſecrets.json" and "kubeconﬁg" only fold to the plain names
     if name.endswith(SECRET_EXAMPLES):
         return False
     if name == ".env" or name.startswith(".env.") or name.endswith(".env"):

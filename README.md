@@ -116,8 +116,15 @@ ah goal resume <goal>                            # after a crash: reclaims an ex
   `max_tokens`. Token use is counted as uncached input + output + 0.1 x cached input where the CLI
   reports it; calls without usage are listed as `unmeasured`, so the token total is then a lower
   bound. A limit stops the goal in `needs_human` with status `budget:<limit>`.
-- `resume` discards in-flight attempts and re-runs them as attempt N+1 (finished and merged nodes
-  stay). Decomposing a goal into a graph with a model arrives in a later slice.
+- **Approving** means reading what `--dry-run` prints: every node's `task` and `done_when`, the
+  contract and the acceptance text. The hash covers the graph only, not the budget, the role-to-model
+  mapping, the test command, `protect` or the base sha: those come from your config. A node's `role`
+  must be listed in your `[supervisor] allowed_roles.<kind>` (default: `executor` and `coder` for
+  `code`), `inputs` and `verify` must stay empty, and a graph file with a duplicate key is refused.
+- `resume` merges a finished attempt again without new model calls, discards attempts that were still
+  running and re-runs them as attempt N+1 (merged nodes stay). An unexpected error parks the goal in
+  phase `halted`, which `resume` accepts. Decomposing a goal into a graph with a model arrives in a
+  later slice.
 
 ## Chat and API-key roles
 

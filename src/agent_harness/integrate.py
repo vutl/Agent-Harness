@@ -5,12 +5,18 @@ Per-node tests are only a pre-check; the merged state is what gets verified.
 For each finished coding node, under the integrator lock and the goal fence:
 
 1. start the merge uncommitted (``merge --no-ff --no-commit <attempt head sha>``);
-2. check what the child introduced (``fork..child``) and what the merge staged against the full
-   protected set; any hit aborts the merge like a failing test;
-3. run the tests on the merged tree and judge them against the goal baseline;
-4. only on ``passed`` (or ``not_configured``/``skipped``, recorded as a limitation) commit with
-   ``commit-tree``, advance the branch with a fenced ``update-ref <new> <expected-old>`` and write
-   ``verified_head``, the ``verified`` receipt and node ``done`` in one transaction.
+2. check what the child introduced (``fork..child``: the end-to-end diff and every single commit,
+   so a path added in one round and deleted in the next is still found) and what the merge staged
+   against the full protected set; any hit aborts the merge like a failing test;
+3. snapshot the staged tree and HEAD, run the tests on the merged tree and judge them against the
+   goal baseline; if the staged tree or HEAD changed while the tests ran, abort ("index changed
+   during tests");
+4. only on ``passed`` (or ``not_configured``/``skipped``, recorded as a limitation) commit exactly
+   the snapshot tree with ``commit-tree``, advance the branch with a fenced
+   ``update-ref <new> <expected-old>`` and write ``verified_head``, the ``verified`` receipt and node
+   ``done`` in one transaction.
+
+Untracked files that the tests leave behind are removed with ``git clean -fd`` (never ``-x``).
 
 Failure aborts the merge, never rewrites history, and creates at most one ``fix`` node per node.
 Recovery resets the worktree to ``verified_head`` and lets the merge run again: it never adopts an
@@ -88,35 +94,58 @@ def _merging(ctx: Context) -> bool:
 
 
 def _dirty(ctx: Context) -> list[str]:
+    """Tracked changes (staged or not). Untracked files are test artifacts: ``_restore`` cleans them."""
     links = {path.strip("/") for path in ctx.settings.section("worktree").get("link") or []}
-    return [path for _status, path in gitops.changed_paths(ctx.worktree)
+    return [path for _status, path in gitops.changed_paths(ctx.worktree, untracked=False)
             if not (path.strip("/") in links and (ctx.worktree / path).is_symlink())]
 
 
-def _abort(ctx: Context) -> None:
+def _clean(ctx: Context) -> None:
+    """Remove untracked, non-ignored files (``git clean -fd``, never ``-x``, keeping the link entries)."""
+    gitops.clean_untracked(ctx.settings, ctx.worktree)
+
+
+def _restore(ctx: Context, verified: str) -> None:
+    """Abort any merge, put the branch back on ``verified`` and leave the worktree clean.
+
+    The only reset in the design. A branch ref that is ahead of ``verified`` (an update-ref whose
+    database commit never happened, or a commit made behind our back) is moved back with a fenced
+    compare-and-swap ``update-ref``: only commits that were never verified are dropped, because
+    children branch only from ``verified_head``. Anything else (the branch is not based on
+    ``verified``, HEAD is detached) raises ``NeedsHuman``. Untracked files are removed with
+    ``clean -fd`` (never ``-x``).
+    """
+    if _git(ctx, "symbolic-ref", "-q", "HEAD", check=False) != ctx.ref:
+        raise NeedsHuman(f"integration worktree is not on {ctx.branch}")
     gitops.git_process("merge", "--abort", cwd=ctx.worktree)
-    if _merging(ctx) or _dirty(ctx):
-        raise NeedsHuman("could not abort the merge cleanly")
+    current = _git(ctx, "rev-parse", "--verify", "--end-of-options", ctx.ref)
+    if current != verified:
+        if not gitops.is_ancestor(ctx.worktree, verified, current):
+            raise NeedsHuman(f"{ctx.branch} is not based on the verified head")
+        with ctx.store.transaction(ctx.fence):
+            gitops.update_ref(ctx.worktree, ctx.ref, verified, current)
+    _git(ctx, "reset", "--hard", "-q", verified)
+    _clean(ctx)
+    if _merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified:
+        raise NeedsHuman("integration worktree is still dirty after reset")
 
 
 def recover(ctx: Context) -> bool:
     """Bring the worktree back to ``verified_head``; True when something had to be repaired.
 
-    The only reset in the design. It drops only commits that were never verified, because children
-    branch only from ``verified_head``. Raises ``NeedsHuman`` if the tree is still dirty afterwards
-    (it never runs ``clean``).
+    Also removes untracked test artifacts (not counted as a repair).
     """
     with integrator_lock(ctx.settings, ctx.goal):
         ctx.store.check(ctx.fence)
         verified = ctx.store.goal(ctx.goal)["verified_head"]
         if _git(ctx, "symbolic-ref", "-q", "HEAD", check=False) != ctx.ref:
             raise NeedsHuman(f"integration worktree is not on {ctx.branch}")
-        if not (_merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified):
+        broken = (_merging(ctx) or bool(_dirty(ctx)) or _git(ctx, "rev-parse", "HEAD") != verified
+                  or _git(ctx, "rev-parse", "--verify", "--end-of-options", ctx.ref) != verified)
+        if not broken:
+            _clean(ctx)
             return False
-        gitops.git_process("merge", "--abort", cwd=ctx.worktree)
-        _git(ctx, "reset", "--hard", "-q", verified)
-        if _merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified:
-            raise NeedsHuman("integration worktree is still dirty after reset")
+        _restore(ctx, verified)
         with ctx.store.transaction(ctx.fence) as tx:
             tx.emit("recovered", data={"verified_head": verified})
         return True
@@ -184,7 +213,7 @@ def _integration_failed(ctx: Context, node: dict[str, Any], attempt: dict[str, A
     if node["kind"] == "fix" or node.get("replaces"):
         return _halt_node(ctx, node, g.NEEDS_HUMAN, f"integration_failed:{node['id']}", reason)
     goal = ctx.store.goal(ctx.goal)
-    limit = budget.limits(ctx.settings)
+    limit = budget.goal_limits(ctx.settings, goal)
     exhausted = budget.exhausted(limit, goal["usage"], elapsed=ctx.store.clock() - goal["created"],
                                  nodes_total=len(ctx.store.nodes(ctx.goal)), adding_node=True)
     if exhausted:
@@ -225,7 +254,7 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     merge = gitops.git_process("merge", "--no-ff", "--no-commit", "--no-verify", child, cwd=ctx.worktree)
     if merge.returncode != 0:
         detail = (merge.stdout.strip() or merge.stderr.strip()).splitlines()
-        _abort(ctx)
+        _restore(ctx, verified)
         return _halt_node(ctx, node, g.NEEDS_HUMAN, f"conflict:{node_id}",
                           "merge conflict: " + (detail[0] if detail else "merge failed"))
     if not _merging(ctx):  # the child is already part of the verified head: nothing to merge
@@ -239,33 +268,42 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     fork = gitops.merge_base(ctx.worktree, verified, child)
     changed = _names(gitops.git("diff", "--name-only", "-z", "--no-renames", f"{fork}..{child}", cwd=ctx.worktree))
     staged = _names(gitops.git("diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", cwd=ctx.worktree))
-    problems = (gitops.unsafe_changes(settings, ctx.worktree, fork, child)
+    problems = (gitops.history_problems(settings, ctx.worktree, fork, child)
+                + gitops.unsafe_changes(settings, ctx.worktree, fork, child)
                 + gitops.unsafe_staged(settings, ctx.worktree)
                 + gitops.protected_violations(settings, changed + staged)
                 + [f"{path}: exists locally (untracked/ignored); a later merge would overwrite it"
                    for path in gitops.local_paths_at_risk(settings, child, fork)])
     problems = list(dict.fromkeys(problems))
     if problems:
-        _abort(ctx)
+        _restore(ctx, verified)
         return _integration_failed(ctx, node, attempt, "unsafe merge: " + "; ".join(problems[:10]))
 
+    # The tree that passes the safety checks is the tree that gets tested and the tree that gets
+    # committed: tests run arbitrary code in this worktree and could stage or move things.
+    tree = gitops.write_tree(ctx.worktree)
+    head = _git(ctx, "rev-parse", "HEAD")
     ctx.log_dir.mkdir(parents=True, exist_ok=True)
     log = ctx.log_dir / f"integrate.{node_id}.a{attempt['n']}.log"
     result: TestOutcome = run_tests_outcome(settings, ctx.worktree, log)
+    drift = _drift(ctx, tree, head)
+    if drift:
+        _restore(ctx, verified)
+        return _integration_failed(ctx, node, attempt, f"index changed during tests: {drift}")
+    _clean(ctx)
     output = log.read_text(encoding="utf-8") if log.exists() else ""
     baseline = set(goal["baseline"].get("failing") or [])
     outcome, summary, new_failures = judge_outcome(result.outcome, result.summary, output, baseline)
     if outcome == "blocked":
-        _abort(ctx)
+        _restore(ctx, verified)
         return _halt_blocked(ctx, node, summary)
     if outcome == "failed":
-        _abort(ctx)
+        _restore(ctx, verified)
         reason = f"tests fail on the merged tree: {summary}"
         if new_failures:
             reason += "; new failures: " + ", ".join(sorted(new_failures)[:20])
         return _integration_failed(ctx, node, attempt, reason)
 
-    tree = gitops.write_tree(ctx.worktree)
     new = gitops.commit_tree(ctx.worktree, tree, [verified, child],
                              f"Merge {attempt['branch']} into {ctx.branch}")
     with store.transaction(fence) as tx:
@@ -277,6 +315,18 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
             tx.emit("limitation", node_id, {"tests": outcome})
     gitops.git_process("merge", "--quit", cwd=ctx.worktree)
     return MergeResult("merged", sha=new)
+
+
+def _drift(ctx: Context, tree: str, head: str) -> str:
+    """Why the merge in progress is no longer the one that was checked ('' when it is unchanged)."""
+    if _git(ctx, "symbolic-ref", "-q", "HEAD", check=False) != ctx.ref or _git(ctx, "rev-parse", "HEAD") != head:
+        return "HEAD moved"
+    if not _merging(ctx):
+        return "the merge was aborted or committed"
+    written = gitops.git_process("write-tree", cwd=ctx.worktree)
+    if written.returncode != 0 or written.stdout.strip() != tree:
+        return "the staged tree differs from the checked tree"
+    return ""
 
 
 def _halt_blocked(ctx: Context, node: dict[str, Any], summary: str) -> MergeResult:
@@ -292,6 +342,7 @@ def final_verify(ctx: Context) -> tuple[str, str]:
     ctx.log_dir.mkdir(parents=True, exist_ok=True)
     log = ctx.log_dir / "final.tests.log"
     result = run_tests_outcome(ctx.settings, ctx.worktree, log)
+    _clean(ctx)
     output = log.read_text(encoding="utf-8") if log.exists() else ""
     outcome, summary, _new = judge_outcome(result.outcome, result.summary, output,
                                            set(goal["baseline"].get("failing") or []))
@@ -309,5 +360,6 @@ def goal_baseline(settings: Settings, worktree: Path, base_sha: str, log_dir: Pa
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / "baseline.tests.log"
     result = run_tests_outcome(settings, worktree, log)
+    gitops.clean_untracked(settings, worktree)
     failing = sorted(failing_tests(log.read_text(encoding="utf-8"))) if result.outcome == "failed" else []
     return {"base_sha": base_sha, "outcome": result.outcome, "failing": failing}

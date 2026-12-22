@@ -170,6 +170,9 @@ class TestRun(tuple):
         run.outcome = outcome
         return run
 
+    def __getnewargs__(self) -> tuple[bool, str, str]:  # copy, deepcopy and pickle rebuild it through __new__
+        return self[0], self[1], self.outcome
+
 
 def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestOutcome:
     command = tests_command(settings, override)
@@ -420,12 +423,16 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             tests_override: str | None = None, base_ref: str = "HEAD", branch: str | None = None,
             resume_worktree: Path | None = None,
             on_child: Callable[[int], None] | None = None, write_git: bool = True,
-            token_cap: int | None = None, baseline_ref: str | None = None) -> ExecOutcome:
+            token_cap: int | None = None, baseline_ref: str | None = None,
+            stop_on_blocked: bool = False) -> ExecOutcome:
     """Executor → tests → review rounds in a worktree.
 
     ``write_git=False`` withholds write access to ``.git`` (the caller commits). ``token_cap`` bounds
     the quota tokens of all calls: nothing is spawned once it is spent. ``baseline_ref`` samples the
-    failing-test baseline on that ref instead of on the worktree's base.
+    failing-test baseline on that ref instead of on the worktree's base. ``stop_on_blocked`` ends the
+    run with status ``blocked`` when the test command cannot be run at all (exit 126/127); without it
+    such a result is an ordinary failed test run, as it always was (``ah do``: a task may create the
+    very script the test command runs).
     """
     meta_path = run.dir / "run.json"
     existing_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
@@ -510,10 +517,13 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                 base_result = run_tests(settings, worktree, base_log, tests_override)
             base_passed, base_summary = base_result
             base_outcome = outcome_of(base_result)
+            if base_outcome == "blocked" and not stop_on_blocked:
+                base_outcome = "failed"
             run.meta(baseline_base=baseline_base, baseline_command=command, baseline_passed=base_passed,
                      baseline_outcome=base_outcome)
             if base_outcome == "blocked":
                 tests_status, tests_summary = "blocked", base_summary
+                run.meta(tests_status=tests_status, tests_summary=tests_summary)
                 run.log(f"tests on base: BLOCKED — {base_summary}; not running the executor")
                 return conclude("blocked")
             if not base_passed:
@@ -547,6 +557,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         test_result = run_tests(settings, worktree, test_log, tests_override)
         passed, summary = test_result
         outcome = outcome_of(test_result)
+        if outcome == "blocked" and not stop_on_blocked:
+            outcome = "failed"
         if outcome == "blocked":
             tests_status, tests_summary = "blocked", summary
             run.meta(tests_status=tests_status, tests_summary=summary)

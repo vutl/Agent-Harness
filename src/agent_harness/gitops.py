@@ -254,9 +254,13 @@ class StageResult:
     refused: list[tuple[str, str]] = field(default_factory=list)
 
 
-def changed_paths(cwd: Path) -> list[tuple[str, str]]:
-    """(status, path) for every change in the working tree, untracked files listed one by one."""
-    raw = git_process("status", "--porcelain=v1", "-z", "--untracked-files=all", cwd=cwd, check=True).stdout
+def changed_paths(cwd: Path, *, untracked: bool = True) -> list[tuple[str, str]]:
+    """(status, path) for every change in the working tree, untracked files listed one by one.
+
+    ``untracked=False`` lists tracked changes only (staged or not).
+    """
+    mode = "--untracked-files=all" if untracked else "--untracked-files=no"
+    raw = git_process("status", "--porcelain=v1", "-z", mode, cwd=cwd, check=True).stdout
     entries = raw.split("\0")
     result = []
     index = 0
@@ -374,6 +378,38 @@ def unsafe_changes(settings: Settings, cwd: Path, base: str, head: str = "HEAD")
     return problems
 
 
+def history_problems(settings: Settings, cwd: Path, base: str, head: str) -> list[str]:
+    """Problems in any single commit of ``base..head``, not only in their end-to-end diff.
+
+    A path committed in round 1 and deleted in round 2 stays in the history that a merge would
+    bring in, so every added or modified entry of every commit is checked: symlinks, gitlinks and
+    the full protected set (``protected_violations``). Merge commits are compared with each parent.
+    """
+    raw = git_process("log", "-z", "-m", "--raw", "--no-renames", "--no-ext-diff", "--format=",
+                      f"{base}..{head}", cwd=cwd, check=True).stdout
+    fields = raw.split("\0")
+    problems: list[str] = []
+    paths: list[str] = []
+    index = 0
+    while index < len(fields) - 1:
+        meta = fields[index].lstrip("\n")
+        index += 1
+        if not meta.startswith(":"):
+            continue
+        old_mode, new_mode, _old, _new, status = meta[1:].split()
+        path = fields[index]
+        index += 1
+        if status.startswith("D"):
+            continue
+        if new_mode == SYMLINK_MODE:
+            problems.append(f"{path}: commits a symlink")
+        elif new_mode == GITLINK_MODE and old_mode != GITLINK_MODE:
+            problems.append(f"{path}: adds a submodule/gitlink")
+        paths.append(path)
+    problems += protected_violations(settings, paths)
+    return [f"protected path in child history: {problem}" for problem in dict.fromkeys(problems)]
+
+
 def protected_violations(settings: Settings, paths: list[str]) -> list[str]:
     """Reasons paths (repo-relative, any case) touch the full protected set.
 
@@ -439,6 +475,20 @@ def merge_tree_commit(cwd: Path, first: str, second: str, message: str) -> str:
     if len(tree) not in (40, 64) or any(char not in "0123456789abcdef" for char in tree):
         raise GitError(f"cannot merge trees: unexpected output {completed.stdout[:80]!r}")
     return commit_tree(cwd, tree, [first, second], message)
+
+
+def clean_untracked(settings: Settings, cwd: Path) -> None:
+    """Remove untracked, non-ignored files and directories (``git clean -fd``).
+
+    Never ``-x``: ignored files stay. Every ``[worktree] link`` entry is excluded so the runtime
+    links are kept, and ``clean`` does not follow symlinks, so a link target is never touched.
+    """
+    args = ["clean", "-fdq"]
+    for entry in settings.section("worktree").get("link") or []:
+        entry = str(entry).strip("/")
+        if entry:
+            args += ["-e", "/" + entry]
+    git(*args, cwd=cwd)
 
 
 def merge_base(cwd: Path, first: str, second: str) -> str:

@@ -693,7 +693,8 @@ def test_execute_blocked_returns_immediately(settings, monkeypatch):
     settings.data["tests"] = {"command": "exit 127", "baseline": False}
     calls = exec_roles(monkeypatch)
     run = pipeline.Run.new(settings, "blocked-round")
-    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=3)
+    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=3,
+                               stop_on_blocked=True)
     assert outcome.status == "blocked" and outcome.tests_status == "blocked" and outcome.rounds == 1
     assert [role for role, _ in calls] == ["executor"]  # no reviewer, no further rounds
     meta = json.loads((run.dir / "run.json").read_text())
@@ -705,10 +706,43 @@ def test_execute_blocked_baseline_returns_before_executor(settings, monkeypatch)
     settings.data["tests"] = {"command": "exit 127"}
     calls = exec_roles(monkeypatch)
     run = pipeline.Run.new(settings, "blocked-base")
-    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=3)
+    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=3,
+                               stop_on_blocked=True)
     assert calls == [] and outcome.status == "blocked" and outcome.executor_calls == 0
     meta = json.loads((run.dir / "run.json").read_text())
     assert meta["status"] == "blocked" and meta["baseline_outcome"] == "blocked"
+    assert meta["tests_status"] == "blocked" and meta["tests_summary"] == "exit code 127"  # written like a round's
+
+
+def bootstrap_script(cwd, _n):
+    script = cwd / "run_tests.sh"
+    script.write_text("#!/bin/sh\necho '1 passed'\n")
+    script.chmod(0o755)
+
+
+def test_blocked_only_stops_execute_when_asked(settings, monkeypatch):
+    """A task may create the very script the test command runs: ``ah do`` must not stop on exit 127."""
+    from agent_harness.backends import get_backend
+
+    settings.data["tests"] = {"command": "./run_tests.sh"}  # missing at the base: exit 127
+    calls = exec_roles(monkeypatch, write=bootstrap_script)
+    _run, status = pipeline.pipeline(settings, "add a test runner", plan_text="create run_tests.sh",
+                                     run_id="boot-do", max_rounds=1)
+    assert status == "ready" and [role for role, _ in calls].count("executor") == 1
+    calls.clear()
+    node = {"role": "executor", "spec": {"task": "add a test runner"}, "params": {"write_set": ["run_tests.sh"]}}
+    outcome = get_backend("coding").run(settings, node, run=pipeline.Run.new(settings, "boot-node"), plan="p",
+                                        max_rounds=1, base_ref="HEAD")
+    assert outcome.status == "blocked" and outcome.tests_status == "blocked" and calls == []
+
+
+def test_test_run_survives_copy_and_pickle():
+    import copy
+    import pickle
+
+    result = pipeline.TestRun(False, "1 failed", "failed")
+    for clone in (copy.copy(result), copy.deepcopy(result), pickle.loads(pickle.dumps(result))):
+        assert clone == (False, "1 failed") and clone.outcome == "failed" and type(clone) is pipeline.TestRun
 
 
 def test_execute_baseline_ref_samples_given_ref(repo, settings, monkeypatch):

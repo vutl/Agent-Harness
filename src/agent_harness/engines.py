@@ -79,9 +79,10 @@ class QuotaExhausted(RuntimeError):
 
 
 class BudgetExhausted(RuntimeError):
-    def __init__(self, scope: str, period_end: float, *, fallback: bool = False, detail: str | None = None):
+    def __init__(self, scope: str, period_end: float, *, fallback: bool = False, detail: str | None = None,
+                 usage: dict[str, int | None] | None = None):
         super().__init__(f"budget reached: {detail or scope}")
-        self.scope, self.period_end, self.fallback = scope, period_end, fallback
+        self.scope, self.period_end, self.fallback, self.usage = scope, period_end, fallback, usage
 
 
 def _budget_stop(budgets: list[dict[str, Any]], now: float) -> BudgetExhausted:
@@ -1012,7 +1013,15 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
         if not fallback or (isinstance(exc, BudgetExhausted) and not exc.fallback):
             raise
         hop_usage = getattr(exc, "usage", None)
-        hop_kwargs: dict[str, Any] = {"max_tokens": max_tokens} if max_tokens is not None else {}
+        hop_kwargs: dict[str, Any] = {}
+        if max_tokens is not None:
+            # What the failed hop already spent counts against the cap: the fallback gets the rest.
+            left = max_tokens - ((quota_tokens(hop_usage) or 0) if hop_usage else 0)
+            if left <= 0:
+                return CallResult(ok=False, text=str(exc), role=role, model=str(config.get("model", "")),
+                                  account=None, seconds=0.0, log_path=None,
+                                  usage=hop_usage if hop_usage is not None else empty_usage(), capped=True)
+            hop_kwargs["max_tokens"] = left
         next_result = run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
                                wait_for_quota=wait_for_quota, add_dirs=add_dirs, on_child=on_child,
                                _seen=(*_seen, role), **hop_kwargs)

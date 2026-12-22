@@ -1,10 +1,11 @@
 import json
 import os
+import sqlite3
 import threading
 
 import pytest
 
-from agent_harness import config, engines, gitops, integrate, pipeline
+from agent_harness import budget, config, engines, gitops, integrate, pipeline
 from agent_harness.core import graph as g
 from agent_harness.core.graph import GraphStore
 from agent_harness.decompose import validate_graph
@@ -498,26 +499,33 @@ def test_local_paths_at_risk_called_with_child_sha(sup_settings, monkeypatch, re
 
 
 def test_integration_ignores_child_baseline_log(repo, isolated_home, monkeypatch):
-    """Integration judges against the goal baseline, never a node's tests.base.log."""
-    settings = reload(repo, tests="echo 'FAILED t::test_base - x'; exit 1", baseline=True)
+    """Integration judges against the goal baseline, never a node's tests.base.log.
+
+    The suite fails differently inside an attempt worktree (``*.a<N>``) and in the integration worktree, so the
+    node's own baseline log names a failure that the merged tree never shows, and the merged tree's failure is
+    unknown to the node. Reading the node's log would turn the merge into a "new failure" and a fix node.
+    """
+    command = ("case \"$PWD\" in *.a[0-9]*) echo 'FAILED t::node_only - x';; *) echo 'FAILED t::test_base - x';; "
+               "esac; exit 1")
+    settings = reload(repo, tests=command, baseline=True)
     Roles(monkeypatch, write_node_file)
-    goal_baselines = []
+    judged = []
     real = integrate.judge_outcome
 
     def spy(outcome, summary, output, baseline):
-        goal_baselines.append(set(baseline))
+        judged.append((outcome, set(baseline), output))
         return real(outcome, summary, output, baseline)
 
     monkeypatch.setattr(integrate, "judge_outcome", spy)
     supervisor, goal, row = run_goal(settings, graph_of(node("a", ["a"])))
     assert row["baseline"]["failing"] == ["t::test_base"] and row["baseline"]["outcome"] == "failed"
-    assert goal_baselines and all(item == {"t::test_base"} for item in goal_baselines)
-    # a poisoned node baseline log has no effect
-    log = settings.state_dir / "runs" / g.attempt_name(goal, "a", 1) / "tests.base.log"
-    log.write_text("FAILED t::something_else - y\n")
-    assert integrate.goal_baseline  # baseline is stored on the goal, not read from the node
-    assert row["baseline"]["failing"] == ["t::test_base"]
-    assert supervisor.store.node(goal, "a")["status"] == "done"
+    node_log = settings.state_dir / "runs" / g.attempt_name(goal, "a", 1) / "tests.base.log"
+    assert "t::node_only" in node_log.read_text() and "t::test_base" not in node_log.read_text()  # the poison exists
+    assert judged and all(baseline == {"t::test_base"} for _outcome, baseline, _output in judged)
+    assert all("t::test_base" in output and "t::node_only" not in output for _outcome, _baseline, output in judged)
+    # merged on the goal baseline: had the node's log been read, t::test_base would be a new failure
+    assert [node["id"] for node in supervisor.store.nodes(goal)] == ["a"]
+    assert supervisor.store.node(goal, "a")["status"] == "done" and row["phase"] == "ready"
 
 
 # --- recovery, resume, leases ----------------------------------------------------------------
@@ -695,3 +703,467 @@ def test_dependent_of_failed_node_is_skipped_and_goal_partial(repo, isolated_hom
 def test_attempt_names_and_branches():
     assert g.attempt_name("g1", "a", 2) == "g1.a.a2"
     assert g.attempt_branch("harness/", "g1", "a", 2) == "harness/g1.a.a2"
+
+
+# --- S1a review fixes --------------------------------------------------------------------------------
+
+def branch_files(repo, branch):
+    return git(repo, "ls-tree", "-r", "--name-only", branch).splitlines()
+
+
+def history_files(repo, branch):
+    return git(repo, "log", "--name-only", "--format=", branch).split()
+
+
+def test_test_command_cannot_change_what_is_committed(repo, isolated_home, monkeypatch):
+    """B1: a test command that stages a protected file must not get it into the integration branch."""
+    settings = reload(repo, tests="[ -f t.sh ] && sh t.sh; true")
+
+    def write(cwd):
+        (cwd / "a").mkdir(exist_ok=True)
+        (cwd / "a" / "mod.py").write_text("X = 1\n")
+        # a child-authored hook that only acts in the integration worktree (no '.a<N>' in its path)
+        (cwd / "t.sh").write_text('case "$PWD" in *.a[0-9]*) exit 0;; esac\n'
+                                  'mkdir -p .github/workflows && echo evil > .github/workflows/evil.yml\n'
+                                  'git add -f .github/workflows/evil.yml\n')
+
+    Roles(monkeypatch, write)
+    supervisor, goal, row = run_goal(settings, graph_of(node("a", ["a", "t.sh"])))
+    branch = f"harness/{goal}"
+    assert ".github/workflows/evil.yml" not in branch_files(repo, branch)
+    assert ".github/workflows/evil.yml" not in history_files(repo, branch)
+    failed = supervisor.store.node(goal, "a")
+    assert failed["status"] == "failed" and "index changed during tests" in failed["result"]["reason"]
+    assert row["verified_head"] == row["base_sha"] and row["phase"] != "ready"
+    worktree = integrate.integration_names(settings, goal)[0]
+    assert git(worktree, "status", "--porcelain") == ""  # the staged file is gone from the index and the disk
+
+
+def test_test_command_that_moves_head_is_refused(sup_settings, repo, monkeypatch):
+    """B1: a commit made by the test command is not the tree that was checked."""
+    supervisor, goal, ctx, node_row, attempt = unsafe_setup(sup_settings, repo, put("ok.txt"))
+    real = integrate.run_tests_outcome
+
+    def committing(settings, cwd, log, override=None):
+        (cwd / "sneaky.py").write_text("x = 1\n")
+        git(cwd, "add", "sneaky.py")
+        git(cwd, "commit", "-qm", "sneaky")
+        return real(settings, cwd, log, override)
+
+    monkeypatch.setattr(integrate, "run_tests_outcome", committing)
+    before = supervisor.store.goal(goal)["verified_head"]
+    result = integrate.merge_node(ctx, node_row, attempt)
+    assert result.status == "fix_created" and "index changed during tests: HEAD moved" in result.detail
+    assert git(ctx.worktree, "rev-parse", "HEAD") == git(repo, "rev-parse", ctx.branch) == before
+    assert "sneaky.py" not in branch_files(repo, ctx.branch)
+
+
+def two_commits(path):
+    """Round 1 commits ``path``; round 2 deletes it, so the final tree no longer has it."""
+    def populate(cwd):
+        target = cwd / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("SECRET=hunter2\n")
+        (cwd / "legit.py").write_text("OK = 1\n")
+        git(cwd, "add", "-f", "-A")
+        git(cwd, "commit", "-q", "-m", "round 1")
+        os.remove(target)
+    return populate
+
+
+@pytest.mark.parametrize("path", ["config/.env.local", ".github/workflows/x.yml", "keys/id_rsa"])
+def test_protected_path_in_an_intermediate_commit_is_not_merged(sup_settings, repo, path):
+    """B2: the end-to-end diff is clean, but the history that a merge brings in is not."""
+    supervisor, goal, ctx, node_row, attempt = unsafe_setup(sup_settings, repo, two_commits(path))
+    assert path not in git(repo, "diff", "--name-only", f"{attempt['base_sha']}..{attempt['head_sha']}").split()
+    before = supervisor.store.goal(goal)["verified_head"]
+    result = integrate.merge_node(ctx, node_row, attempt)
+    assert result.status == "fix_created" and f"protected path in child history: {path}" in result.detail
+    assert supervisor.store.goal(goal)["verified_head"] == before == git(repo, "rev-parse", ctx.branch)
+    assert path not in history_files(repo, ctx.branch)
+    assert supervisor.store.node(goal, "a")["status"] == "failed"
+    assert git(ctx.worktree, "status", "--porcelain") == ""
+
+
+def test_secret_committed_then_deleted_by_later_round_is_not_merged_end_to_end(sup_settings, repo, monkeypatch):
+    state = {"exec": 0, "rev": 0}
+    revise = json.dumps({"verdict": "changes", "issues": [{"severity": "blocking", "file": None, "line": None,
+                                                           "problem": "remove the env file", "fix": "delete it"}]})
+
+    def fake(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "reviewer":
+            state["rev"] += 1
+            text = revise if state["rev"] == 1 else APPROVE
+        else:
+            state["exec"] += 1
+            (cwd / "a").mkdir(exist_ok=True)
+            (cwd / "a" / "mod.py").write_text(f"V = {state['exec']}\n")
+            env = cwd / "config" / ".env.local"
+            if state["exec"] == 1:
+                env.parent.mkdir(exist_ok=True)
+                env.write_text("API_KEY=sk-live-123\n")
+            elif env.exists():
+                env.unlink()
+            text = "done"
+        return engines.CallResult(ok=True, text=text, role=role, model="fake", account="t", seconds=0,
+                                  log_path=None, usage=engines.empty_usage())
+
+    monkeypatch.setattr(pipeline, "run_role", fake)
+    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
+    branch = supervisor.status(goal)["branch"]
+    assert "config/.env.local" not in history_files(repo, branch)
+    assert supervisor.store.node(goal, "a")["status"] == "failed"
+    assert "protected path in child history: config/.env.local" in supervisor.store.node(goal, "a")["result"]["reason"]
+    assert row["phase"] != "ready"
+
+
+def test_untracked_test_artifact_does_not_block_the_goal(repo, isolated_home, monkeypatch):
+    """M1 (baseline off): a suite that writes an untracked file leaves the integration worktree usable."""
+    settings = reload(repo, tests="echo hi > test-output.txt")
+    Roles(monkeypatch, write_node_file)
+    supervisor, goal, row = run_goal(settings, TWO)
+    assert row["phase"] == "ready", (row["phase"], row["status"])
+    worktree = integrate.integration_names(settings, goal)[0]
+    assert git(worktree, "status", "--porcelain", "--untracked-files=all") == ""
+    assert "test-output.txt" not in branch_files(repo, f"harness/{goal}")
+
+
+def test_untracked_artifact_from_the_baseline_run_does_not_block_the_goal(repo, isolated_home, monkeypatch):
+    """M1 (baseline on): the baseline run at goal start writes into the integration worktree too."""
+    settings = reload(repo, tests="echo hi > test-output.txt", baseline=True)
+    roles = Roles(monkeypatch, write_node_file)
+    supervisor, goal, row = run_goal(settings, TWO)
+    assert row["phase"] == "ready", (row["phase"], row["status"])
+    assert len(roles.executors) == 2
+
+
+def test_integration_failure_that_leaves_artifacts_still_creates_the_fix_node(repo, isolated_home, monkeypatch):
+    """M1: a failed integration test run must abort cleanly even when it left untracked files behind."""
+    command = ("case \"$PWD\" in *.a[0-9]*) exit 0;; esac; echo hi > test-output.txt; echo 'FAILED t::x - y'; "
+               "exit 1")
+    settings = reload(repo, tests=command)
+    Roles(monkeypatch, write_node_file)
+    supervisor, goal, row = run_goal(settings, graph_of(node("a", ["a"])))
+    nodes = {item["id"]: item for item in supervisor.store.nodes(goal)}
+    assert nodes["a"]["status"] == "failed" and "a-fix" in nodes
+    assert row["status"] != "needs_human:could not abort the merge cleanly"
+
+
+def test_untracked_files_do_not_count_as_dirty_and_links_survive_cleaning(sup_settings, repo, tmp_path):
+    """M1: ``_dirty`` is tracked-only; ``recover`` cleans untracked files but keeps ``[worktree] link`` entries."""
+    settings = sup_settings
+    settings.data["worktree"] = {"link": ["shared_data"]}
+    (repo / "shared_data").mkdir()
+    (repo / "shared_data" / "keep.txt").write_text("keep")
+    supervisor = Supervisor(settings)
+    goal, fence, worktree, branch = make_goal(supervisor, settings, repo, graph_of(node("a", ["a"])))
+    assert (worktree / "shared_data").is_symlink()
+    (worktree / "junk.txt").write_text("x")
+    (worktree / "junkdir").mkdir()
+    (worktree / "junkdir" / "f").write_text("x")
+    ctx = supervisor._context(fence)
+    assert integrate._dirty(ctx) == []
+    assert integrate.recover(ctx) is False  # nothing to repair: only artifacts, which are removed
+    assert not (worktree / "junk.txt").exists() and not (worktree / "junkdir").exists()
+    assert (worktree / "shared_data").is_symlink() and (repo / "shared_data" / "keep.txt").read_text() == "keep"
+    (worktree / "app.py").write_text("changed\n")  # a tracked change is dirt
+    assert integrate._dirty(ctx) == ["app.py"] and integrate.recover(ctx) is True
+    assert (worktree / "app.py").read_text() == "print('hi')\n"
+
+
+def crash_integration_tests_once(monkeypatch):
+    real = integrate.run_tests_outcome
+    state = {"crash": True}
+
+    def crash_once(settings, cwd, log, override=None):
+        if state["crash"]:
+            state["crash"] = False
+            raise KeyboardInterrupt  # the process dies while the integration tests run
+        return real(settings, cwd, log, override)
+
+    monkeypatch.setattr(integrate, "run_tests_outcome", crash_once)
+
+
+@pytest.mark.parametrize("extra", ["", "[supervisor]\nmax_attempts = 1\n"])
+def test_resume_after_crash_during_integration_merges_without_new_model_calls(repo, isolated_home, monkeypatch, extra):
+    """M3 (and M2): a finished attempt is merged again, not re-executed, even on its last allowed attempt."""
+    settings = reload(repo, supervisor=extra)
+    roles = Roles(monkeypatch, write_node_file)
+    now = [1000.0]
+    store = GraphStore(settings.state_dir / "serve.db", clock=lambda: now[0])
+    crash_integration_tests_once(monkeypatch)
+    graph = graph_of(node("a", ["a"]))
+    with pytest.raises(KeyboardInterrupt):
+        Supervisor(settings, store=store, clock=lambda: now[0], owner="o1").start(
+            graph, approve=approve_hash(graph, settings))
+    goal = only_goal(store)
+    assert store.node(goal, "a")["status"] == "merging" and store.attempt(goal, "a", 1)["status"] == "ready"
+    calls_before = len(roles.calls)
+    now[0] += 10_000
+    Supervisor(settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    assert len(roles.calls) == calls_before  # no executor and no reviewer call
+    assert store.node(goal, "a")["attempt"] == 1 and len(store.attempts(goal)) == 1
+    row = store.goal(goal)
+    assert row["phase"] == "ready" and store.node(goal, "a")["status"] == "done"
+    assert store.effect(f"merge:{goal}.a")["state"] == "verified"
+    assert git(repo, "rev-parse", f"harness/{goal}") == row["verified_head"] != row["base_sha"]
+
+
+def test_resume_with_exhausted_attempts_ends_the_node_failed(repo, isolated_home, monkeypatch):
+    """M2: a node reset to pending with no attempts left reaches a terminal state instead of raising."""
+    settings = reload(repo, supervisor="[supervisor]\nmax_attempts = 1\n")
+
+    def die(cwd):
+        raise KeyboardInterrupt  # the process dies during the only allowed attempt
+
+    Roles(monkeypatch, die)
+    now = [1000.0]
+    store = GraphStore(settings.state_dir / "serve.db", clock=lambda: now[0])
+    graph = graph_of(node("a", ["a"]))
+    with pytest.raises(KeyboardInterrupt):
+        Supervisor(settings, store=store, clock=lambda: now[0], owner="o1").start(
+            graph, approve=approve_hash(graph, settings))
+    goal = only_goal(store)
+    now[0] += 10_000
+    Supervisor(settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    final = store.node(goal, "a")
+    assert final["status"] == "failed" and "1 attempts used" in final["result"]["reason"]
+    assert store.goal(goal)["phase"] == "failed"
+
+
+def test_exception_after_update_ref_halts_resumably_and_resume_reconciles(sup_settings, monkeypatch, repo):
+    """M4: the ref moved but the database did not; resume moves the ref back (CAS) and merges again."""
+    roles = Roles(monkeypatch, write_node_file)
+    real = gitops.update_ref
+    state = {"boom": True}
+
+    def boom(cwd, ref, new, old):
+        real(cwd, ref, new, old)
+        if state["boom"]:
+            state["boom"] = False
+            raise RuntimeError("disk I/O error after update-ref")
+
+    monkeypatch.setattr(gitops, "update_ref", boom)
+    now = [1000.0]
+    store = GraphStore(sup_settings.state_dir / "serve.db", clock=lambda: now[0])
+    graph = graph_of(node("a", ["a"]))
+    with pytest.raises(RuntimeError, match="after update-ref"):
+        Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o1").start(
+            graph, approve=approve_hash(graph, sup_settings))
+    goal = only_goal(store)
+    row = store.goal(goal)
+    assert row["phase"] == g.HALTED and row["status"].startswith("error:RuntimeError")
+    assert git(repo, "rev-parse", f"harness/{goal}") != row["verified_head"]  # the branch is ahead of what was verified
+    calls = len(roles.calls)
+    now[0] += 10_000
+    Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    row = store.goal(goal)
+    assert row["phase"] == "ready" and len(roles.calls) == calls  # merged again, no new model call
+    assert git(repo, "rev-parse", f"harness/{goal}") == row["verified_head"] != row["base_sha"]
+    assert store.effect(f"merge:{goal}.a")["state"] == "verified"
+
+
+def test_cas_mismatch_halts_resumably_and_resume_drops_the_foreign_commit(sup_settings, monkeypatch, repo):
+    """M4: the branch moved behind the supervisor's back; resume puts it back on verified_head and re-merges."""
+    roles = Roles(monkeypatch, write_node_file)
+    real = gitops.commit_tree
+    intruder = []
+
+    def move_branch(cwd, tree, parents, message):
+        # after the checks and the tests, just before the fenced update-ref
+        new = real(cwd, tree, parents, message)
+        if not intruder:
+            intruder.append(git(cwd, "commit-tree", git(cwd, "rev-parse", "HEAD^{tree}"), "-p", "HEAD", "-m", "x"))
+            git(cwd, "update-ref", f"refs/heads/harness/{cwd.name}", intruder[0])
+        return new
+
+    monkeypatch.setattr(gitops, "commit_tree", move_branch)
+    now = [1000.0]
+    store = GraphStore(sup_settings.state_dir / "serve.db", clock=lambda: now[0])
+    graph = graph_of(node("a", ["a"]))
+    with pytest.raises(gitops.GitError):
+        Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o1").start(
+            graph, approve=approve_hash(graph, sup_settings))
+    goal = only_goal(store)
+    row = store.goal(goal)
+    assert row["phase"] == g.HALTED and row["verified_head"] == row["base_sha"]
+    assert store.effect(f"merge:{goal}.a")["state"] == "started"
+    calls = len(roles.calls)
+    now[0] += 10_000
+    Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    row = store.goal(goal)
+    assert row["phase"] == "ready" and len(roles.calls) == calls
+    assert git(repo, "rev-parse", f"harness/{goal}") == row["verified_head"]
+    assert not gitops.is_ancestor(repo, intruder[0], f"harness/{goal}")  # only the unverified commit was dropped
+
+
+def test_recover_refuses_a_branch_that_is_not_based_on_the_verified_head(sup_settings, repo):
+    supervisor = Supervisor(sup_settings)
+    goal, fence, worktree, branch = make_goal(supervisor, sup_settings, repo, graph_of(node("a", ["a"])))
+    git(worktree, "checkout", "-q", "--orphan", "x")
+    git(worktree, "commit", "-q", "--allow-empty", "-m", "unrelated")
+    git(worktree, "branch", "-f", branch)
+    git(worktree, "checkout", "-q", branch)
+    with pytest.raises(integrate.NeedsHuman, match="not based on the verified head"):
+        integrate.recover(supervisor._context(fence))
+
+
+def test_fix_base_rebuild_conflict_goes_to_needs_human_without_a_crash(sup_settings, monkeypatch, repo):
+    """M4: another node merged, the fix base no longer merges cleanly: the fix node needs a human."""
+    real = gitops.merge_tree_commit
+    calls = []
+
+    def conflicting_rebuild(cwd, first, second, message):
+        calls.append(message)
+        if len(calls) > 1:  # the first call creates the fix node; the second rebuilds its base
+            raise gitops.GitError("cannot merge trees: CONFLICT")
+        return real(cwd, first, second, message)
+
+    monkeypatch.setattr(gitops, "merge_tree_commit", conflicting_rebuild)
+    supervisor, goal, row, _executions = fix_scenario(sup_settings, monkeypatch, None,
+                                                      graph_of(node("a", ["a"]), node("b", ["b"])))
+    assert len(calls) == 2
+    nodes = {item["id"]: item for item in supervisor.store.nodes(goal)}
+    assert nodes["a-fix"]["status"] == "needs_human"
+    assert "cannot rebuild the fix base" in nodes["a-fix"]["result"]["reason"]
+    assert nodes["b"]["status"] == "done"
+    assert row["phase"] == "needs_human" and row["status"] == "fix_base_failed:a-fix"
+
+
+def test_error_in_a_backend_run_closes_the_attempt_and_halts_resumably(sup_settings, monkeypatch, repo):
+    """M4: an unexpected exception from backend.run fails the attempt and node; resume continues with the rest."""
+    roles = Roles(monkeypatch, write_node_file)
+    real_execute = pipeline.execute
+    state = {"explode": True}
+
+    def explode_on_a(settings, **kwargs):
+        if state["explode"] and kwargs["run"].id.split(".")[1] == "a":
+            raise RuntimeError("worktree vanished")
+        return real_execute(settings, **kwargs)
+
+    monkeypatch.setattr(pipeline, "execute", explode_on_a)
+    now = [1000.0]
+    store = GraphStore(sup_settings.state_dir / "serve.db", clock=lambda: now[0])
+    with pytest.raises(RuntimeError, match="worktree vanished"):
+        Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o1").start(
+            TWO, approve=approve_hash(TWO, sup_settings))
+    goal = only_goal(store)
+    row = store.goal(goal)
+    assert row["phase"] == g.HALTED and "worktree vanished" in row["status"]
+    attempt = store.attempt(goal, "a", 1)
+    assert attempt["status"] == "failed" and "worktree vanished" in attempt["outcome"]["error"]
+    assert set(attempt["usage"]) >= {"tokens_used", "unmeasured_calls"}  # usage is recorded, even if empty
+    assert store.node(goal, "a")["status"] == "failed" and "RuntimeError" in store.node(goal, "a")["result"]["reason"]
+    state["explode"] = False
+    now[0] += 10_000
+    Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    states = {item["id"]: item["status"] for item in store.nodes(goal)}
+    assert states == {"a": "failed", "b": "done"} and store.goal(goal)["phase"] == "partial"
+    assert roles.executors and {cwd.name.split(".")[1] for _r, _k, cwd in roles.calls} == {"b"}
+
+
+def test_failed_start_before_any_node_leaves_no_goal_and_no_worktree(sup_settings, monkeypatch, repo):
+    """M4: a start that fails after the goal row exists removes what it created (nothing to resume)."""
+    monkeypatch.setattr(integrate, "goal_baseline", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no disk")))
+    supervisor = Supervisor(sup_settings)
+    with pytest.raises(RuntimeError, match="no disk"):
+        supervisor.start(TWO, approve=approve_hash(TWO, sup_settings))
+    with supervisor.store._db() as db:
+        assert db.execute("SELECT COUNT(*) FROM goals").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM node_events").fetchone()[0] == 0
+    assert git(repo, "branch", "--list", "harness/*") == ""
+    wt = sup_settings.state_dir / "wt"
+    assert not wt.exists() or list(wt.iterdir()) == []
+
+
+def test_failed_worktree_creation_removes_the_goal_row_and_keeps_foreign_branches(sup_settings, monkeypatch, repo):
+    monkeypatch.setattr(gitops, "create_worktree",
+                        lambda *a, **k: (_ for _ in ()).throw(gitops.WorktreeCollision("occupied")))
+    git(repo, "branch", "harness/precious")
+    supervisor = Supervisor(sup_settings)
+    with pytest.raises(gitops.WorktreeCollision):
+        supervisor.start(TWO, approve=approve_hash(TWO, sup_settings))
+    with supervisor.store._db() as db:
+        assert db.execute("SELECT COUNT(*) FROM goals").fetchone()[0] == 0
+    assert "harness/precious" in git(repo, "branch", "--list", "harness/*")
+
+
+def test_heartbeat_stops_the_runner_on_any_error_not_only_a_lost_fence(sup_settings, monkeypatch, repo):
+    """m1: a database error while renewing means the lease is no longer renewed: the runner must stop."""
+    supervisor = Supervisor(sup_settings)
+    goal, fence, worktree, branch = make_goal(supervisor, sup_settings, repo, graph_of(node("a", ["a"])))
+    roles = Roles(monkeypatch, write_node_file)
+
+    def broken(fence, ttl):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(supervisor.store, "renew", broken)
+    assert supervisor._beat(fence) is False and supervisor._lost.is_set()
+    with pytest.raises(g.LeaseLost):
+        supervisor._drive(fence)
+    assert roles.calls == []
+    supervisor._lost.clear()
+    monkeypatch.setattr(budget, "option", lambda settings, key: "not a number")  # the thread itself fails
+    supervisor._heartbeat(fence, threading.Event())
+    assert supervisor._lost.is_set()
+
+
+@pytest.mark.parametrize("lease,beat", [(60, 60), (60, 120), (180, 0), (180, -1)])
+def test_heartbeat_must_be_shorter_than_the_lease(repo, isolated_home, monkeypatch, lease, beat):
+    settings = reload(repo, supervisor=f"[supervisor]\nlease_seconds = {lease}\nheartbeat_seconds = {beat}\n")
+    roles = Roles(monkeypatch, write_node_file)
+    supervisor = Supervisor(settings)
+    with pytest.raises(StartRefused, match="heartbeat_seconds"):
+        supervisor.start(TWO, approve=approve_hash(TWO, settings))
+    with supervisor.store._db() as db:
+        assert db.execute("SELECT COUNT(*) FROM goals").fetchone()[0] == 0
+    goal, _fence, _worktree, _branch = make_goal(supervisor, settings, repo, graph_of(node("a", ["a"])))
+    with pytest.raises(StartRefused, match="heartbeat_seconds"):
+        Supervisor(settings, store=supervisor.store, owner="o2").resume(goal)
+    assert roles.calls == []
+
+
+def test_resume_uses_the_budget_the_goal_was_approved_with(repo, isolated_home, monkeypatch):
+    """m2: today's stricter settings do not change a goal that was approved with larger limits."""
+    settings = reload(repo)
+    roles = Roles(monkeypatch, write_node_file)
+    now = [1000.0]
+    store = GraphStore(settings.state_dir / "serve.db", clock=lambda: now[0])
+    supervisor = Supervisor(settings, store=store, clock=lambda: now[0], owner="o1")
+    goal, fence, worktree, branch = make_goal(supervisor, settings, repo, graph_of(node("a", ["a"])))
+    assert store.goal(goal)["budget"]["max_executor_rounds"] == 6
+    stricter = reload(repo, supervisor="[supervisor.budget]\nmax_executor_rounds = 0\nmax_tokens = 1\n")
+    assert budget.limits(stricter)["max_executor_rounds"] == 0
+    assert budget.goal_limits(stricter, store.goal(goal))["max_executor_rounds"] == 6
+    now[0] += 10_000
+    Supervisor(stricter, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    assert len(roles.executors) == 1 and store.goal(goal)["phase"] == "ready"
+    assert supervisor.status(goal)["budget"]["limits"]["max_executor_rounds"] == 6
+
+
+@pytest.mark.parametrize("exc,node_status,goal_status", [
+    (engines.QuotaExhausted("limit", usage={"input": 10, "output": 5, "cached": 20, "total": None}),
+     "needs_human", "quota_exhausted"),
+    (engines.BudgetExhausted("day", 0.0, usage={"input": 10, "output": 5, "cached": 20, "total": None}),
+     "budget_stopped", "budget:role"),
+])
+def test_usage_carried_by_an_exhaustion_exception_is_added_to_the_goal(sup_settings, monkeypatch, exc, node_status,
+                                                                      goal_status):
+    """m2: tokens spent by the call that ran into quota or budget count against the goal."""
+    def stop(settings, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(pipeline, "execute", stop)
+    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
+    assert row["usage"]["tokens_used"] == 10 + 5 + 2 and row["usage"]["unmeasured_calls"] == 0
+    assert row["phase"] == "needs_human" and row["status"] == goal_status
+    assert supervisor.store.node(goal, "a")["status"] == node_status
+    attempt = supervisor.store.attempt(goal, "a", 1)
+    assert attempt["usage"]["tokens_used"] == 17 and attempt["status"] != "running"
+
+
+def test_exhaustion_without_usage_adds_nothing(sup_settings, monkeypatch):
+    monkeypatch.setattr(pipeline, "execute", lambda settings, **kw: (_ for _ in ()).throw(
+        engines.QuotaExhausted("no account")))
+    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
+    assert row["usage"]["tokens_used"] == 0 and row["usage"]["unmeasured_calls"] == 0

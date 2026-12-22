@@ -8,9 +8,11 @@ before anything reaches the integration branch. The base branch is never written
 calls ``merge_locally``.
 
 Ownership is a goal lease with a fencing token (``core.graph``); a heartbeat thread renews it. If a
-renewal fails the runner stops before its next write. ``resume`` reclaims an expired lease, discards
-in-flight attempts (a documented S1a limit; reconciliation is S1b), repairs the integration worktree
-and continues.
+renewal fails the runner stops before its next write. ``resume`` reclaims an expired lease, repairs
+the integration worktree and continues: a node whose attempt had finished and was being merged is
+merged again (no new model call), only attempts that were still running are discarded and re-run
+(a documented S1a limit; reconciliation is S1b). An unexpected error parks the goal in the resumable
+phase ``halted``.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from .backends import get_backend
 from .config import Settings
 from .core import graph as g
 from .decompose import ValidatedGraph, validate_graph
-from .engines import BudgetExhausted, QuotaExhausted
+from .engines import BudgetExhausted, QuotaExhausted, quota_tokens
 
 
 def _sources(edges: list[dict[str, Any]], node_id: str) -> list[str]:
@@ -65,6 +67,7 @@ class Supervisor:
             raise StartRefused("[models] allowed is empty: set the model allowlist in the user config")
         if settings.section("supervisor").get("approve_plan") != "always":
             raise StartRefused("supervisor.approve_plan must be 'always'")
+        self._check_options()
         validated = validate_graph(graph, settings)
         if approve is None or not hmac.compare_digest(str(approve), validated.graph_hash):
             raise ApprovalRefused(validated.graph_hash)
@@ -78,32 +81,65 @@ class Supervisor:
                                base_sha=base_sha, budget=validated.limits)
         fence = self.store.claim(goal, self.owner, self._ttl())
         prefix = str(settings.section("git").get("branch_prefix", "harness/"))
-        worktree, _base, branch = gitops.create_worktree(settings, goal, base_sha, branch=f"{prefix}{goal}")
-        ctx = self._context(fence, worktree, branch)
-        baseline = integrate.goal_baseline(settings, worktree, base_sha, ctx.log_dir)
-        with self.store.transaction(fence) as tx:
-            self._add_nodes(tx, validated, base_sha)
-            tx.set_goal(baseline=baseline)
-            tx.set_phase(g.RUN)
+        branch = f"{prefix}{goal}"
+        created = False
+        try:
+            worktree, _base, branch = gitops.create_worktree(settings, goal, base_sha, branch=branch)
+            created = True
+            ctx = self._context(fence, worktree, branch)
+            baseline = integrate.goal_baseline(settings, worktree, base_sha, ctx.log_dir)
+            with self.store.transaction(fence) as tx:
+                self._add_nodes(tx, validated, base_sha)
+                tx.set_goal(baseline=baseline)
+                tx.set_phase(g.RUN)
+        except BaseException:
+            # Nothing has run yet: drop what was created instead of leaving a goal that cannot resume.
+            self._abandon(fence, branch if created else None)
+            raise
         self._run(fence)
         return goal
 
-    def resume(self, goal: str) -> str:
-        """Reclaim an expired lease and continue. In-flight attempts are discarded and re-run as attempt N+1."""
+    def _abandon(self, fence: g.Fence, branch: str | None) -> None:
+        """Best effort: remove the integration worktree and branch (when this start created them) and the goal row."""
+        if branch is not None:
+            with contextlib.suppress(Exception):
+                worktree = integrate.integration_names(self.settings, fence.goal)[0]
+                gitops.remove_worktree(self.settings, worktree, branch, delete_branch=True, force=True)
+        with contextlib.suppress(Exception), self.store.transaction(fence) as tx:
+            tx.discard_goal()
+
+    def check_resumable(self, goal: str) -> dict[str, Any]:
+        """The goal row, or ``StartRefused`` when there is no such goal or its phase cannot resume."""
         row = self.store.goal(goal)
         if row is None:
             raise StartRefused(f"no goal {goal!r}")
         if row["phase"] not in g.RESUMABLE:
             raise StartRefused(f"goal {goal} is {row['phase']}; only {', '.join(sorted(g.RESUMABLE))} can resume")
+        return row
+
+    def resume(self, goal: str, announce: Callable[[], None] | None = None) -> str:
+        """Reclaim an expired lease and continue.
+
+        A node whose attempt finished (``ready``) and was being merged resumes into integration: the merge
+        runs again, idempotent by its key, with no new model call. Attempts that were still running are
+        discarded and re-run as attempt N+1. ``announce`` is called once the lease is held.
+        """
+        row = self.check_resumable(goal)
+        self._check_options()
         try:
             fence = self.store.claim(goal, self.owner, self._ttl())
         except g.LeaseHeld as exc:
             raise StartRefused(str(exc)) from exc
+        if announce is not None:
+            announce()
         backend = get_backend("coding")
         for node in self.store.nodes(goal):
             if node["status"] not in (g.RUNNING, g.VERIFYING, g.MERGING):
                 continue
             attempt = self.store.attempt(goal, node["id"], node["attempt"])
+            if (node["status"] == g.MERGING and attempt is not None and attempt["status"] == "ready"
+                    and attempt["head_sha"]):
+                continue  # the attempt is complete: only the merge has to run again
             if attempt is not None:
                 backend.cleanup(self.settings, node, attempt)
             name = g.attempt_name(goal, node["id"], node["attempt"])
@@ -113,11 +149,25 @@ class Supervisor:
                     tx.finish_attempt(node["id"], node["attempt"], status="discarded", head_sha=None,
                                       outcome={}, usage={})
                 tx.set_node(node["id"], g.PENDING)
+        if row["phase"] == g.HALTED:
+            with self.store.transaction(fence) as tx:
+                tx.set_phase(g.RUN)
         self._run(fence)
         return goal
 
     def _ttl(self) -> float:
         return float(budget.option(self.settings, "lease_seconds"))
+
+    def _check_options(self) -> None:
+        """The heartbeat must renew the lease well before it expires, or the runner would lose it while working."""
+        try:
+            lease = float(budget.option(self.settings, "lease_seconds"))
+            beat = float(budget.option(self.settings, "heartbeat_seconds"))
+        except (TypeError, ValueError) as exc:
+            raise StartRefused("[supervisor] lease_seconds and heartbeat_seconds must be numbers") from exc
+        if not 0 < beat < lease:
+            raise StartRefused(f"[supervisor] heartbeat_seconds ({beat:g}) must be positive and less than "
+                               f"lease_seconds ({lease:g})")
 
     def _context(self, fence: g.Fence, worktree: Any = None, branch: str | None = None) -> integrate.Context:
         names = integrate.integration_names(self.settings, fence.goal)
@@ -153,23 +203,28 @@ class Supervisor:
         except integrate.NeedsHuman as exc:
             self._halt(fence, f"needs_human:{exc}"[:200])
         except Exception as exc:
-            with contextlib.suppress(g.FenceLost):
-                self._halt(fence, f"error:{type(exc).__name__}: {exc}"[:200])
+            # An unexpected error is not a verdict on the goal: park it in a phase ``resume`` accepts, where
+            # the next run reconciles the integration branch and the node states.
+            with contextlib.suppress(g.FenceLost, g.IllegalTransition):
+                self._halt(fence, f"error:{type(exc).__name__}: {exc}"[:200], phase=g.HALTED)
             raise
         finally:
             stop.set()
             beat.join(timeout=5)
 
     def _heartbeat(self, fence: g.Fence, stop: threading.Event) -> None:
-        interval = float(budget.option(self.settings, "heartbeat_seconds"))
-        while not stop.wait(interval):
-            if not self._beat(fence):
-                return
+        try:
+            interval = float(budget.option(self.settings, "heartbeat_seconds"))
+            while not stop.wait(interval):
+                if not self._beat(fence):
+                    return
+        except Exception:
+            self._lost.set()  # whatever went wrong, the runner must not keep writing on a lease nobody renews
 
     def _beat(self, fence: g.Fence) -> bool:
         try:
             self.store.renew(fence, self._ttl())
-        except g.FenceLost:
+        except Exception:  # a lost fence, but also a locked or broken database: the lease is no longer renewed
             self._lost.set()
             return False
         return True
@@ -178,9 +233,9 @@ class Supervisor:
         if self._lost.is_set():
             raise g.LeaseLost(f"goal {fence.goal}: lease lost")
 
-    def _halt(self, fence: g.Fence, status: str) -> None:
+    def _halt(self, fence: g.Fence, status: str, phase: str = g.GOAL_NEEDS_HUMAN) -> None:
         with self.store.transaction(fence) as tx:
-            tx.set_phase(g.GOAL_NEEDS_HUMAN, status)
+            tx.set_phase(phase, status)
 
     def _ready(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> dict[str, Any] | None:
         by_id = {node["id"]: node for node in nodes}
@@ -216,6 +271,13 @@ class Supervisor:
             self._alive(fence)
             integrate.recover(ctx)
             self._skip_unreachable(fence)
+            merging = next((node for node in self.store.nodes(fence.goal) if node["status"] == g.MERGING), None)
+            if merging is not None:  # resumed with a finished attempt whose merge had not completed
+                halt = self._integrate(fence, ctx, merging)
+                if halt:
+                    self._halt(fence, halt)
+                    return
+                continue
             node = self._ready(self.store.nodes(fence.goal), self.store.edges(fence.goal))
             if node is None:
                 break
@@ -257,7 +319,6 @@ class Supervisor:
         """Run attempts of one node until it is merged, failed or blocked. Returns a goal halt status, if any."""
         settings, store = self.settings, self.store
         backend = get_backend(node["backend"])
-        limit = budget.limits(settings)
         max_attempts = int(budget.option(settings, "max_attempts"))
         node_rounds = int(budget.option(settings, "node_rounds"))
         prefix = str(settings.section("git").get("branch_prefix", "harness/"))
@@ -265,6 +326,7 @@ class Supervisor:
         while True:
             self._alive(fence)
             goal = store.goal(fence.goal)
+            limit = budget.goal_limits(settings, goal)  # what the goal was approved with, not today's settings
             node = store.node(fence.goal, node_id)
             n = node["attempt"] + 1
             if n > max_attempts:
@@ -275,7 +337,11 @@ class Supervisor:
             if stopped:
                 self._set_node(fence, node_id, g.BUDGET_STOPPED, f"budget limit {stopped}")
                 return f"budget:{stopped}"
-            base_ref = self._base_for(fence, node, goal["verified_head"])
+            try:
+                base_ref = self._base_for(fence, node, goal["verified_head"])
+            except gitops.GitError as exc:  # the fix base no longer merges cleanly with what has been verified since
+                self._set_node(fence, node_id, g.NEEDS_HUMAN, f"cannot rebuild the fix base: {exc}")
+                return f"fix_base_failed:{node_id}"
             self._check_dependency_merges(fence, node, base_ref)
             base_sha = gitops.git("rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}",
                                   cwd=gitops._root(settings))
@@ -292,12 +358,19 @@ class Supervisor:
                     on_child=lambda pid, node_id=node_id: self._record_pid(fence, node_id, pid),
                     token_cap=budget.token_cap(limit, usage),
                     baseline_ref=goal["verified_head"] if node["kind"] == "fix" else None)
+            except g.FenceLost:
+                raise  # no longer the owner: write nothing
             except QuotaExhausted as exc:
-                self._set_node(fence, node_id, g.NEEDS_HUMAN, f"quota exhausted: {exc}")
+                self._end_attempt(fence, node_id, n, exc, "quota_exhausted", g.NEEDS_HUMAN, f"quota exhausted: {exc}")
                 return "quota_exhausted"
             except BudgetExhausted as exc:
-                self._set_node(fence, node_id, g.BUDGET_STOPPED, f"role budget: {exc}")
+                self._end_attempt(fence, node_id, n, exc, "budget_stopped", g.BUDGET_STOPPED, f"role budget: {exc}")
                 return "budget:role"
+            except Exception as exc:
+                # Close the attempt and the node, then let ``_run`` park the goal where ``resume`` picks it up.
+                self._end_attempt(fence, node_id, n, exc, "failed", g.FAILED,
+                                  f"attempt {n} raised {type(exc).__name__}: {exc}")
+                raise
             with store.transaction(fence) as tx:
                 tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], outcome.executor_calls,
                                                    outcome.reviewer_calls, outcome.tokens_used,
@@ -327,12 +400,34 @@ class Supervisor:
                 tx.set_node(node_id, g.VERIFYING, expect=g.RUNNING)
                 tx.set_node(node_id, g.MERGING, expect=g.VERIFYING)
                 tx.set_phase(g.INTEGRATE)
-            result = backend.integrate(ctx, store.node(fence.goal, node_id), store.attempt(fence.goal, node_id, n))
-            if result.status == "halt":
-                return result.goal_status
-            with store.transaction(fence) as tx:
-                tx.set_phase(g.RUN)
-            return None
+            return self._integrate(fence, ctx, store.node(fence.goal, node_id))
+
+    def _integrate(self, fence: g.Fence, ctx: integrate.Context, node: dict[str, Any]) -> str | None:
+        """Merge the node's latest attempt; returns a goal halt status, if any."""
+        store = self.store
+        with store.transaction(fence) as tx:
+            tx.set_phase(g.INTEGRATE)
+        attempt = store.attempt(fence.goal, node["id"], node["attempt"])
+        result = get_backend(node["backend"]).integrate(ctx, node, attempt)
+        if result.status == "halt":
+            return result.goal_status
+        with store.transaction(fence) as tx:
+            tx.set_phase(g.RUN)
+        return None
+
+    def _end_attempt(self, fence: g.Fence, node_id: str, n: int, exc: BaseException, attempt_status: str,
+                     node_status: str, reason: str) -> None:
+        """An attempt ended by an exception: close it, add the usage the exception carries, set the node."""
+        usage = getattr(exc, "usage", None)
+        measured = quota_tokens(usage) if usage else None
+        tokens, unmeasured = (measured or 0), int(bool(usage) and measured is None)
+        with self.store.transaction(fence) as tx:
+            tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], 0, 0, tokens, unmeasured))
+            tx.finish_attempt(node_id, n, status=attempt_status, head_sha=None,
+                              outcome={"error": f"{type(exc).__name__}: {exc}"[:300]},
+                              usage={"executor_calls": 0, "reviewer_calls": 0, "tokens_used": tokens,
+                                     "unmeasured_calls": unmeasured})
+            tx.set_node(node_id, node_status, expect=g.RUNNING, result={"reason": reason[:500]}, ended=tx.now)
 
     def _record_pid(self, fence: g.Fence, node_id: str, pid: int) -> None:
         self._alive(fence)
@@ -388,7 +483,7 @@ class Supervisor:
                 "tests": (attempt["outcome"].get("tests") if attempt else None),
                 "reason": node["result"].get("reason", ""),
             })
-        limit = row["budget"] or budget.limits(self.settings)
+        limit = budget.goal_limits(self.settings, row)
         usage = {**budget.empty_usage(), **row["usage"]}
         notes = []
         if usage["unmeasured_calls"]:

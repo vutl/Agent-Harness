@@ -564,3 +564,68 @@ def test_protected_violations_allows_ordinary_paths(repo, settings, path):
 def test_protected_violations_lists_each_bad_path_once(repo, settings):
     problems = gitops.protected_violations(settings, [".claude/a", "ok.py", ".claude/a", "x/.env"])
     assert [p.split(":")[0] for p in problems] == [".claude/a", "x/.env"]
+
+
+def test_changed_paths_can_skip_untracked(repo):
+    (repo / "scratch.txt").write_text("x")
+    (repo / "app.py").write_text("changed\n")
+    assert ("??", "scratch.txt") in gitops.changed_paths(repo)
+    assert gitops.changed_paths(repo, untracked=False) == [(" M", "app.py")]
+
+
+def test_clean_untracked_keeps_ignored_and_links(repo, settings, tmp_path):
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep")
+    (repo / ".gitignore").write_text("/data\n/ignored.log\n")
+    git(repo, "commit", "-aqm", "ignore")
+    settings.data["worktree"] = {"link": ["data", "extra_link"]}
+    (repo / "data").symlink_to(target)  # ignored and a link entry
+    (repo / "extra_link").symlink_to(target)  # untracked, not ignored: protected only by the link rule
+    (repo / "junk").mkdir()
+    (repo / "junk" / "a.txt").write_text("x")
+    (repo / "loose.txt").write_text("x")
+    (repo / "to_target").symlink_to(target)  # untracked symlink, not a link entry: removed, never followed
+    (repo / "ignored.log").write_text("keep me")
+    gitops.clean_untracked(settings, repo)
+    assert not (repo / "junk").exists() and not (repo / "loose.txt").exists() and not (repo / "to_target").is_symlink()
+    assert (repo / "ignored.log").exists()
+    assert (repo / "data").is_symlink() and (repo / "extra_link").is_symlink()
+    assert (target / "keep.txt").read_text() == "keep"
+
+
+def test_history_problems_sees_a_path_added_and_deleted_in_the_branch(repo, settings):
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "child")
+    (repo / "config").mkdir()
+    (repo / "config" / ".env.local").write_text("SECRET=1\n")
+    (repo / "ok.py").write_text("x = 1\n")
+    git(repo, "add", "-f", "config/.env.local", "ok.py")
+    git(repo, "commit", "-qm", "round 1")
+    git(repo, "rm", "-q", "config/.env.local")
+    (repo / "later.py").write_text("y = 1\n")
+    git(repo, "add", "later.py")
+    git(repo, "commit", "-qm", "round 2")
+    head = git(repo, "rev-parse", "HEAD")
+    assert gitops.protected_violations(settings, git(repo, "diff", "--name-only", f"{base}..{head}").split()) == []
+    problems = gitops.history_problems(settings, repo, base, head)
+    assert problems == ["protected path in child history: config/.env.local: secret-shaped file name"]
+    assert gitops.history_problems(settings, repo, head, head) == []
+
+
+def test_history_problems_flags_symlinks_and_walks_merge_commits(repo, settings):
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "side.py").write_text("s = 1\n")
+    git(repo, "add", "side.py")
+    git(repo, "commit", "-qm", "side")
+    git(repo, "checkout", "-q", "-b", "child", base)
+    os.symlink("elsewhere", repo / "evil")
+    git(repo, "add", "evil")
+    git(repo, "commit", "-qm", "link")
+    git(repo, "rm", "-q", "evil")
+    git(repo, "commit", "-qm", "unlink")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+    head = git(repo, "rev-parse", "HEAD")
+    assert gitops.history_problems(settings, repo, base, head) == [
+        "protected path in child history: evil: commits a symlink"]

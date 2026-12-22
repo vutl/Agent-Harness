@@ -612,3 +612,33 @@ def test_run_role_propagates_capped(settings, monkeypatch, tmp_path):
     monkeypatch.setattr(engines, "run_codex", lambda s, role, prompt, **kw: engines.CallResult(
         ok=False, text="", role=role, model="m", account="a", seconds=0, log_path=None, capped=True))
     assert engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, max_tokens=1).capped is True
+
+
+def fallback_after_partial_usage(settings, monkeypatch, usage):
+    seen = []
+
+    def fake_codex(s, role, prompt, **kwargs):
+        seen.append((role, kwargs.get("max_tokens", "absent")))
+        if role == "reviewer":
+            raise engines.QuotaExhausted("limit", usage=usage)
+        return engines.CallResult(ok=True, text="x", role=role, model="m", account="a", seconds=0, log_path=None)
+
+    settings.data["roles"]["reviewer_codex2"] = {"engine": "codex", "model": "gpt-6-astra", "sandbox": "read-only"}
+    settings.data["roles"]["reviewer"]["fallback"] = "reviewer_codex2"
+    monkeypatch.setattr(engines, "run_codex", fake_codex)
+    return seen
+
+
+def test_fallback_hop_gets_the_cap_minus_what_the_failed_hop_spent(settings, monkeypatch, tmp_path):
+    seen = fallback_after_partial_usage(settings, monkeypatch, {"input": 120, "output": 30, "cached": 0,
+                                                                "total": None})
+    result = engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, max_tokens=300)
+    assert seen == [("reviewer", 300), ("reviewer_codex2", 150)] and result.ok and not result.capped
+
+
+def test_fallback_is_not_spawned_when_the_failed_hop_spent_the_cap(settings, monkeypatch, tmp_path):
+    seen = fallback_after_partial_usage(settings, monkeypatch, {"input": 250, "output": 50, "cached": 0,
+                                                                "total": None})
+    result = engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, max_tokens=300)
+    assert seen == [("reviewer", 300)]  # no second subprocess
+    assert result.capped is True and result.ok is False and result.usage["input"] == 250

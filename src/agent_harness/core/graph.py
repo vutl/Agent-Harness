@@ -78,7 +78,8 @@ TERMINAL = frozenset({DONE, FAILED, BUDGET_STOPPED, CANCELLED, SKIPPED, SUPERSED
 UNFINISHABLE = frozenset({FAILED, BUDGET_STOPPED, ENV_BLOCKED, NEEDS_HUMAN, CANCELLED, SKIPPED, SUPERSEDED})
 _ABANDON = {FAILED, BUDGET_STOPPED, ENV_BLOCKED, NEEDS_HUMAN, CANCELLED}
 LEGAL = {
-    PENDING: {RUNNING, SKIPPED, CANCELLED, BUDGET_STOPPED, NEEDS_HUMAN},
+    # pending → failed: a node reset by resume whose attempts are already used up
+    PENDING: {RUNNING, SKIPPED, CANCELLED, BUDGET_STOPPED, NEEDS_HUMAN, FAILED},
     RUNNING: {VERIFYING, PENDING} | _ABANDON,
     VERIFYING: {MERGING, PENDING} | _ABANDON,
     MERGING: {DONE, PENDING} | _ABANDON,
@@ -88,10 +89,12 @@ LEGAL = {
 }
 
 PLAN, REVIEW, APPROVE, RUN, INTEGRATE, FINAL_VERIFY = "plan", "review", "approve", "run", "integrate", "final_verify"
+# ``halted``: the runner stopped on an unexpected error. Not terminal: ``ah goal resume`` reconciles and continues.
+HALTED = "halted"
 READY, PARTIAL, GOAL_FAILED, GOAL_CANCELLED, GOAL_NEEDS_HUMAN = "ready", "partial", "failed", "cancelled", "needs_human"
-PHASES = (PLAN, REVIEW, APPROVE, RUN, INTEGRATE, FINAL_VERIFY)
+PHASES = (PLAN, REVIEW, APPROVE, RUN, INTEGRATE, FINAL_VERIFY, HALTED)
 GOAL_TERMINAL = frozenset({READY, PARTIAL, GOAL_FAILED, GOAL_CANCELLED, GOAL_NEEDS_HUMAN})
-RESUMABLE = frozenset({RUN, INTEGRATE, FINAL_VERIFY})
+RESUMABLE = frozenset({RUN, INTEGRATE, FINAL_VERIFY, HALTED})
 
 EFFECT_ORDER = {"started": 0, "verified": 1, "done": 2}
 GOAL_FIELDS = frozenset({"status", "phase", "verified_head", "usage", "baseline", "budget", "graph_version",
@@ -203,6 +206,12 @@ class Tx:
         if current in GOAL_TERMINAL and phase != current:
             raise IllegalTransition(f"goal is already {current}")
         self.set_goal(phase=phase, status=status)
+
+    def discard_goal(self) -> None:
+        """Remove the goal and everything under it (a start that failed before any node existed)."""
+        for table in ("effects", "attempts", "edges", "nodes", "node_events"):
+            self.db.execute(f"DELETE FROM {table} WHERE goal=?", (self.fence.goal,))  # noqa: S608 (fixed names)
+        self.db.execute("DELETE FROM goals WHERE id=?", (self.fence.goal,))
 
     # nodes
     def add_node(self, node_id: str, *, idx: int | None = None, kind: str, backend: str, role: str,

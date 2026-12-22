@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 from . import __version__, gitops
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
@@ -447,7 +448,7 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
 
 def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
     from .core.graph import GraphError, LeaseLost
-    from .decompose import validate_graph
+    from .decompose import parse_graph, validate_graph
     from .supervisor import ApprovalRefused, StartRefused, Supervisor
 
     _need_root(settings)
@@ -455,19 +456,13 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
         print("ah orchestrate: decomposition arrives in S2; give a task graph with --graph FILE", file=sys.stderr)
         return 2
     try:
-        graph = json.loads(args.graph.read_text(encoding="utf-8"))
+        graph = parse_graph(args.graph.read_text(encoding="utf-8"))
         validated = validate_graph(graph, settings)
     except (OSError, ValueError) as exc:
         errors = getattr(exc, "errors", None) or [str(exc)]
         print("ah orchestrate: invalid graph:\n  " + "\n  ".join(errors), file=sys.stderr)
         return 2
-    print(f"graph {validated.graph_hash}")
-    for node in validated.nodes:
-        print(f"  {node['id']} [{node['kind']}, {node['role']}] deps={node['deps']} "
-              f"write_set={node['params']['write_set']}")
-    for src, dst in validated.overlap_edges:
-        print(f"  added overlap edge {src} -> {dst}")
-    print("budget " + json.dumps(validated.limits, sort_keys=True))
+    _print_graph(validated)
     if args.dry_run:
         return 0
     try:
@@ -476,13 +471,39 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
         print(validated.graph_hash)
         return 2
-    except (StartRefused, GraphError) as exc:
+    except (StartRefused, GraphError, gitops.GitError) as exc:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
         return 2
     except LeaseLost as exc:
         print(f"ah orchestrate: {exc}; stopped without further writes", file=sys.stderr)
         return 1
     return _print_goal(settings, goal)
+
+
+def _text(value: Any) -> str:
+    """Graph text for the approver: JSON-escaped, so control and bidirectional characters cannot hide anything."""
+    return json.dumps(str(value))
+
+
+def _print_graph(validated: Any) -> None:
+    """What the approver signs: the hash and every field that tells an agent what to do."""
+    graph = validated.graph
+    print(f"graph {validated.graph_hash}")
+    print(f"  goal: {_text(graph['goal_summary'])}")
+    if graph.get("contract"):
+        print(f"  contract: {_text(graph['contract'])}")
+    for item in graph.get("acceptance") or []:
+        print(f"  acceptance: {_text(item)}")
+    for node in validated.nodes:
+        print(f"  {node['id']} [{node['kind']}, {node['role']}] deps={node['deps']} "
+              f"write_set={node['params']['write_set']}")
+        print(f"    task: {_text(node['task'])}")
+        print(f"    done_when: {_text(node['done_when'])}")
+    for src, dst in validated.overlap_edges:
+        print(f"  added overlap edge {src} -> {dst}")
+    if graph.get("shared_files"):
+        print(f"  shared_files: {graph['shared_files']}")
+    print("budget " + json.dumps(validated.limits, sort_keys=True))
 
 
 def _print_goal(settings: Settings, goal: str) -> int:
@@ -514,9 +535,9 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
                 for note in status["notes"]:
                     print(f"  note: {note}")
             return 0
-        print("resuming: in-flight attempts are discarded and re-run as attempt N+1")
-        goal = supervisor.resume(args.id)
-    except StartRefused as exc:
+        goal = supervisor.resume(args.id, announce=lambda: print(
+            "resuming: finished attempts are merged again; attempts still running are discarded and re-run as N+1"))
+    except (StartRefused, gitops.GitError) as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
         return 2
     except LeaseLost as exc:

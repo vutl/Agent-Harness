@@ -44,7 +44,7 @@ class CodingBackend:
         return pipeline.execute(
             settings, run=run, task=node["spec"].get("task", ""), plan=plan, executor=node["role"],
             max_rounds=max_rounds, base_ref=base_ref, write_git=False, on_child=on_child, token_cap=token_cap,
-            baseline_ref=baseline_ref)
+            baseline_ref=baseline_ref, stop_on_blocked=True)
 
     def integrate(self, ctx: integrate.Context, node: dict[str, Any], attempt: dict[str, Any]) -> integrate.MergeResult:
         return integrate.merge_node(ctx, node, attempt)

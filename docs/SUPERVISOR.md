@@ -969,13 +969,26 @@ Deviations from the design above:
   `tests.base.log`.
 - **Integration safety** covers the full protected set: `gitops.protected_violations` (a `.git`
   component, `PROTECTED_WRITE`, credential stores, secret-shaped names at any depth, `[safety] protect`
-  and `[worktree] link`) runs on every path changed in `merge-base..child` and on every staged entry
-  of the `--no-commit` merge, in addition to `unsafe_changes` (against the merge-base),
-  `unsafe_staged` and `local_paths_at_risk(child_sha, merge-base)`. `ah do` and `ah ship` keep their
-  defaults.
-- **Recovery.** `recover()` aborts any merge, resets the integration worktree to `verified_head` and
-  re-runs the merge for a `started` receipt (the merge is idempotent by its key). It never adopts an
-  `update-ref` that was not recorded, and never runs `clean`.
+  and `[worktree] link`) runs on every path changed in `merge-base..child`, on every staged entry
+  of the `--no-commit` merge **and on every added or modified entry of every single commit** of
+  `merge-base..child` (`git log -z -m --raw`, symlinks and gitlinks included), because the history is
+  what a merge brings in: a secret committed in round 1 and deleted in round 2 is still refused
+  ("protected path in child history: <path>"). It runs in addition to `unsafe_changes` (against the
+  merge-base), `unsafe_staged` and `local_paths_at_risk(child_sha, merge-base)`. `ah do` and `ah ship`
+  keep their defaults.
+- **The tested tree is the committed tree.** After the checks and before the tests the integrator
+  snapshots `write-tree` and HEAD. The tests run arbitrary code in that worktree; if the staged tree
+  differs afterwards, HEAD moved or the merge was ended, the merge is aborted and the node fails with
+  "index changed during tests". The commit is made from the snapshot tree with `commit-tree`.
+- **Test artifacts.** The integration worktree counts as dirty on tracked changes only. After every
+  integration test run (and the goal baseline and final verify), after an abort and in `recover()`,
+  untracked non-ignored files are removed with `git clean -fd` (never `-x`; every `[worktree] link`
+  entry is excluded and `clean` does not follow symlinks, so link targets are never touched).
+- **Recovery.** `recover()` aborts any merge, moves a branch ref that is ahead of `verified_head` back
+  with a fenced compare-and-swap `update-ref` (only unverified commits are dropped; a branch that is
+  not based on `verified_head`, or a detached HEAD, is `needs_human`), resets the integration worktree
+  to `verified_head` and lets the merge run again for a `started` receipt (the merge is idempotent by
+  its key). It never adopts an `update-ref` that was not recorded.
 - **Branch names** come from `[git] branch_prefix`; the integration branch is `<prefix><goal>`.
 - **Tests that cannot run.** Outcome `blocked` (exit 126/127 or `OSError`) ends the node `env_blocked`
   at once: no retry, no reviewer call; a blocked baseline returns before the first executor call.
@@ -993,15 +1006,48 @@ Deviations from the design above:
   `max_nodes_total` and the remaining budget, else the goal is `needs_human` with `budget:<limit>`.
   `max_model_calls` is kept per role class (`executor`, `reviewer`) in S1a.
 - **Write-set rules** (`decompose.py`): raw `..` and `.git` segments are rejected before any
-  normalisation; every existing prefix (a dangling symlink included) must resolve inside the
-  repository; literals are checked against the protected set and the `[worktree] link` entries; globs
-  are judged by what they can *reach* (`glob_reaches`), reject `.git`-matching components and
-  secret-shaped file patterns, and are expanded on disk (at most 2000 matches) with the literal
-  rules applied to each match. `shared_files` follow the same rules. Write sets must therefore name
-  explicit directories; wildcard-only and leading-`**` globs are rejected. The S2 decomposition
-  prompt must say so.
-- **Resume** discards in-flight attempts (worktree removed, branch kept, `discard:` receipt) and
-  re-runs them as attempt N+1. Reconciling a finished-but-unrecorded attempt is S1b.
+  normalisation, and so is any path component with an unbalanced `[` or `]` (`workflows[/]x.yml`);
+  every existing prefix (a dangling symlink included) must resolve inside the repository; literals
+  are checked against the protected set and the `[worktree] link` entries, and a literal that is an
+  ancestor of a protected path (`.github`, `.vscode`, `.config`, `library`, a directory holding a
+  `protect_extra` file) is rejected; globs are judged by what they can *reach* (`glob_reaches`),
+  reject `.git`-matching components and secret-shaped file patterns, and are expanded on disk (at
+  most 2000 matches) with the literal rules applied to each match. **A glob may not pass through a
+  symlink** (fail closed): every directory level in front of its last component is expanded and a
+  symlink among the matches rejects the entry (`elin[k]/x.py`, `ci/w*/x.yml`). `shared_files` follow
+  the same rules. Write sets must therefore name explicit directories; wildcard-only and
+  leading-`**` globs are rejected. The S2 decomposition prompt must say so.
+- **Node fields.** `inputs` and `verify` must be empty in S1a (nothing reads them; they are validated
+  by the slice that does). A node's `role` must be listed in `[supervisor] allowed_roles.<kind>` (user
+  layer only; default `code = ["executor", "coder"]`, kinds without an entry allow no role), so a graph
+  cannot select a reviewer, planner or Claude-engine role for code. A fallback hop of an allowed role
+  is not listed: every hop is checked against `[models] allowed` by `run_role`. Claude-engine roles
+  are not given `add_dirs`, so `write_git=False` relies on their permission mode there. A graph file
+  with a duplicate JSON key is rejected (`decompose.parse_graph`), and `--dry-run` and the approval
+  refusal print every node's `task` and `done_when` and the graph's goal, contract and acceptance
+  text (JSON-escaped, so control and bidirectional characters show up as escapes).
+- **What `graph_hash` covers.** The normalised graph (goal, contract, acceptance, shared files, nodes
+  with their roles, tasks, `done_when`, deps and write sets). It does **not** cover what comes from
+  configuration: the budget limits, the role-to-model mapping and `[models] allowed`, the test
+  command, `[safety] protect` and `[worktree] link`, `[supervisor] allowed_roles`, and the base sha.
+  Those are user or project config, read when the goal starts (the budget is then stored on the goal
+  and used on resume instead of the current settings).
+- **Resume.** `ah goal resume` reclaims an expired lease. A node whose attempt finished (`ready`, head
+  sha recorded) and that was `merging` resumes into integration: after `recover()` the merge runs
+  again, idempotent by its key, with no new executor or reviewer call and no extra attempt. Only
+  attempts that were `running` or `verifying` are discarded (worktree removed, branch kept,
+  `discard:` receipt) and re-run as attempt N+1; if no attempt is left the node ends `failed`.
+  Reconciling a finished-but-unrecorded attempt is S1b.
+- **No dead ends.** An unexpected exception parks the goal in phase `halted` (not terminal, accepted
+  by `resume`) after closing what it can: an exception from `backend.run` ends the attempt and the
+  node `failed` (the usage carried by quota and budget exceptions is added to the goal); a failed
+  compare-and-swap `update-ref` or a database error after `update-ref` leaves the branch ahead of
+  `verified_head`, which `recover()` moves back on resume. A fix base that no longer merges cleanly
+  puts the fix node in `needs_human`. A start that fails before the nodes exist removes the goal row
+  and the worktree and branch it created. `needs_human` stays terminal (a decision for a person).
+- **Lease options.** `[supervisor] heartbeat_seconds` must be positive and less than `lease_seconds`
+  (checked at start and resume), and any error while renewing the lease, not only a lost fence,
+  stops the runner.
 
 ## Resolved review issues
 

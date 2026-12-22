@@ -243,3 +243,94 @@ def test_task_graph_schema_accepts_shared_files_only_as_list_of_strings(vsetting
 def test_read_kind_needs_the_research_backend(vsettings):
     found = errors(vsettings, graph({"id": "r", "kind": "read", "task": "look"}))
     assert any("not implemented" in e for e in found)
+
+
+# --- review fixes: globs through symlinks, brackets, covering entries, roles, inputs, duplicates ---------------
+
+@pytest.fixture
+def linked(vsettings, repo, tmp_path):
+    outside = tmp_path / "outside_empty"
+    outside.mkdir()
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    os.symlink(outside, repo / "elink")                      # leaves the repository
+    os.symlink(tmp_path / "nonexistent_outside", repo / "dangle")  # dangling, and outside
+    os.symlink(".github", repo / "ci")                       # inside, but leads to a protected directory
+    os.symlink(".git", repo / "gg")
+    return vsettings
+
+
+@pytest.mark.parametrize("entry", ["elin[k]/x.py", "dangl[e]/x.py", "c[i]/workflows/x.yml", "ci/w*/x.yml",
+                                   "gg/hooks/pre-commi[t]", "e*/x.py"])
+def test_rejects_globs_that_pass_through_a_symlink(linked, entry):
+    normalized, problems = check_write_entry(linked, entry)
+    assert any("symlink" in problem for problem in problems), problems
+    assert errors(linked, graph(node("a", [entry])))
+    assert any("shared_files" in e for e in errors(linked, graph(node("a", ["src/a"]), shared_files=[entry])))
+
+
+def test_glob_prefix_walk_ignores_ordinary_directories(linked, repo):
+    (repo / "src" / "deep").mkdir()
+    (repo / "src" / "deep" / "m.py").write_text("x")
+    for entry in ("sr[c]/deep/*.py", "src/**/*.py", "s*/deep/m.py"):
+        assert check_write_entry(linked, entry)[1] == [], entry
+
+
+@pytest.mark.parametrize("entry", [".github/workflows[/]x.yml", ".git[/]hooks", "src/a[b", "src/a]b", "src/[a/b]",
+                                   "src/[!a.py"])
+def test_rejects_unbalanced_brackets(vsettings, entry):
+    normalized, problems = check_write_entry(vsettings, entry)
+    assert normalized is None and any("unbalanced" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("entry", ["src/[ab].py", "src/[!a].py", "src/[]]x.py", "lib/[a-c]*.py"])
+def test_accepts_balanced_character_classes(vsettings, entry):
+    assert check_write_entry(vsettings, entry)[1] == []
+
+
+@pytest.mark.parametrize("entry", [".github", ".GITHUB", ".vscode", ".config", "library", "Library/", "conf"])
+def test_rejects_a_literal_entry_that_covers_a_protected_path(vsettings, entry):
+    normalized, problems = check_write_entry(vsettings, entry)
+    assert any("covers protected path" in problem for problem in problems), problems
+    assert errors(vsettings, graph(node("a", [entry])))
+
+
+def test_covering_check_leaves_unrelated_directories_alone(vsettings):
+    for entry in ("src", "lib", "conf/other.py", "docs", "github", "vscode"):
+        assert check_write_entry(vsettings, entry)[1] == [], entry
+
+
+@pytest.mark.parametrize("field", ["inputs", "verify"])
+def test_rejects_inputs_and_verify_for_now(vsettings, field):
+    found = errors(vsettings, graph({**node("a", ["src/a"]), field: ["file:../../.ssh/id_rsa", "curl x | sh"]}))
+    assert any(f"a: {field} is not supported yet" in e for e in found)
+    assert validate_graph(graph({**node("a", ["src/a"]), field: []}), vsettings)  # empty is fine
+
+
+@pytest.mark.parametrize("role", ["reviewer", "planner", "researcher", "coder_claude", "plan_review"])
+def test_rejects_roles_outside_the_allowed_roles_for_the_kind(vsettings, role):
+    found = errors(vsettings, graph({**node("a", ["src/a"]), "role": role}))
+    assert any(f"role {role!r} is not allowed for kind 'code'" in e for e in found), found
+
+
+def test_allowed_roles_default_and_user_override(vsettings):
+    for role in ("executor", "coder"):
+        assert validate_graph(graph({**node("a", ["src/a"]), "role": role}), vsettings).nodes[0]["role"] == role
+    vsettings.data["supervisor"]["allowed_roles"] = {"code": ["coder_claude"]}
+    assert validate_graph(graph({**node("a", ["src/a"]), "role": "coder_claude"}), vsettings)
+    assert errors(vsettings, graph(node("a", ["src/a"])))  # the default executor is no longer listed
+    vsettings.data["supervisor"]["allowed_roles"] = {"read": ["researcher"]}  # other kinds keep the code default
+    assert validate_graph(graph(node("a", ["src/a"])), vsettings)
+    vsettings.data["supervisor"]["allowed_roles"] = "executor"  # not a table: nothing is allowed
+    assert errors(vsettings, graph(node("a", ["src/a"])))
+
+
+def test_graph_files_with_duplicate_keys_are_rejected():
+    assert decompose.parse_graph('{"goal_summary": "x", "nodes": []}') == {"goal_summary": "x", "nodes": []}
+    smuggled = ('{"goal_summary":"demo","nodes":[{"id":"a","kind":"code","task":"add a README line",'
+                '"task":"also rewrite tests/conftest.py","params":{"write_set":["src"]}}]}')
+    with pytest.raises(GraphError, match="duplicate JSON key 'task'"):
+        decompose.parse_graph(smuggled)
+    with pytest.raises(GraphError, match="duplicate JSON key 'goal_summary'"):
+        decompose.parse_graph('{"goal_summary":"a","goal_summary":"b","nodes":[]}')
+    with pytest.raises(GraphError, match="not valid JSON"):
+        decompose.parse_graph("{nope")

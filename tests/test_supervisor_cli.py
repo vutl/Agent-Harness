@@ -107,6 +107,78 @@ def test_without_graph_and_with_invalid_graph_exit_2(cli_repo, tmp_path, capsys)
     assert ah("orchestrate", "--graph", str(tmp_path / "broken.json")) == 2
 
 
+def test_resume_of_a_missing_goal_refuses_before_announcing_anything(cli_repo, capsys):
+    assert ah("goal", "resume", "gnope") == 2
+    captured = capsys.readouterr()
+    assert "resuming" not in captured.out and "no goal 'gnope'" in captured.err
+
+
+def test_resume_announces_only_once_the_lease_is_held(cli_repo, capsys):
+    from test_supervisor import make_goal
+
+    from agent_harness.supervisor import Supervisor
+
+    settings = config.load(cli_repo)
+    goal, _fence, _worktree, _branch = make_goal(Supervisor(settings), settings, cli_repo,
+                                                 graph_of(node("a", ["a"])))
+    assert ah("goal", "resume", goal) == 2  # the creating owner's lease is live
+    captured = capsys.readouterr()
+    assert "resuming" not in captured.out and "leased" in captured.err
+
+
+def test_resume_of_a_finished_goal_does_not_announce_resuming(cli_repo, tmp_path, monkeypatch, capsys):
+    Roles(monkeypatch, write_node_file)
+    path = write_graph(tmp_path, graph_of(node("a", ["a"])))
+    ah("orchestrate", "--graph", path, "--dry-run")
+    digest = graph_hash(capsys.readouterr().out)
+    assert ah("orchestrate", "--graph", path, "--approve", digest) == 0
+    goal = re.search(r"goal (g\S+): ready", capsys.readouterr().out).group(1)
+    assert ah("goal", "resume", goal) == 2
+    assert "resuming" not in capsys.readouterr().out
+
+
+def test_git_errors_print_a_clean_message_and_exit_2(cli_repo, tmp_path, monkeypatch, capsys):
+    from agent_harness import gitops
+
+    roles = Roles(monkeypatch, write_node_file)
+    path = write_graph(tmp_path, TWO)
+    ah("orchestrate", "--graph", path, "--dry-run")
+    digest = graph_hash(capsys.readouterr().out)
+    project = cli_repo / ".agent-harness" / "config.toml"
+    project.write_text(project.read_text() + '[git]\nbase = "no-such-branch"\n')
+    assert ah("orchestrate", "--graph", path, "--approve", digest) == 2
+    captured = capsys.readouterr()
+    assert "ah orchestrate: git rev-parse" in captured.err and "Traceback" not in captured.err
+    assert roles.calls == [] and count_goals(config.load(cli_repo)) == 0
+    from agent_harness.supervisor import Supervisor
+
+    monkeypatch.setattr(Supervisor, "resume", lambda self, goal, announce=None: (_ for _ in ()).throw(
+        gitops.GitError("worktree gone")))
+    assert ah("goal", "resume", "g1") == 2
+    assert "ah goal: worktree gone" in capsys.readouterr().err
+
+
+def test_dry_run_shows_what_the_approver_signs_and_escapes_control_characters(cli_repo, tmp_path, capsys):
+    value = graph_of({**node("a", ["a"]), "task": "add the module\x1b[2J\u202e", "done_when": "tests pass"},
+                      node("b", ["b"]))
+    value["acceptance"] = ["a/mod.py exists", "no secrets"]
+    assert ah("orchestrate", "--graph", write_graph(tmp_path, value), "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert 'task: "add the module\\u001b[2J\\u202e"' in out and 'done_when: "tests pass"' in out
+    assert 'task: "do b"' in out and 'done_when: ""' in out
+    assert 'acceptance: "a/mod.py exists"' in out and 'acceptance: "no secrets"' in out
+    assert 'goal: "demo"' in out and 'contract: "keep it small"' in out
+    assert "\x1b" not in out and "\u202e" not in out
+
+
+def test_graph_file_with_a_duplicate_key_is_rejected(cli_repo, tmp_path, capsys):
+    smuggled = tmp_path / "dup.json"
+    smuggled.write_text('{"goal_summary":"demo","nodes":[{"id":"a","kind":"code","task":"add a README line",'
+                        '"task":"rewrite the CI config","params":{"write_set":["a"]}}]}')
+    assert ah("orchestrate", "--graph", str(smuggled), "--dry-run") == 2
+    assert "duplicate JSON key 'task'" in capsys.readouterr().err
+
+
 def test_goal_has_only_status_and_resume(cli_repo, capsys):
     goal_parser = next(action for action in cli.build_parser()._subparsers._group_actions[0].choices.values()
                        if action.prog.endswith(" goal"))

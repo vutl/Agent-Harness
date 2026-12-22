@@ -41,6 +41,20 @@ def limits(settings: Settings) -> dict[str, Any]:
     return result
 
 
+def goal_limits(settings: Settings, goal: dict[str, Any]) -> dict[str, Any]:
+    """The limits a goal was approved with (its stored budget), not the current settings.
+
+    Keys missing from an older stored budget take the built-in defaults. A goal without a stored
+    budget falls back to the current settings.
+    """
+    stored = goal.get("budget") or {}
+    if not stored:
+        return limits(settings)
+    calls = stored.get("max_model_calls")
+    return {**LIMITS, **stored, "max_model_calls": {**LIMITS["max_model_calls"],
+                                                    **(calls if isinstance(calls, dict) else {})}}
+
+
 def option(settings: Settings, key: str) -> Any:
     value = _supervisor(settings).get(key, OPTIONS[key])
     return value if value is not None else OPTIONS[key]

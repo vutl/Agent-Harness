@@ -99,6 +99,29 @@ def entries_overlap(first: str, second: str) -> bool:
 
 # --- write-set rules ------------------------------------------------------------
 
+def _brackets_balanced(part: str) -> bool:
+    """Every ``[`` opens a class that closes, and no ``]`` stands alone (fnmatch's reading of a class)."""
+    index = 0
+    while index < len(part):
+        char = part[index]
+        if char == "[":
+            end = index + 1
+            if end < len(part) and part[end] in "!^":
+                end += 1
+            if end < len(part) and part[end] == "]":
+                end += 1  # a leading ']' is a member of the class
+            while end < len(part) and part[end] != "]":
+                end += 1
+            if end >= len(part):
+                return False
+            index = end + 1
+        elif char == "]":
+            return False
+        else:
+            index += 1
+    return True
+
+
 def _normalize(entry: Any) -> tuple[str | None, str | None]:
     """Raw-text rules first, then collapse ``.`` and ``//``. Returns (normalised, error)."""
     if not isinstance(entry, str) or not entry.strip():
@@ -114,6 +137,8 @@ def _normalize(entry: Any) -> tuple[str | None, str | None]:
         return None, "'..' component"
     if any(part.casefold() == ".git" for part in raw):
         return None, "'.git' component"
+    if not all(_brackets_balanced(part) for part in raw):
+        return None, "unbalanced '[' or ']' in a path component"  # '[/]' could be read as a class matching '/'
     parts = [part for part in raw if part not in ("", ".")]
     if not parts:
         return None, "empty path"
@@ -146,6 +171,13 @@ def _links(settings: Settings) -> list[str]:
 
 def _literal_errors(settings: Settings, path: str) -> list[str]:
     problems = gitops.protected_violations(settings, [path])
+    parts = _components(path)
+    links = {tuple(_components(link)) for link in _links(settings)}
+    for protected in _protected_set(settings):
+        # a directory that contains a protected path would hand that path to the node (".github", ".config")
+        if tuple(protected) not in links and len(parts) < len(protected) and protected[:len(parts)] == parts:
+            problems.append(f"{path}: covers protected path {'/'.join(protected)}")
+            break
     folded = path.casefold()
     for link in _links(settings):
         link_folded = link.casefold()
@@ -190,6 +222,30 @@ def _glob_errors(settings: Settings, entry: str) -> list[str]:
     return problems
 
 
+def _prefix_symlink_errors(root: Path, entry: str, parts: list[str]) -> list[str]:
+    """Fail closed: a glob may not pass through a symlink.
+
+    Each directory level in front of the last component is expanded (literal levels as they are, glob
+    levels with ``root.glob``) and any match that is a symlink, a dangling one included, rejects the
+    entry: what ``elin[k]/x.py`` or ``ci/w*/x.yml`` reach through the link is not what its text says.
+    """
+    for depth in range(1, len(parts)):
+        prefix = "/".join(parts[:depth])
+        if is_glob(prefix):
+            try:
+                matches = list(islice(root.glob(prefix), MAX_GLOB_MATCHES + 1))
+            except (ValueError, NotImplementedError, OSError) as exc:
+                return [f"{entry}: invalid glob ({exc})"]
+            if len(matches) > MAX_GLOB_MATCHES:
+                return [f"{entry}: prefix {prefix!r} matches more than {MAX_GLOB_MATCHES} paths"]
+        else:
+            matches = [root / prefix]
+        for match in matches:
+            if match.is_symlink():
+                return [f"{entry}: glob passes through the symlink {match.relative_to(root).as_posix()}"]
+    return []
+
+
 def check_write_entry(settings: Settings, entry: Any) -> tuple[str | None, list[str]]:
     """Validate one ``write_set`` entry; returns (normalised entry, problems)."""
     normalized, error = _normalize(entry)
@@ -205,7 +261,7 @@ def check_write_entry(settings: Settings, entry: Any) -> tuple[str | None, list[
     if not is_glob(normalized):
         problems = _literal_errors(settings, normalized) + _resolved_errors(settings, root, normalized)
         return normalized, problems
-    problems = _glob_errors(settings, normalized)
+    problems = _glob_errors(settings, normalized) or _prefix_symlink_errors(root, normalized, parts)
     if problems:
         return normalized, problems
     try:
@@ -305,6 +361,45 @@ def graph_hash(graph: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(graph, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+DEFAULT_ALLOWED_ROLES = {"code": ["executor", "coder"]}
+
+
+def allowed_roles(settings: Settings, kind: str) -> list[str]:
+    """Roles a node of ``kind`` may use: ``[supervisor] allowed_roles.<kind>`` (user layer), else the default.
+
+    A graph picks the role, so it must not pick a role the user never meant for code nodes (a reviewer or
+    planner role has a different sandbox). Fallback hops of an allowed role are not listed: each hop is
+    checked against ``[models] allowed`` by ``run_role``. Note that Claude-engine roles are not given
+    ``add_dirs``, so ``write_git=False`` relies on their permission mode there.
+    """
+    configured = settings.section("supervisor").get("allowed_roles")
+    if configured is None:
+        table = DEFAULT_ALLOWED_ROLES
+    elif isinstance(configured, dict):
+        table = {**DEFAULT_ALLOWED_ROLES, **configured}
+    else:
+        table = {}  # not a table: nothing is allowed
+    entry = table.get(kind) or []
+    return [str(role) for role in entry] if isinstance(entry, list) else []
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found:
+            raise GraphError(f"duplicate JSON key {key!r}: a parser would silently keep only one of them")
+        found[key] = value
+    return found
+
+
+def parse_graph(text: str) -> Any:
+    """``json.loads`` for a graph file; a duplicate key (``task`` twice, say) is an error, never last-one-wins."""
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+    except json.JSONDecodeError as exc:
+        raise GraphError(f"not valid JSON: {exc}") from exc
+
+
 def validate_graph(graph: Any, settings: Settings) -> ValidatedGraph:
     if not isinstance(graph, dict):
         raise GraphError("graph must be a JSON object")
@@ -354,6 +449,13 @@ def validate_graph(graph: Any, settings: Settings) -> ValidatedGraph:
                 dep_edges.append((dep, node_id))
         backend_name = raw.get("backend") or DEFAULT_BACKEND[raw["kind"]]
         role = raw.get("role") or DEFAULT_ROLE
+        for unused in ("inputs", "verify"):  # S1a does not read them; they are validated when a slice uses them
+            if raw.get(unused):
+                errors.append(f"{node_id}: {unused} is not supported yet: leave it empty")
+        permitted = allowed_roles(settings, raw["kind"])
+        if role not in permitted:
+            errors.append(f"{node_id}: role {role!r} is not allowed for kind {raw['kind']!r} "
+                          f"([supervisor] allowed_roles; allowed: {', '.join(permitted) or 'none'})")
         params = raw.get("params") or {}
         write_set: list[str] = []
         try:
