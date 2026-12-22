@@ -32,6 +32,7 @@ from . import __version__, gitops
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
 from .core import hostexec, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
+from .core.events import human_only
 from .core.providers import Message, ProviderError, ToolCall, resolve_key
 from .core.tools import Context, tool_set
 from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
@@ -215,11 +216,11 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         line(config.exists(), f"project config: {config if config.exists() else 'missing (ah init)'}")
         tests = settings.section("tests").get("command")
         line(bool(tests), f"tests: {tests or 'not set'}")
-        mode = ("user opt-in (a foreground `ah do` runs the test command unsandboxed without asking; "
-                "orchestrate and serve stay blocked, and an MCP job still asks for approval)"
+        mode = ("user opt-in (a foreground `ah do` at a terminal runs the test command unsandboxed without asking; "
+                "orchestrate, serve and MCP jobs never run host tests)"
                 if hostexec.opt_in(settings)
-                else "blocked by default; `ah do` (also as an MCP job) asks for approval per run "
-                     "(ah approve <id> from a terminal); orchestrate and serve stay blocked")
+                else "blocked by default; a foreground `ah do` asks for approval per run "
+                     "(ah approve <id> from a terminal); orchestrate, serve and MCP jobs never run host tests")
         line(None, f"host tests [{hostexec.project_id(settings)}]: {mode}")
         line(None, "warning: worktrees and command allowlists are not a sandbox; S3 is the real fix")
         rules = [n for n in settings.section("project").get("rules") or [] if (settings.root / n).is_file()]
@@ -595,7 +596,9 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
         from .pipeline import VERDICT_SCHEMA, prompt, review_with_retry
 
         base = args.base or settings.section("git").get("base", "main")
-        diff = gitops.git("diff", f"{base}...HEAD", cwd=root) + "\n" + gitops.git("diff", "HEAD", cwd=root)
+        no_drivers = ("--no-ext-diff", "--no-textconv")  # a repository's diff/textconv programs never run here
+        diff = (gitops.git("diff", *no_drivers, f"{base}...HEAD", cwd=root) + "\n"
+                + gitops.git("diff", *no_drivers, "HEAD", cwd=root))
         call, verdict = review_with_retry(
             lambda text: run_role(settings, "reviewer", text, cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir,
                                   wait_for_quota=False),
@@ -763,13 +766,16 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
         sys.exit(f"no approval {args.id!r}; pending: " + (", ".join(a["id"] for a in store.approvals()) or "none"))
     approve = args.func_name == "approve"
     human = False
-    if approve and approval["action"] == hostexec.ACTION:
-        # Running the repository's test command on the host: only a person at a terminal can allow it.
+    if approve and human_only(approval):
+        # Running the repository's test command or a chat session's shell command on the host: only a person at
+        # a terminal can allow it.
         if os.environ.get("AGENT_HARNESS_SURFACE") == "mcp" or not hostexec.tty_available():
-            sys.exit(f"approval {args.id} runs the repository's test command on this machine unsandboxed; "
-                     "approve it yourself from an interactive terminal (`ah approve` needs a tty), "
-                     "not from a script, an agent or MCP")
-        print(hostexec.printable(approval["detail"].get("summary") or approval["title"], multiline=True))
+            sys.exit(f"approval {args.id} runs code on this machine unsandboxed (the repository's test command or "
+                     "a shell command); approve it yourself from an interactive terminal "
+                     "(`ah approve` needs a tty), not from a script, an agent or MCP")
+        summary = hostexec.printable(approval["detail"].get("summary") or approval["title"], multiline=True)
+        print(summary)
+        hostexec.write_tty(summary)  # also on the terminal itself: redirecting stdout cannot hide the command
         if hostexec.read_tty_line(f"Type 'approve {args.id}' to allow it: ") != f"approve {args.id}":
             sys.exit("not approved: the confirmation did not match")
         human = True

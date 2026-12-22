@@ -15,12 +15,14 @@ command = "{tests}"
 timeout = 1800
 
 [worktree]
-# Untracked runtime inputs to symlink into each worktree (never staged), e.g.
-# link = [".env", "node_modules"]
+# Untracked, non-secret runtime inputs to symlink into each worktree (never staged), e.g.
+# link = ["node_modules"]
+# A repository cannot link secret files (.env, keys), .claude, .codex, .github, .envrc, .vscode or .mcp.json:
+# link those from your own user config instead.
 link = []
 
 [safety]
-# Added to the built-in protected paths (.env, keys, node_modules, ...).
+# Added to the built-in protected paths (.env, keys, node_modules, .claude, .codex, .mcp.json, .envrc, ...).
 protect_extra = []
 max_file_mb = 5
 
@@ -35,6 +37,7 @@ max_rounds = 2
 # Run a web research step before planning.
 research = false
 
-# Override a role for this project only, e.g.:
+# Narrow a role for this project only, e.g. (effort: minimal|low|medium|high|xhigh|max; max_turns can only be
+# lowered; a model is honoured only when it is on the [models] allowed list in your user config):
 # [roles.executor]
-# model = "gpt-6-luna"
+# effort = "medium"

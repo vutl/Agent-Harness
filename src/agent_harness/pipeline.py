@@ -165,6 +165,29 @@ def feedback_text(issues: list[dict[str, Any]]) -> str:
         for issue in issues)
 
 
+DIFF_CAP = 200_000  # characters of diff put in a reviewer's prompt; a larger diff goes to a file too
+
+
+def review_diff(cwd: Path, base: str, head: str, directory: Path, name: str) -> tuple[str, list[Path]]:
+    """``(diff text for the prompt, directories the reviewer must be able to read)``.
+
+    The harness runs git, never the reviewer (a Claude worker has no shell). A diff up to ``DIFF_CAP`` characters
+    is inlined. A larger one is written whole to ``directory/<name>.diff`` (inside the run's log directory) and the
+    prompt carries the stat, the first ``DIFF_CAP`` characters and that path: a Claude reviewer (plan mode) gets
+    ``directory`` through ``--add-dir`` (the second item), a Codex reviewer reads the path in its read-only sandbox."""
+    full = gitops.diff_text(cwd, base, head)
+    if len(full) <= DIFF_CAP:
+        return full or "(no changes)", []
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.diff"
+    path.write_text(full, encoding="utf-8")
+    stat = gitops.diff_text(cwd, base, head, stat=True)
+    text = (f"(The diff is {len(full):,} characters, too long to inline. The whole of it is in the file {path}: "
+            f"read it for the rest. Below: the stat, then the first {DIFF_CAP:,} characters.)\n\n{stat}\n"
+            f"{full[:DIFF_CAP]}\n… [diff truncated here; the rest is in {path}]")
+    return text, [directory]
+
+
 def tests_command(settings: Settings, override: str | None = None) -> str:
     template = override or str(settings.section("tests").get("command") or "")
     return template.format(root=shlex.quote(str(settings.root))) if template else ""
@@ -218,6 +241,20 @@ class TestRun(tuple):
         return self[0], self[1], self.outcome, self.policy
 
 
+def tests_timeout(settings: Settings) -> int:
+    """Seconds a test command may run: the user layer's ``[projects."<id>".tests] timeout`` for this project (the id
+    is the absolute path of the main checkout, as for the opt-in) when it has one, else ``[tests] timeout``. A
+    repository's own ``projects`` entry is read through the same merge, which only lets it lower the limit."""
+    default = settings.section("tests").get("timeout", 1800)
+    projects = settings.data.get("projects")
+    project = projects.get(hostexec.project_id(settings)) if isinstance(projects, dict) else None
+    tests = project.get("tests") if isinstance(project, dict) else None
+    own = tests.get("timeout") if isinstance(tests, dict) else None
+    if isinstance(own, bool) or not isinstance(own, int | float) or own < 0:
+        own = None
+    return int(default if own is None else own)
+
+
 def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestOutcome:
     command = tests_command(settings, override)
     if not command:
@@ -229,7 +266,7 @@ def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | 
         return TestOutcome("blocked", f"tests not run: {allowed.reason}", policy=True)
     if allowed.mode == "approved":
         hostexec.mark_used()
-    timeout = int(settings.section("tests").get("timeout", 1800))
+    timeout = tests_timeout(settings)
     blocked = False
     try:
         completed = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, text=True, timeout=timeout,
@@ -273,6 +310,10 @@ def judge_outcome(outcome: str, summary: str, output: str, baseline: set[str]) -
 
 class RunCollision(RuntimeError):
     pass
+
+
+class AgentConfigChanged(RuntimeError):
+    """``.claude/``, ``.codex/``, ``.mcp.json`` or ``.envrc`` appeared or changed in a worktree during the run."""
 
 
 def generated_id(prefix: str = "") -> str:
@@ -510,6 +551,15 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     baseline_sha = (gitops.git("rev-parse", "--verify", "--end-of-options", f"{baseline_ref}^{{commit}}", cwd=root)
                     if baseline_ref is not None else None)
     run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000])
+    # What a worker or the shell reads when it starts here (.claude/, .codex/, .mcp.json, .envrc): recorded now, and
+    # checked before every agent call. If it appeared or changed, the run stops: nothing the agent wrote there runs.
+    config_before = gitops.agent_config_fingerprint(worktree)
+
+    def config_changed() -> str:
+        changed = gitops.agent_config_changes(worktree, config_before)
+        return ("agent/shell configuration appeared or changed in the worktree since the run started ("
+                + ", ".join(changed[:10]) + "); not running another agent") if changed else ""
+
     protect = ", ".join(settings.protect() + list(settings.section("worktree").get("link") or []))
     command = tests_command(settings, tests_override)
     tests = command or "no test command configured"
@@ -560,6 +610,11 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if token_cap is None:
             return None
         return token_cap - sum(quota_tokens(usage) or 0 for usage in call_usages)
+
+    def config_blocked(reason: str) -> ExecOutcome:
+        run.meta(reason=reason)
+        run.log(f"BLOCKED — {reason}")
+        return conclude("blocked")
 
     # The host-test policy is checked before the baseline or any model call: without a user opt-in or this
     # run's approval, nothing is spent on a run that could not be tested.
@@ -614,6 +669,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if left is not None and left <= 0:
             run.log("token budget spent; not starting another executor call")
             return conclude("budget_stopped")
+        if reason := config_changed():
+            return config_blocked(reason)
         rounds_run += 1
         round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
         result = run_role(settings, executor,
@@ -655,14 +712,25 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if left is not None and left <= 0:
             run.log("token budget spent; not starting the reviewer")
             return conclude("budget_stopped")
+        # The harness runs git and hands the reviewer the diff (a Claude reviewer has no shell).
+        diff_dir = run.dir / "diffs"
         if round_number == 1 or not open_issues:
+            diff, read_dirs = review_diff(worktree, base, "HEAD", diff_dir, f"review.r{round_number}")
             review_prompt = prompt("review", settings, branch=resolved_branch, base=base, task=task, plan=plan,
-                                   tests=test_report)
+                                   tests=test_report, diff=diff)
         else:
             # Re-reviewing the whole branch every round costs the most tokens and
             # finds new nits each time; check the fixes and their side effects.
+            diff, read_dirs = review_diff(worktree, round_start, "HEAD", diff_dir, f"review.r{round_number}")
             review_prompt = prompt("review_fix", settings, branch=resolved_branch, since=round_start, task=task,
-                                   issues=feedback_text(open_issues), tests=test_report)
+                                   issues=feedback_text(open_issues), tests=test_report, diff=diff)
+        review_kwargs: dict[str, Any] = {"read_dirs": read_dirs} if read_dirs else {}
+
+        def call_reviewer(text: str, extra: dict[str, Any] = review_kwargs) -> Any:  # bound now: B023
+            if reason := config_changed():
+                raise AgentConfigChanged(reason)
+            return run_role(settings, "reviewer", text, cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir,
+                            wait_for_quota=False, **extra, **call_kwargs())
 
         def count_review(call: Any) -> None:
             nonlocal reviewer_calls
@@ -670,11 +738,13 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             reviewer_calls += 1
             record_calls()
 
-        review_call, review = review_with_retry(
-            lambda text: run_role(settings, "reviewer", text, cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir,
-                                  wait_for_quota=False, **call_kwargs()),
-            review_prompt, on_call=count_review, can_retry=lambda: (left := tokens_left()) is None or left > 0,
-            on_invalid=lambda text, n=round_number: run.save(f"review.r{n}.invalid.txt", text))
+        try:
+            review_call, review = review_with_retry(
+                call_reviewer, review_prompt, on_call=count_review,
+                can_retry=lambda: (left := tokens_left()) is None or left > 0,
+                on_invalid=lambda text, n=round_number: run.save(f"review.r{n}.invalid.txt", text))
+        except AgentConfigChanged as changed:
+            return config_blocked(str(changed))
         run.save(f"review.r{round_number}.raw.txt", review_call.text)
         if review_call.capped:
             run.log("reviewer call stopped at the token cap")
@@ -763,3 +833,6 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
         # However the run ends (any status, an exception, a signal that unwinds the stack), no approval of
         # its own stays pending for someone to answer later.
         hostexec.expire_run_approvals(settings, run.id)
+        # A SIGTERM during the approval wait left SIGTERM ignored so a second one could not cut this cleanup short
+        # (the blocked status and the report are written by now); put the previous handler back.
+        hostexec.restore_sigterm()

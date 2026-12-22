@@ -415,8 +415,10 @@ When a node hits `QuotaExhausted` after its allowed account failover:
    - `park` (opt-in, e.g. for benchmark runs): `quota_parked`, `wake_at` from §3.5, then resume from
      the checkpoint on the same attempt branch with the same role.
 3. **Safety condition for claude-engine edit roles on code nodes.** `coder_gm` / `executor_gm` run
-   `claude -p --permission-mode dontAsk` with interpreter Bash patterns and no OS sandbox, i.e.
-   outside `shell_policy`. Therefore:
+   `claude -p --permission-mode dontAsk` with no OS sandbox, i.e. outside `shell_policy`. Since the
+   hotfix a Claude worker has no `Bash` tool at all (`Bash` entries in a tool set are dropped, and
+   `--restricted --strict-mcp-config --tools <file tools>` apply), so it edits files but runs no command;
+   reviewers get the diff from the harness. Therefore:
    - the fallback policy is read from the user layer only; a repo layer cannot set it;
    - the preferred target is an `engine="api"` role through `[providers.9router]`, which applies
      `tools.decide` / `shell_policy`;
@@ -632,10 +634,14 @@ integration and `final_verify`. `execute` checks it before the baseline, so a co
 `env_blocked` with no model call. The per-run approval that `ah do` can ask for is never available to
 the supervisor, goal resume or `ah serve`, with `[tests] baseline = false` too (the preflight is separate from
 the baseline), and `integrate.merge_node` and `integrate.final_verify` end `blocked` (a node `env_blocked`, the
-goal `partial` with `final_tests:blocked`), never `passed`. (An MCP job is the one background caller that can
-hold an approval, because it runs `ah do`; it never takes the opt-in.) The user-layer key is the absolute path
-of the main checkout (`ah doctor` prints it). The tty / typed-id confirmation of `ah do`'s approval is
-same-user trust, not proof that a human approved: against an agent that has a shell as you, the boundary is the
+goal `partial` with `final_tests:blocked`), never `passed`. (An MCP job runs `ah do` too, but it never runs
+host tests either: with a project test command it ends `blocked` at once, with no approval row and no model
+call, and it never takes the opt-in; `ah approve` refuses an MCP surface. Run `ah do` in your own terminal.
+`ah serve` denies interpreters, script runners and test runners in chat sessions.) The user-layer key is the
+absolute path of the main checkout (`ah doctor` prints it). The tty / typed-id confirmation of `ah do`'s
+approval is same-user trust, not proof that a human approved (a process running as you can always reach the
+approval store, and the tty check cannot tell a person from a program that owns your terminal): against an
+agent that has a shell as you, the boundary is the
 coordinator's own permission prompts, and deny rules there are defence in depth. This is a stop-gap and not a
 sandbox; S3 is the fix. The repository's config can only narrow what the user layer allows (an allowlist: it
 cannot set `[git] merge`, `[prices]`, `[mcp]`, budgets or permissions), and a supervisor worker is a plain

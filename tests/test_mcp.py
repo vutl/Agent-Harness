@@ -1,6 +1,8 @@
+import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -67,7 +69,7 @@ def test_do_starts_one_background_job_at_a_time(repo, monkeypatch):
     result = call("harness_do", repo=str(repo), task="add a feature", plan="1. do it", research=False)
     assert not result["isError"] and "started do run do-" in result["content"][0]["text"]
     job_id, kind, argv = started[0]
-    assert kind == "do" and argv[:3] == [sys.executable, "-m", "agent_harness.cli"]
+    assert kind == "do" and argv[:4] == [sys.executable, "-P", "-m", "agent_harness.cli"]
     assert {"--task", "--plan", "--no-research", "--run-id", job_id} <= set(argv)
     settings = config.load(repo)
     assert (settings.state_dir / "tasks" / f"{job_id}.md").read_text() == "add a feature"
@@ -247,6 +249,59 @@ def wait_for(predicate, seconds=10):
             return True
         time.sleep(0.1)
     return False
+
+
+def test_every_python_command_line_the_harness_builds_carries_dash_P():
+    """``python -m`` puts the current directory (the repository) first on ``sys.path``: a planted
+    ``agent_harness/`` there would run on the host. ``-P`` keeps it off, so every ``sys.executable`` command line in
+    the package (the job runner, the MCP job, the launch agent) names it right after the interpreter."""
+    src = Path(__file__).resolve().parents[1] / "src" / "agent_harness"
+    found = []
+    for path in src.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"sys\.executable(?P<rest>[^\n]*)", text):
+            rest = match.group("rest")
+            if rest.lstrip().startswith(("]", ")", "=", "!=", "==")) or "import" in match.group(0):
+                continue  # not a command line: a comparison or a bare reference
+            found.append((path.name, rest))
+            assert rest.startswith(', "-P"'), (path.name, match.group(0))
+    assert {name for name, _ in found} >= {"jobs.py", "mcp.py", "serve.py"}
+
+
+def test_dash_P_keeps_a_planted_agent_harness_in_the_cwd_off_sys_path(tmp_path):
+    (tmp_path / "agent_harness").mkdir()
+    (tmp_path / "agent_harness" / "__init__.py").write_text("raise SystemExit('PLANTED-PACKAGE-IMPORTED')\n")
+    code = "import sys; print(sys.path)"
+    plain = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    protected = subprocess.run([sys.executable, "-P", "-c", code], cwd=tmp_path, capture_output=True, text=True,
+                               timeout=30)
+    assert protected.returncode == 0
+    with_dash_p = ast.literal_eval(protected.stdout.strip())
+    assert str(tmp_path) not in with_dash_p and "" not in with_dash_p
+    without = ast.literal_eval(plain.stdout.strip())
+    assert "" in without or str(tmp_path) in without  # control: without -P the cwd is on sys.path
+    imported = subprocess.run([sys.executable, "-P", "-c", "import agent_harness; print(agent_harness.__file__)"],
+                              cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert "PLANTED-PACKAGE-IMPORTED" not in imported.stdout + imported.stderr
+    assert str(tmp_path) not in imported.stdout
+
+
+def test_jobs_start_runs_the_runner_with_dash_P(repo, monkeypatch):
+    settings = config.load(repo)
+    seen = []
+    real = subprocess.Popen
+
+    def spy(command, *args, **kwargs):
+        seen.append(command)
+        return real(command, *args, **kwargs)
+
+    monkeypatch.setattr(jobs.subprocess, "Popen", spy)
+    jobs.start(settings, "dash-p", "test", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=repo)
+    try:
+        [command] = seen
+        assert command[:4] == [sys.executable, "-P", "-m", "agent_harness.jobs"]
+    finally:
+        jobs.cancel(settings, "dash-p")
 
 
 def test_jobs_run_record_exit_codes_and_cancel(repo):

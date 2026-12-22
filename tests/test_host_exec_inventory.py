@@ -24,7 +24,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     "engines.py": ("H2", "H3"),
     "core/tools.py": ("H4",),
     "pipeline.py": ("H5",),
-    "serve.py": ("H6",),
+    "serve.py": ("H6", "H10"),
     "ship.py": ("H7",),
     "jobs.py": ("H8",),
     "cli.py": ("H9",),

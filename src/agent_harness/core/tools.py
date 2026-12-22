@@ -99,6 +99,9 @@ class Context:
     denied: set[str] = field(default_factory=set)
     memory: Any = None                        # core.memory.Memory for the memory tools
     edited: bool = False                      # the session changed files: test runners need an answer
+    # Unattended sessions (``ah serve``): interpreters, script runners and test runners are denied, not asked
+    # about, because nobody at a terminal can vouch for the code they would run (until the sandbox, S3).
+    deny_runners: bool = False
 
     def path(self, value: str) -> Path:
         candidate = Path(value).expanduser()
@@ -118,18 +121,23 @@ def subject(call: ToolCall) -> str:
     return str(args.get("command") or args.get("path") or args.get("pattern") or "")
 
 
-def decide(policy: dict[str, str], call: ToolCall, root: Path | None = None, *, edited: bool = False) -> str:
-    return decide_with_reason(policy, call, root, edited=edited)[0]
+def decide(policy: dict[str, str], call: ToolCall, root: Path | None = None, *, edited: bool = False,
+           deny_runners: bool = False) -> str:
+    return decide_with_reason(policy, call, root, edited=edited, deny_runners=deny_runners)[0]
 
 
 def decide_with_reason(policy: dict[str, str], call: ToolCall, root: Path | None = None, *,
-                       edited: bool = False) -> tuple[str, str]:
+                       edited: bool = False, deny_runners: bool = False) -> tuple[str, str]:
     """(allow / ask / deny, reason). bash commands are parsed and each simple command is judged on its own
     (core.shell_policy). For other tools, rules with a pattern beat the tool-wide rule and the strictest
     matching rule wins; file tools also ask about secret-looking files and protected paths (git hooks and
     config, the harness's own config) and deny credential stores. Unknown tools are asked about."""
     text = subject(call)
     if call.name == "bash":
+        if deny_runners and (runner := shell_policy.runner_in_command(text)):
+            return "deny", (f"{runner} runs code on the host and nobody is at a terminal to vouch for it "
+                            "(unattended sessions cannot run interpreters, script runners or tests until the "
+                            "sandbox exists)")
         return shell_policy.bash_decision(policy, text, root, edited=edited)
     prefix = call.name + "("
     specific = [decision for rule, decision in policy.items()
@@ -313,7 +321,8 @@ def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, 
     """(output, is_error) after the permission check."""
     if call.name not in available:
         return f"unknown tool {call.name!r}", True
-    decision, reason = decide_with_reason(ctx.policy, call, ctx.root, edited=ctx.edited)
+    decision, reason = decide_with_reason(ctx.policy, call, ctx.root, edited=ctx.edited,
+                                          deny_runners=ctx.deny_runners)
     because = f" ({reason})" if reason else ""
     if decision == "deny":
         return f"denied by policy: {call.name} {subject(call)}{because}", True

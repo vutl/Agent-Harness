@@ -25,13 +25,30 @@ def isolated_home(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def host_tests_opt_in(request, monkeypatch):
-    """Stands in for the user-layer ``[projects."<id>".tests] unsandboxed = true`` opt-in, honoured as in a
-    foreground ``ah do`` run, so tests that run a real test command need no approval. Real runs honour the opt-in
-    only in that context; tests of the gate itself (the ``host_gate`` marker) use the real rules and cover every
-    other surface with the opt-in set."""
+    """Stands in for the user-layer ``[projects."<id>".tests] unsandboxed = true`` opt-in. Only ``opt_in`` is
+    patched: ``foreground`` is the real one, so a test command runs only where production would run it (inside
+    ``hostexec.foreground_run()`` with a terminal) and is ``blocked`` everywhere else (serve, orchestrate, threads,
+    MCP jobs). A test that needs the foreground context uses the explicit ``foreground`` fixture below (or enters
+    ``foreground_run()`` itself with ``tty_available`` patched). Tests of the gate itself (the ``host_gate`` marker)
+    use the real rules throughout."""
     if request.node.get_closest_marker("host_gate") is None:
         monkeypatch.setattr(hostexec, "opt_in", lambda settings: True)
-        monkeypatch.setattr(hostexec, "foreground", lambda: True)
+
+
+@pytest.fixture
+def tty(monkeypatch):
+    """A person at the terminal: ``tty_available`` is true (no real terminal is opened)."""
+    monkeypatch.setattr(hostexec, "tty_available", lambda: True)
+
+
+@pytest.fixture
+def foreground(tty):
+    """The calling test runs as a foreground ``ah do`` would (``foreground_run`` on this thread, a terminal present),
+    so the opt-in is honoured and a test command runs. A stand-in for the real thing in tests of mechanics that
+    production runs only in a foreground ``ah do`` (or, for orchestrate, once the S3 sandbox exists); what is
+    blocked elsewhere is asserted in ``test_host_gate.py`` and wherever a test checks ``blocked`` itself."""
+    with hostexec.foreground_run():
+        yield
 
 
 @pytest.fixture

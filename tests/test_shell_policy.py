@@ -196,6 +196,50 @@ def test_tests_need_an_answer_after_the_session_edits(root):
     assert error and "not approved" in out
 
 
+@pytest.mark.parametrize("command,runner", [
+    ("pytest -q", "pytest"), ("python3 -c 'print(1)'", "python3"), ("/usr/bin/python3.12 x.py", "python3.12"),
+    ("./node build.js", "node"), ("uv run pytest", "uv"), ("npm test", "npm"), ("npx vitest", "npx"),
+    ("yarn test", "yarn"), ("pnpm run x", "pnpm"), ("bash -c 'echo hi'", "bash"), ("sh -c true", "sh"),
+    ("zsh -c true", "zsh"), ("go test ./...", "go test"), ("go run main.go", "go run"),
+    ("cargo test", "cargo test"), ("cargo run", "cargo run"), ("make test", "make"), ("ruby x.rb", "ruby"),
+    ("perl -e 1", "perl"), ("php x.php", "php"), ("deno run x.ts", "deno"), ("bun test", "bun"),
+    ("env FOO=1 python x.py", "python"), ("nohup python x.py", "python"), ("timeout 5 pytest", "pytest"),
+    ("time -p node x.js", "node"), ("ls && python x.py", "python"), ("cat x | sh", "sh"),
+    ("git status; pytest", "pytest"), ("(python x.py)", "python"),
+])
+def test_runners_and_interpreters_are_found_wherever_the_command_starts_them(command, runner):
+    assert sp.runner_in_command(command) == runner
+
+
+@pytest.mark.parametrize("command", [
+    "ls", "cat python.txt", "grep -rn pytest src", "git log --oneline", "git diff", "rg make src",
+    "head -5 package.json", "wc -l go.mod", "cat Makefile", "ls cargo-notes", "go version", "cargo --version",
+    "echo python", "find . -name '*.py'", "sed -n 1,5p x.py",
+])
+def test_reading_commands_are_not_runners(command):
+    assert sp.runner_in_command(command) == ""
+
+
+def test_code_runner_judges_the_program_by_its_base_name_only():
+    assert sp.code_runner([]) == "" and sp.code_runner(["", ""]) == ""
+    assert sp.code_runner(["/opt/x/python3", "-V"]) == "python3"
+    assert sp.code_runner(["pythonista"]) == "" and sp.code_runner(["python.txt"]) == ""
+    assert sp.code_runner(["go", "list"]) == "" and sp.code_runner(["go", "test", "./..."]) == "go test"
+
+
+def test_deny_runners_denies_even_what_the_policy_allows_and_leaves_other_commands_alone(root):
+    for command in ("pytest -q", "python3 x.py", "uv run pytest", "sh -c true", "go test ./...", "env X=1 node a.js"):
+        call = ToolCall("a", "bash", {"command": command})
+        for policy in ({"bash": "allow"}, {"bash": "ask"}):
+            decision, reason = t.decide_with_reason(policy, call, root, deny_runners=True)
+            assert decision == "deny" and "runs code on the host" in reason, (command, policy)
+            assert t.decide(policy, call, root, deny_runners=True) == "deny"
+    for command in ("ls", "cat src/app.py", "git log --oneline", "touch new.txt"):
+        call = ToolCall("a", "bash", {"command": command})
+        for policy in ({"bash": "allow"}, {"bash": "ask"}):
+            assert t.decide(policy, call, root, deny_runners=True) == t.decide(policy, call, root)
+
+
 def test_grep_ignores_case_for_secret_files(root):
     (root / "ID_RSA").write_text("secretvalue\n")
     out, _ = t.run_tool(t.Context(root=root), ToolCall("g", "grep", {"pattern": "secretvalue"}), t.tool_set("edit"))

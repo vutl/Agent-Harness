@@ -89,7 +89,9 @@ def test_failed_ci_is_fixed_and_pushed_after_one_approval(service, remote):
     assert remote_sha(remote) == before                   # nothing pushed without approval
     [approval] = service.store.approvals()
     assert approval["action"] == "push" and "PR #7" in approval["title"]
-    assert "tests: passed" in approval["detail"]["summary"] and "app.py" in approval["detail"]["summary"]
+    # The service never runs host tests (only a foreground `ah do` does): the real outcome is `blocked`.
+    assert "tests: blocked" in approval["detail"]["summary"] and "app.py" in approval["detail"]["summary"]
+    assert approval["detail"]["tests_status"] == "blocked" and approval["detail"]["tests_passed"] is False
     assert service.store.decide(approval["id"], True)     # the one approval (ah approve)
     assert service.tick()
     after = remote_sha(remote)
@@ -185,7 +187,10 @@ def test_chat_session_pauses_for_approval_and_resumes(settings, monkeypatch):
     assert "deploy-rule — Deploys go through staging" in provider.systems[0]       # memory index in the prompt
     serve.send(settings, "also, hurry", "chat-1")                                  # arrives while waiting
     assert svc.tick() and provider.turn == 1                                        # waits, no model call
-    svc.store.decide(approval["id"], True)
+    # A shell command asked about in a serve chat is approved only from a terminal (`ah approve`: human=True).
+    assert not svc.store.decide(approval["id"], True) and svc.store.approval(approval["id"])["status"] == "pending"
+    assert approval["detail"]["tool"] == "bash"
+    assert svc.store.decide(approval["id"], True, human=True)
     while svc.tick():
         pass
     replies = [n for n in svc.store.notifications() if n["kind"] == "reply"]
@@ -223,20 +228,82 @@ def drain(svc):
         pass
 
 
-def test_fresh_serve_chat_asks_before_running_pytest(settings):
-    """The default policy asks about a test runner from the first call, with no edit needed."""
+def bash_results(messages):
+    """The session's bash tool results."""
+    return [m for m in messages if m.role == "tool" and m.tool_name == "bash"]
+
+
+def test_serve_chat_denies_pytest_and_creates_no_approval(settings):
+    """Nobody is at a terminal in ``ah serve``: a test runner is denied outright (not asked about), from the first
+    call and with no edit needed. No approval row is created, so nothing waits for an answer.
+    (Replaces ``test_fresh_serve_chat_asks_before_running_pytest``, which asserted the old ask.)"""
     svc = chat_with(settings, Turns(tool_reply("testing", "b1", "bash", command="pytest -q"), done_reply()))
     serve.send(settings, "run the tests", "chat-fresh")
     drain(svc)
-    [approval] = svc.store.approvals()
-    assert approval["action"] == "tool" and "pytest -q" in approval["title"]
+    assert svc.store.approvals(None) == []
     messages, state = svc.sessions.load("chat-fresh")
-    assert not [m for m in messages if m.role == "tool"] and state["waiting"] == approval["id"]
+    [result] = bash_results(messages)
+    assert result.is_error and result.content.startswith("denied by policy: bash pytest -q")
+    assert "waiting" not in state
+
+
+@pytest.mark.parametrize("command", [
+    "python -c 'print(1)'", "python3 script.py", "/usr/bin/python3.12 -m pytest", "uv run pytest", "uv run python x.py",
+    "node build.js", "npm test", "npm run build", "npx tsc", "yarn test", "pnpm exec x", "sh -c 'echo hi'",
+    "bash -c 'echo hi'", "zsh -c 'echo hi'", "bash run.sh", "go test ./...", "go run .", "cargo test",
+    "cargo run", "make test", "ruby x.rb", "perl -e 1", "php x.php", "deno run x.ts", "bun run x", "pytest",
+    "python -m pytest -q", "env python x.py", "timeout 5 python x.py", "nohup node x.js", "git status && make"])
+def test_serve_chat_denies_interpreters_script_runners_and_test_runners(settings, command):
+    # Even a user rule that allows every command cannot override it: nobody is there to vouch for the code.
+    settings.data["chat"] = {"permissions": {"bash": "allow"}}
+    svc = chat_with(settings, Turns(tool_reply("running", "b1", "bash", command=command), done_reply()))
+    serve.send(settings, "go", "chat-runner")
+    drain(svc)
+    assert svc.store.approvals(None) == []
+    messages, _state = svc.sessions.load("chat-runner")
+    [result] = bash_results(messages)
+    assert result.is_error and result.content.startswith("denied by policy: bash")
+
+
+def test_serve_chat_keeps_reading_commands_and_asks_for_other_shell_commands(settings):
+    """Control: reading commands still run unasked, and a command that is not a runner asks, as before."""
+    svc = chat_with(settings, Turns(tool_reply("looking", "b1", "bash", command="git status"),
+                                    tool_reply("poking", "b2", "bash", command="touch marker.txt"), done_reply()))
+    serve.send(settings, "look around", "chat-ordinary")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert approval["action"] == "tool" and approval["detail"]["tool"] == "bash"
+    assert "touch marker.txt" in approval["title"]
+    messages, state = svc.sessions.load("chat-ordinary")
+    [ran] = bash_results(messages)
+    assert not ran.is_error and state["waiting"] == approval["id"]
+
+
+def test_serve_chat_bash_approval_is_terminal_only(settings):
+    """An ``ask`` bash command in a serve chat can be approved only with ``human=True`` (``ah approve``); a decline
+    needs no terminal. A non-bash approval (a file write) is unchanged."""
+    settings.data["chat"] = {"permissions": {"write": "ask"}}
+    svc = chat_with(settings, Turns(tool_reply("poking", "b1", "bash", command="touch marker.txt"),
+                                    tool_reply("adding", "w1", "write", path="f.txt", content="x\n"), done_reply()))
+    serve.send(settings, "do both", "chat-terminal")
+    drain(svc)
+    [bash_approval] = svc.store.approvals()
+    assert not svc.store.decide(bash_approval["id"], True)
+    assert not svc.store.decide(bash_approval["id"], True, "", human=False)
+    assert svc.store.approval(bash_approval["id"])["status"] == "pending"
+    assert svc.store.decide(bash_approval["id"], True, human=True)
+    drain(svc)
+    [write_approval] = svc.store.approvals()
+    assert write_approval["detail"]["tool"] == "write"
+    assert svc.store.decide(write_approval["id"], True)                 # no terminal needed for a file edit
+    drain(svc)
+    declined = svc.store.request_approval("chat-terminal", "tool", "bash: x", {"call_id": "c", "tool": "bash"})
+    assert svc.store.decide(declined, False)                             # declining is always possible
 
 
 def test_serve_chat_remembers_edits_across_turns(settings):
-    """A user rule allows ``pytest``; the session still asks once an earlier turn edited a file. The ``edited``
-    flag is saved with the session, so a new run (turn 2) cannot forget it."""
+    """The ``edited`` flag is saved with the session, so a new run (turn 2) cannot forget it. The runner in the
+    second turn is denied (a serve chat never runs one), edited or not."""
     allow = {"write": "allow", "bash(pytest)": "allow", "bash(pytest *)": "allow"}
     settings.data["chat"] = {"permissions": allow}
     provider = Turns(tool_reply("adding", "w1", "write", path="feature.txt", content="x = 1\n"), done_reply("added"),
@@ -248,27 +315,29 @@ def test_serve_chat_remembers_edits_across_turns(settings):
     assert state["edited"] is True and not svc.store.approvals()
     serve.send(settings, "now run the tests", "chat-edit")
     drain(svc)
-    [approval] = svc.store.approvals()
-    assert approval["action"] == "tool" and "pytest -q" in approval["title"]
+    assert svc.store.approvals(None) == []                              # denied, not asked
     messages, state = svc.sessions.load("chat-edit")
-    assert state["edited"] is True and state["waiting"] == approval["id"]
-    assert not [m for m in messages if m.role == "tool" and m.tool_name == "bash"]  # pytest has not run
+    assert state["edited"] is True and "waiting" not in state
+    [result] = bash_results(messages)
+    assert result.is_error and "denied by policy" in result.content    # pytest has not run
 
 
-def test_serve_chat_without_an_edit_runs_an_allowed_runner(settings):
-    """Control for the test above: the same user rule, no earlier edit, no question."""
+def test_serve_chat_without_an_edit_still_denies_an_allowed_runner(settings):
+    """Control for the test above: the same user rule, no earlier edit: still denied."""
     settings.data["chat"] = {"permissions": {"bash(pytest)": "allow", "bash(pytest *)": "allow"}}
     svc = chat_with(settings, Turns(tool_reply("checking", "b1", "bash", command="pytest --version"),
                                     done_reply("ran it")))
     serve.send(settings, "which pytest?", "chat-clean")
     drain(svc)
     messages, state = svc.sessions.load("chat-clean")
-    assert not svc.store.approvals() and state["edited"] is False
-    assert [m for m in messages if m.role == "tool" and m.tool_name == "bash"]
+    assert not svc.store.approvals(None) and state["edited"] is False
+    [result] = bash_results(messages)
+    assert result.is_error and result.content.startswith("denied by policy")
 
 
 def test_edited_survives_an_approval_resume(settings):
-    """The flag also survives the pause for an approval and the resume that follows it."""
+    """The flag also survives the pause for an approval and the resume that follows it; the runner that comes
+    next is denied rather than asked about."""
     settings.data["chat"] = {"permissions": {"write": "ask", "bash(pytest)": "allow", "bash(pytest *)": "allow"}}
     provider = Turns(tool_reply("adding", "w1", "write", path="feature.txt", content="x = 1\n"),
                      tool_reply("testing", "b1", "bash", command="pytest -q"), done_reply())
@@ -279,10 +348,11 @@ def test_edited_survives_an_approval_resume(settings):
     assert approval["action"] == "tool" and approval["title"].startswith("write")
     assert svc.store.decide(approval["id"], True)
     drain(svc)
-    [asked] = svc.store.approvals()                        # the write ran; the runner now needs its own answer
-    assert "pytest -q" in asked["title"]
-    _messages, state = svc.sessions.load("chat-resume")
-    assert state["edited"] is True
+    assert svc.store.approvals() == []                     # the write ran; the runner was denied, nothing to answer
+    messages, state = svc.sessions.load("chat-resume")
+    assert state["edited"] is True and "waiting" not in state
+    [result] = bash_results(messages)
+    assert result.is_error and "denied by policy" in result.content
 
 
 def test_timer_message_reaches_its_session(settings):
@@ -299,6 +369,9 @@ def test_durations_and_launch_agent(settings):
         serve.parse_duration("soon")
     path, plist = serve.launch_agent(settings)
     assert path.endswith(".plist") and "<string>serve</string>" in plist and str(settings.root) in plist
+    # `python -P`: the agent runs with the repository as its working directory, which must stay off sys.path
+    assert "<string>-P</string><string>-m</string><string>agent_harness.cli</string><string>serve</string>" in plist
+    assert plist.index("<string>-P</string>") < plist.index("<string>-m</string>")
 
 
 class Editor:

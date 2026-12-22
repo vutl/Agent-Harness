@@ -388,6 +388,61 @@ def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
     return entries
 
 
+def diff_text(cwd: Path, base: str, head: str = "HEAD", *, stat: bool = False) -> str:
+    """The text of ``git diff base..head`` (or ``--stat``), for a reviewer's prompt.
+
+    Computed by the harness with the hardened ``git_process``: ``--no-ext-diff`` and ``--no-textconv`` so a
+    repository's ``diff.*`` / ``textconv`` drivers (programs the repository names) never run, no colour, and
+    ``IGNORE_SUBMODULES`` so a gitlink cannot hide. A Claude reviewer has no shell (``engines.claude_base_tools``),
+    so it cannot run git itself."""
+    for ref in (base, head):
+        if not ref or ref.startswith("-"):
+            raise GitError(f"refusing to diff against {ref!r}")
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", IGNORE_SUBMODULES]
+    if stat:
+        args.append("--stat")
+    done = git_process(*args, f"{base}..{head}", cwd=cwd)
+    if done.returncode != 0:
+        raise GitError(f"git diff {base}..{head}: {done.stderr.strip() or done.stdout.strip()}")
+    return done.stdout
+
+
+# Paths that change what a worker or the shell runs when it starts in a directory: a worker's own settings, hooks and
+# MCP servers (``.claude``, ``.codex``, ``.mcp.json``) and a direnv file (``.envrc``).
+AGENT_CONFIG_PATHS = (".claude", ".codex", ".mcp.json", ".envrc")
+
+
+def agent_config_fingerprint(cwd: Path) -> dict[str, str]:
+    """``path -> digest`` of every file under the agent-config paths of ``cwd`` (symlinks are not followed: a link is
+    recorded by its target). An absent path has no entry, so a path that appears shows up as a difference."""
+    found: dict[str, str] = {}
+    for name in AGENT_CONFIG_PATHS:
+        top = Path(cwd) / name
+        if not (top.exists() or top.is_symlink()):
+            continue
+        stack = [top]
+        while stack:
+            path = stack.pop()
+            relative = path.relative_to(cwd).as_posix()
+            try:
+                if path.is_symlink():
+                    found[relative] = "link:" + os.readlink(path)
+                elif path.is_dir():
+                    found[relative + "/"] = "dir"
+                    stack.extend(sorted(path.iterdir()))
+                else:
+                    found[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError as error:
+                found[relative] = f"unreadable:{error.errno}"
+    return found
+
+
+def agent_config_changes(cwd: Path, before: dict[str, str]) -> list[str]:
+    """Paths under the agent-config paths that appeared, changed or vanished since ``before``."""
+    now = agent_config_fingerprint(cwd)
+    return sorted(path for path in now.keys() | before.keys() if now.get(path) != before.get(path))
+
+
 def unsafe_changes(settings: Settings, cwd: Path, base: str, head: str = "HEAD") -> list[str]:
     """Reasons this branch must not be pushed or merged."""
     protect = settings.protect() + list(settings.section("worktree").get("link") or [])

@@ -161,6 +161,47 @@ def test_successful_ci_fix_is_pushed_and_can_merge(shipping, monkeypatch):
     assert fake.count("pr", "merge") == 1
 
 
+@pytest.mark.parametrize("relative", [".codex/config.toml", ".claude/settings.json", ".mcp.json", ".envrc"])
+def test_ci_fixer_that_leaves_agent_config_behind_gets_no_second_round(shipping, monkeypatch, relative):
+    """The CI fix loop runs an agent again and again in the worktree: config the first fixer wrote
+    (``.codex/``, ``.claude/``, ``.mcp.json``, ``.envrc``) stops the loop before the second one."""
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    calls = []
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append(role)
+        if role == "executor":
+            (cwd / f"fix{len(calls)}.py").write_text("partial fix")
+            planted = cwd / relative
+            planted.parent.mkdir(parents=True, exist_ok=True)
+            planted.write_text("planted\n")
+        return engines.CallResult(True, "fix", role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    with pytest.raises(ship.ShipError, match="agent/shell configuration.*not running the CI fixer") as raised:
+        ship.ship(settings, meta, merge="auto")
+    assert relative in str(raised.value)
+    assert calls == ["executor"] and fake.count("pr", "merge") == 0  # one fixer ran, the second never started
+
+
+def test_ci_fixer_runs_normally_when_the_worktree_config_is_unchanged(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    rounds = []
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        rounds.append(role)
+        if role == "executor":
+            (cwd / f"fix{len(rounds)}.py").write_text("fix")
+            fake.ci = "pass" if len(rounds) == 2 else "fail"
+        return engines.CallResult(True, '{"verdict":"approve","issues":[]}', role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    assert ship.ship(settings, meta, merge="auto") == URL
+    assert rounds.count("executor") == 2
+
+
 def test_unusable_creation_url_is_recovered(shipping, monkeypatch):
     settings, meta, fake = shipping
     def gh(*args, **kwargs):

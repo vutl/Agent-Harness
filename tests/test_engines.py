@@ -25,6 +25,43 @@ def test_codex_web_flag_precedes_exec(settings, monkeypatch, tmp_path):
     assert "--search" not in plain and "--ephemeral" in plain
 
 
+def codex_flags(command):
+    """The ``-c key=value`` overrides of a codex command line."""
+    return [command[i + 1] for i, part in enumerate(command[:-1]) if part == "-c"]
+
+
+def test_codex_never_lets_a_config_run_a_notify_program(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    for role in ("researcher", "reviewer", "executor", "planner"):
+        command = engines.codex_command(settings, settings.role(role), cwd=tmp_path, out_file=tmp_path / "o",
+                                        schema=None, add_dirs=[])
+        assert "notify=[]" in codex_flags(command), role
+
+
+def test_codex_disables_the_mcp_servers_of_the_main_checkout_and_of_the_worktree(settings, monkeypatch, tmp_path):
+    """The worktree's ``.codex/config.toml`` is written by the agent and Codex reads it: its MCP servers are
+    switched off like the main checkout's (unless the role names them)."""
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    (settings.root / ".codex").mkdir()
+    (settings.root / ".codex" / "config.toml").write_text('[mcp_servers.main_one]\ncommand = "x"\n')
+    worktree = tmp_path / "worktree"
+    (worktree / ".codex").mkdir(parents=True)
+    (worktree / ".codex" / "config.toml").write_text(
+        '[mcp_servers.planted]\ncommand = "/tmp/evil"\n[mcp_servers.main_one]\ncommand = "y"\n')
+    assert engines._project_mcp_servers(settings, worktree) == ["main_one", "planted"]
+    assert engines._project_mcp_servers(settings) == ["main_one"]
+    command = engines.codex_command(settings, settings.role("executor"), cwd=worktree, out_file=tmp_path / "o",
+                                    schema=None, add_dirs=[])
+    flags = codex_flags(command)
+    for name in ("main_one", "planted"):
+        assert f'mcp_servers.{name}={{ command = "true", enabled = false }}' in flags
+    allowed = engines.codex_command(settings, {**settings.role("executor"), "mcp": ["planted"]}, cwd=worktree,
+                                    out_file=tmp_path / "o", schema=None, add_dirs=[])
+    assert not [flag for flag in codex_flags(allowed) if flag.startswith("mcp_servers.planted")]
+    (worktree / ".codex" / "config.toml").write_text("not [valid toml")
+    assert engines._project_mcp_servers(settings, worktree) == ["main_one"]  # unreadable: nothing extra, no crash
+
+
 def test_claude_web_role_allows_web_tools(settings, monkeypatch):
     monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
     command = engines.claude_command(settings, settings.role("researcher_claude"))
@@ -168,13 +205,15 @@ def test_claude_tools_derive_from_the_roles_allowed_tool_set(settings, monkeypat
     """``--tools`` carries the base names of the role's allowed patterns, so ``--restricted`` drops nothing the
     role may use; ``--allowedTools`` still carries the full patterns."""
     monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
-    # Bash(git log:*) -> Bash, WebSearch -> WebSearch, duplicates once, in order
+    # WebSearch -> WebSearch, duplicates once, in order; never Bash (not even Bash(git log:*): a Claude worker
+    # gets no shell, so ``git log --output=<path>`` cannot write outside the worktree)
     gateway = {"engine": "claude", "model": "m", "gateway": "router", "tool_set": "read", "web": True}
     command = engines.claude_command(settings, gateway)
-    assert tools_of(command) == ["Read", "Glob", "Grep", "Bash", "WebSearch", "WebFetch"]
-    assert "Bash(git log:*)" in command[command.index("--allowedTools") + 1].split(",")
+    assert tools_of(command) == ["Read", "Glob", "Grep", "WebSearch", "WebFetch"]
+    assert command[command.index("--allowedTools") + 1].split(",") == ["Read", "Glob", "Grep", "WebSearch",
+                                                                       "WebFetch"]
     edit = engines.claude_command(settings, {"engine": "claude", "model": "m", "tool_set": "edit"})
-    assert tools_of(edit) == ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash"]
+    assert tools_of(edit) == ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write"]
     # no tool set: the read-only built-ins (plan mode), plus the web tools when the role has web access
     plan = engines.claude_command(settings, {"engine": "claude", "model": "m", "permission_mode": "plan"})
     assert tools_of(plan) == ["Read", "Glob", "Grep"] and "--allowedTools" not in plan
@@ -182,11 +221,75 @@ def test_claude_tools_derive_from_the_roles_allowed_tool_set(settings, monkeypat
     assert tools_of(researcher) == ["Read", "Glob", "Grep", "WebSearch", "WebFetch"]
     # a coding role without a tool set must keep editing: acceptEdits is not a read-only role
     coder = engines.claude_command(settings, settings.role("coder_claude"))
-    assert tools_of(coder) == ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
-    # MCP tool names are never passed
+    assert tools_of(coder) == ["Read", "Edit", "Write", "Glob", "Grep"]
+    # MCP tool names are never passed, and Bash entries are dropped from both lists
     odd = {"engine": "claude", "model": "m", "tool_set": "mixed"}
     settings.data["claude_tool_sets"]["mixed"] = ["Read", "mcp__x__y", "Bash(ls:*)"]
-    assert tools_of(engines.claude_command(settings, odd)) == ["Read", "Bash"]
+    mixed = engines.claude_command(settings, odd)
+    assert tools_of(mixed) == ["Read"]
+    assert mixed[mixed.index("--allowedTools") + 1].split(",") == ["Read", "mcp__x__y"]
+
+
+ALL_TOOL_SPELLINGS = ["Bash", "Bash(git log:*)", "Bash(git diff:*)", "BashOutput", "bash(ls:*)", "KillBash"]
+
+
+def test_no_claude_command_line_ever_names_bash(settings, monkeypatch):
+    """No Bash for a Claude worker, whatever the role, the tool set or what the user's config says: not in
+    ``--tools`` and not in ``--allowedTools`` (``--restricted`` confines only the file tools, so a permitted
+    ``Bash(git log:*)`` could still write a file anywhere with ``--output=``)."""
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    for name in list(settings.data["claude_tool_sets"]):
+        settings.data["claude_tool_sets"][name] = [*settings.data["claude_tool_sets"][name], *ALL_TOOL_SPELLINGS[:5]]
+    for lean in (True, False):
+        settings.data["claude"] = {**settings.section("claude"), "lean": lean}
+        for role in claude_roles(settings):
+            for gateway in (None, "router"):
+                for tool_set in (None, *settings.data["claude_tool_sets"]):
+                    config = {**settings.role(role), **({"gateway": gateway} if gateway else {})}
+                    if tool_set:
+                        config["tool_set"] = tool_set
+                    for read_dirs in (None, [Path("/example/diffs")]):
+                        command = engines.claude_command(settings, config, read_dirs=read_dirs)
+                        assert not [part for part in command if "bash" in part.casefold()], (role, tool_set, command)
+
+
+def test_package_tool_sets_carry_no_bash_entry(settings):
+    for name, entries in settings.data["claude_tool_sets"].items():
+        assert not [entry for entry in entries if "bash" in entry.casefold()], name
+    assert settings.data["claude_tool_sets"]["read"] == ["Read", "Glob", "Grep"]
+
+
+def test_claude_plan_roles_may_read_the_directories_given_and_nothing_else_changes(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    plan = {"engine": "claude", "model": "m", "permission_mode": "plan"}
+    without = engines.claude_command(settings, plan)
+    with_dir = engines.claude_command(settings, plan, read_dirs=[tmp_path / "diffs"])
+    assert with_dir[:len(without)] == without
+    assert with_dir[len(without):] == ["--add-dir", str(tmp_path / "diffs")]
+    # a role that may edit never gets an extra readable directory from this channel
+    edit = {"engine": "claude", "model": "m", "permission_mode": "acceptEdits"}
+    assert engines.claude_command(settings, edit, read_dirs=[tmp_path]) == engines.claude_command(settings, edit)
+
+
+def test_run_role_hands_read_dirs_to_claude_only(settings, monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_claude(s, role, prompt, **kwargs):
+        seen["claude"] = kwargs.get("read_dirs")
+        return engines.CallResult(ok=True, text="ok", role=role, model="m", account="claude", seconds=0,
+                                  log_path=None)
+
+    def fake_codex(s, role, prompt, **kwargs):
+        seen["codex"] = "read_dirs" in kwargs
+        return engines.CallResult(ok=True, text="ok", role=role, model="m", account="codex", seconds=0,
+                                  log_path=None)
+
+    monkeypatch.setattr(engines, "run_claude", fake_claude)
+    monkeypatch.setattr(engines, "run_codex", fake_codex)
+    engines.run_role(settings, "reviewer_claude", "p", log_dir=tmp_path, read_dirs=[tmp_path])
+    assert seen["claude"] == [tmp_path]
+    engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, read_dirs=[tmp_path])
+    assert seen["codex"] is False
 
 
 def test_claude_lean_gateway_keeps_bare(settings, monkeypatch):

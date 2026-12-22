@@ -349,7 +349,7 @@ def test_repo_only_role_is_clamped(repo, isolated_home):
                'tool_set = "edit"\nfallback = "executor"\n'
                '[roles.scribe.permissions]\nbash = "allow"\n'
                '[roles.sneaky]\nengine = "api"\nprovider = "openai"\nmodel = "m"\n[roles.noengine]\nmodel = "m"\n')
-    settings = layers(repo, isolated_home, project=project)
+    settings = layers(repo, isolated_home, user='[models]\nallowed = ["gpt-6-luna"]\n', project=project)
     assert settings.role("scribe") == {"engine": "codex", "model": "gpt-6-luna", "effort": "low",
                                        "sandbox": "read-only", "permission_mode": "plan", "tools": "read"}
     for key in ("sandbox", "tools", "web", "mcp", "tool_set", "fallback", "permissions"):
@@ -359,9 +359,81 @@ def test_repo_only_role_is_clamped(repo, isolated_home):
 
 
 def test_unknown_repo_role_key_dropped(repo, isolated_home):
-    settings = layers(repo, isolated_home, project='[roles.executor]\nfrobnicate = 1\nmodel = "x"\n')
+    settings = layers(repo, isolated_home, user='[models]\nallowed = ["x"]\n',
+                      project='[roles.executor]\nfrobnicate = 1\nmodel = "x"\n')
     assert "frobnicate" not in settings.role("executor") and settings.role("executor")["model"] == "x"
     assert warned(settings, "roles.executor.frobnicate")
+
+
+def test_repo_role_model_must_be_on_the_user_allowlist(repo, isolated_home):
+    package_model = config.load(repo).role("executor")["model"]
+    project = '[roles.executor]\nmodel = "pricey"\n'
+    for user in ("", '[models]\nallowed = ["other"]\n'):  # no allowlist at all, or one without the model
+        settings = layers(repo, isolated_home, user=user, project=project)
+        assert settings.role("executor")["model"] == package_model
+        assert warned(settings, "roles.executor.model", "allowed")
+    settings = layers(repo, isolated_home, user='[models]\nallowed = ["pricey"]\n', project=project)
+    assert settings.role("executor")["model"] == "pricey" and settings.warnings == []
+    # the repository's own narrower [models] allowed applies too
+    narrowed = layers(repo, isolated_home, user='[models]\nallowed = ["pricey", "x"]\n',
+                      project='[models]\nallowed = ["x"]\n' + project)
+    assert narrowed.role("executor")["model"] == package_model and warned(narrowed, "roles.executor.model")
+    # restating the user's own model is fine without any allowlist
+    user_model = layers(repo, isolated_home, user='[roles.executor]\nmodel = "mine"\n',
+                        project='[roles.executor]\nmodel = "mine"\n')
+    assert user_model.role("executor")["model"] == "mine" and user_model.warnings == []
+
+
+def test_repo_only_role_needs_an_allowed_model(repo, isolated_home):
+    project = '[roles.scribe]\nengine = "codex"\nmodel = "pricey"\n'
+    settings = layers(repo, isolated_home, project=project)
+    assert "scribe" not in settings.data["roles"] and warned(settings, "roles.scribe", "model")
+
+
+def test_repo_role_max_turns_is_lower_only(repo, isolated_home):
+    user = API_ROLE + "max_turns = 10\n"
+    lowered = layers(repo, isolated_home, user=user, project="[roles.api_role]\nmax_turns = 4\n")
+    assert lowered.role("api_role")["max_turns"] == 4 and lowered.warnings == []
+    for value in ("11", "100000", "-1", '"7"', "true", "2.5"):
+        settings = layers(repo, isolated_home, user=user, project=f"[roles.api_role]\nmax_turns = {value}\n")
+        assert settings.role("api_role")["max_turns"] == 10, value
+        assert warned(settings, "roles.api_role.max_turns", "lower"), value
+    unset = layers(repo, isolated_home, project="[roles.executor]\nmax_turns = 1000\n")  # engine default is the cap
+    assert "max_turns" not in unset.role("executor") and warned(unset, "roles.executor.max_turns")
+
+
+@pytest.mark.parametrize("effort", ['"low"', '"minimal"', '"xhigh"'])
+def test_repo_role_effort_known_values(repo, isolated_home, effort):
+    settings = layers(repo, isolated_home, project=f"[roles.executor]\neffort = {effort}\n")
+    assert settings.role("executor")["effort"] == effort.strip('"') and settings.warnings == []
+
+
+@pytest.mark.parametrize("effort", ['"high\\"] -c x=\\"y"', '"HIGH"', '""', "3", '"turbo"'])
+def test_repo_role_effort_unknown_values_are_ignored(repo, isolated_home, effort):
+    settings = layers(repo, isolated_home, project=f"[roles.executor]\neffort = {effort}\n")
+    assert settings.role("executor")["effort"] == "high"  # the package value
+    assert warned(settings, "roles.executor.effort", "one of")
+
+
+@pytest.mark.parametrize("layer", ["user", "project_new_role"])
+def test_unknown_effort_never_reaches_a_command(repo, isolated_home, layer):
+    if layer == "user":
+        with pytest.raises(config.ConfigError, match="effort"):
+            layers(repo, isolated_home, user='[roles.executor]\neffort = "x\\" -c evil=1 #"\n')
+    else:
+        settings = layers(repo, isolated_home, user='[models]\nallowed = ["m"]\n',
+                          project='[roles.scribe]\nengine = "codex"\nmodel = "m"\neffort = "bogus"\n')
+        assert "effort" not in settings.role("scribe") and warned(settings, "roles.scribe.effort")
+
+
+def test_codex_command_refuses_an_unknown_effort(repo, isolated_home, tmp_path, monkeypatch):
+    from agent_harness import engines
+
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    settings = config.load(repo)
+    role = {**settings.role("executor"), "effort": 'high"] -c evil=1 #'}
+    with pytest.raises(config.ConfigError, match="effort"):
+        engines.codex_command(settings, role, cwd=tmp_path, out_file=tmp_path / "o", schema=None, add_dirs=[])
 
 
 # --- the repository layer is an allowlist -----------------------------------------------------------
@@ -446,7 +518,13 @@ def test_repo_protect_can_only_add(repo, isolated_home):
 
 @pytest.mark.parametrize("entry", [".env", "config/.env.local", "keys/server.pem", "id_rsa", ".npmrc", "a/.netrc",
                                    "../outside", "/etc", "~/x", "a/../../b", ".agent-harness",
-                                   ".agent-harness/state", ".AGENT-HARNESS/state", ".git", ".git/hooks"])
+                                   ".agent-harness/state", ".AGENT-HARNESS/state", ".git", ".git/hooks",
+                                   # what a worker or the shell reads when it starts in the worktree: a linked
+                                   # directory would let the repo plant settings/hooks/MCP servers/direnv there
+                                   ".claude", ".claude/settings.json", ".CLAUDE", "a/.claude", ".codex",
+                                   ".codex/config.toml", "a/.codex", ".github", ".github/workflows", ".GitHub",
+                                   ".envrc", "sub/.envrc", ".vscode", ".vscode/tasks.json", ".mcp.json",
+                                   "a/.mcp.json"])
 def test_repo_worktree_link_refuses_secrets_state_and_paths_outside_the_repository(repo, isolated_home, entry):
     settings = layers(repo, isolated_home, project=f'[worktree]\nlink = ["data", "{entry}"]\n')
     assert settings.section("worktree")["link"] == ["data"]
@@ -502,7 +580,7 @@ def test_allowed_repo_keys_still_work(repo, isolated_home):
                '[roles.researcher]\nweb = false\n'
                '[claude_tool_sets]\nread = ["Read"]\n'
                '[projects.x.tests]\ncommand = "x"\ntimeout = 5\n')
-    settings = layers(repo, isolated_home, project=project)
+    settings = layers(repo, isolated_home, user='[models]\nallowed = ["other"]\n', project=project)
     assert settings.warnings == []
     assert settings.section("project") == {"name": "demo", "rules": ["AGENTS.md"], "notes": "be kind"}
     assert settings.section("tests") == {**package.section("tests"), "command": "pytest -q",

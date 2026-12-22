@@ -6,12 +6,14 @@ the user's privileges and no sandbox. It therefore needs one of two things:
 - the **user-layer opt-in** ``[projects."<project id>".tests] unsandboxed = true`` (the project id is the
   absolute path of the main checkout: user-controlled, not something a repository can name itself), honoured
   **only inside a foreground ``ah do`` run** (``foreground_run``, entered by ``pipeline.pipeline``: the one
-  context that may also ask for a run approval). Orchestrate, goal resume, ``ah serve``, MCP jobs, background
-  threads and every other caller are ``blocked`` with the opt-in set or not, or
-- a **per-run approval** that ``ah do`` asks for before any model call and the user gives with
-  ``ah approve <id>`` from a terminal. The approval is bound to the run, the base commit and the exact
-  command. It is held in a ``ContextVar`` set by ``ah do`` only: threads, subprocesses, ``ah serve`` jobs
-  and the orchestrate path never inherit it, so they end ``blocked`` instead of running host code.
+  context that may also ask for a run approval) **with a person at the terminal** (``tty_available``).
+  Orchestrate, goal resume, ``ah serve``, MCP jobs, background processes, threads and every other caller are
+  ``blocked`` with the opt-in set or not, or
+- a **per-run approval** that a foreground ``ah do`` asks for before any model call and the user gives with
+  ``ah approve <id>`` from a terminal (never from the web page). The approval is bound to the run, the base
+  commit and the exact command. It is held in a ``ContextVar`` set by ``ah do`` only: threads, subprocesses,
+  ``ah serve`` and the orchestrate path never inherit it, so they end ``blocked`` instead of running host code.
+  An MCP job (``AGENT_HARNESS_SURFACE=mcp``) never asks: ``request_run_approval`` refuses at once.
 
 This is a stop-gap, not a sandbox: an agent that can run code as the same user can write the approval
 store too. A real sandbox (S3) is the fix; see docs/DESIGN.md.
@@ -19,6 +21,7 @@ store too. A real sandbox (S3) is the fix; see docs/DESIGN.md.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -90,9 +93,12 @@ def foreground_run() -> Iterator[None]:
 
 
 def foreground() -> bool:
-    """True inside ``foreground_run`` on the thread that entered it, and not in a job the MCP server started
-    (``AGENT_HARNESS_SURFACE=mcp``: nobody is at the terminal, so an opt-in never stands in for the user)."""
-    return _FOREGROUND.get() == threading.get_ident() and os.environ.get(SURFACE_ENV) != "mcp"
+    """True inside ``foreground_run`` on the thread that entered it, with a person at the terminal (a tty on stdin
+    and an openable /dev/tty), and not in a job the MCP server started (``AGENT_HARNESS_SURFACE=mcp``). Nobody is
+    at the terminal of a background process, so an opt-in never stands in for the user there: an ``ah do`` an
+    agent starts in the background is blocked even with the opt-in set."""
+    return (_FOREGROUND.get() == threading.get_ident() and os.environ.get(SURFACE_ENV) != "mcp"
+            and tty_available())
 
 
 @contextmanager
@@ -150,11 +156,25 @@ def _grant_valid(settings: Any, grant: HostGrant, command: str, cwd: Path) -> st
     if row["status"] != "approved":
         return f"approval {grant.approval} is {row['status']}"
     detail = row["detail"]
-    expected = {"root": grant.root, "project": grant.project, "run": grant.run_id, "command": command}
+    expected = {"root": grant.root, "project": grant.project, "run": grant.run_id, "command": command,
+                "base": grant.base}
     if grant.command != command or grant.root != str(settings.root) or grant.project != project_id(settings) \
             or any(detail.get(key) != value for key, value in expected.items()):
         return "the approval does not cover this command"
+    pinned = _pinned_base(settings, grant.run_id)
+    if pinned is not None and pinned != grant.base:
+        return f"the run's base moved from {grant.base[:12]} to {pinned[:12]}; the approval was for the first"
     return ""
+
+
+def _pinned_base(settings: Any, run_id: str) -> str | None:
+    """The base commit the run recorded in its ``run.json`` (``None`` while it has not recorded one)."""
+    try:
+        meta = json.loads((settings.state_dir / "runs" / run_id / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    base = meta.get("base") if isinstance(meta, dict) else None
+    return str(base) if base else None
 
 
 def permission(settings: Any, command: str, cwd: Path) -> Permission:
@@ -171,9 +191,9 @@ def permission(settings: Any, command: str, cwd: Path) -> Permission:
             return Permission(True, "approved")
     refused = (" (the user-layer opt-in is set, but only a foreground `ah do` honours it)"
                if opt_in(settings) else "")
-    return Permission(False, "blocked", f"{POLICY_LINE}; {why}{refused}. Only `ah do` asks (an MCP job "
-                                        "runs `ah do`); orchestrate and serve stay blocked until the sandbox (S3) "
-                                        "exists")
+    return Permission(False, "blocked", f"{POLICY_LINE}; {why}{refused}. Only a foreground `ah do` asks; "
+                                        "orchestrate, goal resume, serve, MCP jobs and background work never run "
+                                        "host tests until the sandbox (S3) exists")
 
 
 def mark_used() -> None:
@@ -203,13 +223,19 @@ _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]"          # C
                    r"|\x1b[P^_X][^\x1b]*(?:\x1b\\)?"                           # DCS, PM, APC, SOS
                    r"|\x1b[ -/]*[0-~]")                                        # any other two-byte escape
 _BIDI = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+# Invisible characters that would hide or reshape part of a command: line/paragraph separators (U+2028/2029) and
+# zero-width / format characters (U+200B-U+200D, U+2060, U+FEFF). The Unicode categories Zl, Zp and Cf cover these
+# (and bidi controls, tag characters, soft hyphens) without listing them one by one.
+_INVISIBLE = frozenset("\u2028\u2029\u200b\u200c\u200d\u2060\ufeff")
+_INVISIBLE_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp"))
 
 
 def printable(text: Any, *, multiline: bool = False) -> str:
     """``text`` made safe to show in an approval prompt (terminal or web): ANSI escape sequences, control
-    characters and bidi overrides are removed so a command cannot redraw the screen, hide part of itself or
-    look like a different command. Newlines become a visible ``\\n`` (kept as real line breaks with
-    ``multiline=True``, for the harness's own multi-line summary); tabs become a space."""
+    characters, bidi overrides, zero-width and other format characters and Unicode line/paragraph separators
+    are removed so a command cannot redraw the screen, hide part of itself or look like a different command.
+    Newlines become a visible ``\\n`` (kept as real line breaks with ``multiline=True``, for the harness's own
+    multi-line summary); tabs become a space."""
     text = _ANSI.sub("", str(text))
     out = []
     for char in text:
@@ -217,7 +243,7 @@ def printable(text: Any, *, multiline: bool = False) -> str:
             out.append("\n" if multiline else "\\n")
         elif char == "\t":
             out.append(" ")
-        elif char in _BIDI or unicodedata.category(char) == "Cc":
+        elif char in _BIDI or char in _INVISIBLE or unicodedata.category(char) in _INVISIBLE_CATEGORIES:
             continue
         else:
             out.append(char)
@@ -241,6 +267,8 @@ def approval_summary(settings: Any, run_id: str, base: str, command: str) -> str
         f"  command:    {printable(command)}",
         "The command comes from the repository's config and runs with your privileges, "
         "in the run's worktree, many times (baseline and every fix round).",
+        "It runs code the agents wrote in that worktree (the tests import and execute it): the command line "
+        "alone does not say what will run, so look at the worktree's changes before you approve.",
     ])
 
 
@@ -255,6 +283,11 @@ def request_run_approval(settings: Any, run: Any, command: str, base: str, *,
     or raises: nobody can approve a run that is no longer waiting."""
     if not command:
         return None
+    if os.environ.get(SURFACE_ENV) == "mcp":
+        # A job the MCP server started has no person at its terminal, and any agent that can call the MCP tools
+        # could otherwise sit behind the approval prompt: it never asks, it never runs the repository's tests.
+        raise HostTestsRefused("MCP jobs never run host tests (nobody is at the terminal); run `ah do` yourself "
+                               "in a terminal, or wait for the sandbox (S3)")
     if opt_in_honoured(settings):
         run.meta(host_tests="user_opt_in")
         return None
@@ -292,15 +325,31 @@ def request_run_approval(settings: Any, run: Any, command: str, base: str, *,
         raise
 
 
+_held_sigterm: list[Any] = []  # the handler to restore once the cleanup after a SIGTERM is done
+
+
 @contextmanager
 def _sigterm_refuses() -> Iterator[None]:
     """While a run waits for its approval, SIGTERM (``harness_cancel``, a kill) ends the wait as a refusal, so the
-    run finishes ``blocked`` and its caller's cleanup runs. Only the main thread can install a handler."""
+    run finishes ``blocked`` and its caller's cleanup runs. Only the main thread can install a handler.
+
+    The handler sets SIGTERM to ``SIG_IGN`` before it raises, and it stays ignored after this block ends: a second
+    SIGTERM (a retry of the cancel, a supervisor that signals twice) must not interrupt the cleanup that writes the
+    blocked status and the report. ``restore_sigterm`` (the run's ``finally``, once both are written) puts the
+    previous handler back. A wait that ends without a signal restores it here."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
 
+    previous: Any = None
+
     def refuse(_signum: int, _frame: Any) -> None:
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
+        if not _held_sigterm:
+            _held_sigterm.append(previous if previous is not None else signal.SIG_DFL)
         raise HostTestsRefused("cancelled (SIGTERM) while waiting for the approval")
 
     try:
@@ -311,7 +360,19 @@ def _sigterm_refuses() -> Iterator[None]:
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
+        if not _held_sigterm:  # no SIGTERM arrived: back to the handler we found
+            signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
+
+
+def restore_sigterm() -> None:
+    """Put back the SIGTERM handler that a cancelled approval wait left ignored. ``pipeline`` calls it last in its
+    ``finally``, after the blocked status and the report are written. Does nothing when nothing is held."""
+    while _held_sigterm:
+        handler = _held_sigterm.pop()
+        try:
+            signal.signal(signal.SIGTERM, handler)
+        except (ValueError, OSError):
+            pass
 
 
 def expire_run_approvals(settings: Any, run_id: str) -> int:
@@ -336,6 +397,19 @@ def _tty_openable() -> bool:
     try:
         with open("/dev/tty"):
             return True
+    except OSError:
+        return False
+
+
+def write_tty(text: str) -> bool:
+    """Write ``text`` on the controlling terminal (not stdout, which a script or a redirect can swallow), so the
+    person sees what they are asked to approve even when stdout goes to a file or a pipe. False when there is
+    no terminal to write to."""
+    try:
+        with open("/dev/tty", "w", encoding="utf-8") as tty:
+            tty.write(text if text.endswith("\n") else text + "\n")
+            tty.flush()
+        return True
     except OSError:
         return False
 

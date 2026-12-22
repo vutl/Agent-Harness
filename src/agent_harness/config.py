@@ -172,7 +172,12 @@ _REPO_LOWER_ONLY = (("tests", "timeout"), ("safety", "max_file_mb"), ("git", "fi
                     ("pipeline", "max_rounds"), ("pipeline", "plan_rounds"))
 _REPO_SEPARATE = ("roles", "claude_tool_sets", "projects", "models", "supervisor")
 _REPO_PROJECT_TESTS_KEYS = ("command", "timeout", "baseline")
+# Role keys a repository may set. `max_turns` is lower-only, `effort` must be a known value and `model` must be on
+# the user's `[models] allowed` list (see `_free_role_key`).
 _ROLE_FREE_KEYS = ("model", "effort", "max_turns")
+# `effort` is interpolated into `-c model_reasoning_effort="..."` (Codex) and Claude's effort option: only these.
+KNOWN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+_DEFAULT_MAX_TURNS = 60  # what an api role runs with when its config sets none (engines.py)
 _ROLE_USER_KEYS = ("engine", "gateway", "provider", "fallback")
 _SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
 _TOOLS_RANK = {"read": 0, "edit": 1, "assistant": 2}
@@ -216,8 +221,39 @@ def _narrow_tool_sets(base: dict[str, Any], repo: dict[str, Any], warnings: list
         repo.pop("claude_tool_sets")
 
 
+def _valid_effort(value: Any) -> bool:
+    return isinstance(value, str) and value in KNOWN_EFFORTS
+
+
+def _free_role_key(name: str, key: str, value: Any, base_role: dict[str, Any], allowed: list[str] | None,
+                   warnings: list[str]) -> bool:
+    """Whether a repository may set ``roles.<name>.<key>`` to ``value`` (``model``, ``effort`` or ``max_turns``).
+
+    ``max_turns`` may only be lowered (the ceiling is the role's own value, else the engine default),
+    ``effort`` must be a known value, and a ``model`` must be on the user's ``[models] allowed`` list: a
+    repository cannot pick which (priced, possibly more capable) model runs."""
+    path = f"roles.{name}.{key}"
+    if key == "effort":
+        if _valid_effort(value):
+            return True
+        warnings.append(f"ignored repository {path}; effort must be one of {', '.join(KNOWN_EFFORTS)}")
+    elif key == "max_turns":
+        ceiling = base_role.get("max_turns", _DEFAULT_MAX_TURNS)
+        if not _typed(ceiling, int):
+            ceiling = _DEFAULT_MAX_TURNS
+        if _typed(value, int) and 0 <= value <= ceiling:
+            return True
+        warnings.append(f"ignored repository {path}; a repository can only lower max_turns (using {ceiling})")
+    elif isinstance(value, str) and allowed and value in allowed:
+        return True
+    else:
+        warnings.append(f"ignored repository {path}; a repository model must be in the user's [models] allowed "
+                        "list (configure models in the user layer)")
+    return False
+
+
 def _narrow_role(name: str, repo_role: dict[str, Any], base_role: dict[str, Any], base: dict[str, Any],
-                 tool_sets: dict[str, Any], warnings: list[str]) -> dict[str, Any]:
+                 tool_sets: dict[str, Any], warnings: list[str], allowed: list[str] | None = None) -> dict[str, Any]:
     """The part of a repository role override that does not widen the user/package role of that name."""
     from .core.tools import DEFAULT_POLICY, ORDER
 
@@ -226,10 +262,11 @@ def _narrow_role(name: str, repo_role: dict[str, Any], base_role: dict[str, Any]
 
     kept: dict[str, Any] = {}
     for key, value in repo_role.items():
-        if key in base_role and base_role[key] == value:
+        if key in base_role and base_role[key] == value and (key != "effort" or _valid_effort(value)):
             kept[key] = value  # a restatement
         elif key in _ROLE_FREE_KEYS:
-            kept[key] = value
+            if _free_role_key(name, key, value, base_role, allowed, warnings):
+                kept[key] = value
         elif key in _ROLE_USER_KEYS:
             warn(key, "routing and credentials are configured in the user layer")
         elif key == "sandbox":
@@ -289,15 +326,26 @@ def _narrow_role(name: str, repo_role: dict[str, Any], base_role: dict[str, Any]
     return kept
 
 
-def _clamp_new_role(name: str, repo_role: dict[str, Any], warnings: list[str]) -> dict[str, Any] | None:
-    """A role only the repository defines: a read-only Codex or Claude role. Never an ``api`` role."""
+def _clamp_new_role(name: str, repo_role: dict[str, Any], warnings: list[str],
+                    allowed: list[str] | None = None) -> dict[str, Any] | None:
+    """A role only the repository defines: a read-only Codex or Claude role. Never an ``api`` role.
+
+    Its ``model`` must be on the user's ``[models] allowed`` list; a role without an accepted model is dropped."""
     if repo_role.get("engine") not in ("codex", "claude"):
         warnings.append(f"ignored repository roles.{name}; a repository-defined role needs engine = \"codex\" or "
                         "\"claude\" (configure other roles in the user layer)")
         return None
     clamped = {"engine": repo_role["engine"], "sandbox": "read-only", "permission_mode": "plan", "tools": "read"}
-    clamped.update({key: repo_role[key] for key in _ROLE_FREE_KEYS if key in repo_role})
+    for key in _ROLE_FREE_KEYS:
+        if key in repo_role and _free_role_key(name, key, repo_role[key], {}, allowed, warnings):
+            clamped[key] = repo_role[key]
+    if "model" not in clamped:
+        warnings.append(f"ignored repository roles.{name}; a repository-defined role needs a model from the "
+                        "user's [models] allowed list")
+        return None
     for key, value in repo_role.items():
+        if key in _ROLE_FREE_KEYS:
+            continue  # accepted above, or already warned about
         if key not in clamped or (key in ("sandbox", "permission_mode", "tools") and value != clamped[key]):
             warnings.append(f"ignored repository roles.{name}.{key}; a repository-defined role is read-only and "
                             "plan-only (configure other roles in the user layer)")
@@ -308,6 +356,9 @@ def _typed(value: Any, kind: Any) -> bool:
     if isinstance(value, bool):
         return kind is bool
     return isinstance(value, kind)
+
+
+_UNLINKABLE = (".claude", ".codex", ".github", ".envrc", ".vscode", ".mcp.json")
 
 
 def _unsafe_link(entry: str) -> str:
@@ -321,6 +372,11 @@ def _unsafe_link(entry: str) -> str:
         return "empty entry"
     if parts[0].casefold() in (PROJECT_DIR, ".git"):  # case-insensitive: macOS volumes are
         return "the harness state/data and git directories cannot be linked"
+    if any(part.casefold() in _UNLINKABLE for part in parts):
+        # Agent, editor, CI and shell configuration: a symlink to the main checkout's copy would hand a worker
+        # (or the repository) a writable path to files that decide what runs later.
+        return "agent, editor, CI and shell configuration (.claude, .codex, .github, .envrc, .vscode, .mcp.json) " \
+               "cannot be linked"
     if any(shell_policy.secret_name(Path(part)) for part in parts):
         return "a repository cannot link secret files (configure them in the user layer)"
     return ""
@@ -438,8 +494,12 @@ def _sanitize_repo_tables(base: dict[str, Any], repo: dict[str, Any], warnings: 
                     entry["tests"]["timeout"] = ceiling
 
 
-def _sanitize_repo(base: dict[str, Any], repo: dict[str, Any], warnings: list[str]) -> None:
-    """Allowlist for the repository layer (in place): drop or narrow whatever would widen ``base``."""
+def _sanitize_repo(base: dict[str, Any], repo: dict[str, Any], warnings: list[str],
+                   allowed: list[str] | None = None) -> None:
+    """Allowlist for the repository layer (in place): drop or narrow whatever would widen ``base``.
+
+    ``allowed`` is the user's ``[models] allowed`` list (None when there is none): the only models a repository
+    role may name."""
     _sanitize_repo_tables(base, repo, warnings)
     _narrow_tool_sets(base, repo, warnings)
     tool_sets = merge(_table(base.get("claude_tool_sets")), _table(repo.get("claude_tool_sets")))
@@ -454,8 +514,9 @@ def _sanitize_repo(base: dict[str, Any], repo: dict[str, Any], warnings: list[st
         if not isinstance(role, dict):
             _ignore_repo(repo["roles"], name, f"roles.{name}", warnings, "expected a table")
         elif name in base_roles:
-            repo["roles"][name] = _narrow_role(name, role, _table(base_roles[name]), base, tool_sets, warnings)
-        elif (clamped := _clamp_new_role(name, role, warnings)) is not None:
+            repo["roles"][name] = _narrow_role(name, role, _table(base_roles[name]), base, tool_sets, warnings,
+                                               allowed)
+        elif (clamped := _clamp_new_role(name, role, warnings, allowed)) is not None:
             repo["roles"][name] = clamped
         else:
             del repo["roles"][name]
@@ -537,7 +598,12 @@ def load(start: Path | None = None) -> Settings:
             if extra := sorted(set(requested) - set(allowed)):
                 warnings.append(f"ignored repository models.allowed entries outside the user allowlist: {extra}")
             allowed = [model for model in allowed if model in requested]
-    _sanitize_repo(merge(package, user), repo, warnings)
+    _sanitize_repo(merge(package, user), repo, warnings, allowed)
+    for layer, label in ((package, "package"), (user, "user")):
+        for role_name, role in _table(layer.get("roles")).items():
+            if isinstance(role, dict) and "effort" in role and not _valid_effort(role["effort"]):
+                raise ConfigError(f"roles.{role_name}.effort in the {label} layer must be one of "
+                                  f"{', '.join(KNOWN_EFFORTS)}")
     data = merge(merge(package, user), repo)
     data["supervisor"] = supervisor
     if user_tests:

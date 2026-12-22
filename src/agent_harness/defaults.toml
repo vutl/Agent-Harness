@@ -43,12 +43,18 @@ approval_poll = 2
 
 [worktree]
 # Untracked runtime inputs the tests need, symlinked from the main checkout
-# into each worktree (e.g. ".env", "node_modules"). They are never staged.
+# into each worktree (e.g. ".env", "node_modules" in your user config). They are never staged. A repository's
+# config may link only non-secret paths such as "node_modules": never secret files, `.claude`, `.codex`,
+# `.github`, `.envrc`, `.vscode` or `.mcp.json`.
 link = []
 
 [safety]
 # Never staged, committed, pushed or merged. Globs match the path or any parent.
-protect = [".env", "*.env", "*.pem", "*.key", "*.p12", "id_rsa*", "node_modules", ".agent-harness/state"]
+# Agent and tool configuration (.claude, .codex, .mcp.json, .envrc) is here too: a file there decides what runs
+# later on your machine (hooks, MCP servers, shell startup), so a worker must not commit one. A repository's
+# own config can add entries but never remove these.
+protect = [".env", "*.env", "*.pem", "*.key", "*.p12", "id_rsa*", "node_modules", ".agent-harness/state",
+           ".claude", ".codex", ".mcp.json", ".envrc"]
 # Files larger than this are not staged automatically.
 max_file_mb = 5
 
@@ -70,8 +76,10 @@ plan_rounds = 2
 research = false
 
 [claude]
-# Lean claude -p calls: no MCP servers, cache-friendly system prompt, and --bare
-# for gateway (API-key) roles. Turn off if a role needs MCP tools or CLAUDE.md.
+# Lean claude -p calls: a cache-friendly system prompt (per-machine sections moved out of it) and --bare for
+# gateway (API-key) roles (no hooks, plugins, auto-memory or CLAUDE.md discovery). Turning it off does not
+# bring MCP servers back: every worker runs with --restricted and --strict-mcp-config, and no role passes
+# --mcp-config, whatever this says.
 lean = true
 
 # Roles. engine = "codex" | "claude"; `fallback` runs when the engine is out of
@@ -164,13 +172,12 @@ api_key_env = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
 
 [claude_tool_sets]
 # Tools a gateway role (dontAsk mode) may use; everything else is refused.
-read = ["Read", "Glob", "Grep", "Bash(ls:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)",
-        "Bash(git status:*)"]
-# No interpreter, test runner or package-script entries: `python`, `pytest`, `npm test|run` and `npx` run code the
-# worker just wrote (or the repository's own) on the host, unsandboxed. Add them to your own user-layer set only
-# for repositories and roles you trust.
-edit = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash(ls:*)", "Bash(git log:*)", "Bash(git show:*)",
-        "Bash(git diff:*)", "Bash(git status:*)"]
+# No Bash at all, whatever you put here: until the sandbox (S3) a Claude worker gets no shell, not even
+# `Bash(git log:*)` (`--restricted` confines only the file tools; `git log --output=<path>` wrote a file outside
+# the worktree). `Bash` entries in any tool set are dropped. The harness runs git, the tests and every other
+# command itself and hands the worker what it needs (for a review, the diff in the prompt).
+read = ["Read", "Glob", "Grep"]
+edit = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write"]
 web = ["WebSearch", "WebFetch"]
 
 # Anthropic-compatible gateways for `claude -p` (user config), e.g.:

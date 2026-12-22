@@ -186,7 +186,7 @@ def test_do_approved_runs_rounds_and_reports(gated, monkeypatch):
     assert hostexec.current_grant() is None  # the grant ends with the run
 
 
-def test_user_opt_in_needs_no_approval(gated, isolated_home, monkeypatch):
+def test_user_opt_in_needs_no_approval(gated, isolated_home, tty, monkeypatch):
     settings_path = isolated_home / "config.toml"
     settings_path.write_text(f"[projects.{json.dumps(str(gated.repo.resolve()))}.tests]\nunsandboxed = true\n")
     settings = config.load(gated.repo)
@@ -229,6 +229,31 @@ def test_approval_for_run_a_not_valid_for_run_b(gated, tmp_path):
     with hostexec.run_grant(hostexec.HostGrant(pending, "run-c", grant_a.root, grant_a.project, "b", gated.command)):
         assert not hostexec.permission(settings, gated.command, cwd).allowed  # still pending
     assert not hostexec.permission(settings, gated.command, cwd).allowed  # no grant at all
+
+
+def test_a_grant_is_only_valid_for_the_base_the_approval_and_the_run_pinned(gated):
+    settings, cwd = gated.settings, worktree_dir(gated.settings)
+    grant = approved_grant(gated, "run-base")  # approval detail base "b", grant base "b"
+    run = pipeline.Run.new(settings, "run-base")
+    run.meta(base="b")
+    with hostexec.run_grant(grant):
+        assert hostexec.permission(settings, gated.command, cwd).mode == "approved"  # all three agree
+    # the grant names another base than the one the human approved
+    moved = hostexec.HostGrant(grant.approval, "run-base", grant.root, grant.project, "c", gated.command)
+    with hostexec.run_grant(moved):
+        assert not hostexec.permission(settings, gated.command, cwd).allowed
+    # the run was re-pinned to another base after the approval (the grant and the approval still agree)
+    run.meta(base="c")
+    with hostexec.run_grant(grant):
+        refused = hostexec.permission(settings, gated.command, cwd)
+        assert not refused.allowed and "base" in refused.reason
+    # an approval whose own base differs from the grant's never covers it, run.json or not
+    other = store_of(settings).request_approval("run:run-base2", hostexec.ACTION, "t", {
+        "root": grant.root, "project": grant.project, "run": "run-base2", "base": "b", "command": gated.command})
+    assert store_of(settings).decide(other, True, human=True)
+    mismatch = hostexec.HostGrant(other, "run-base2", grant.root, grant.project, "z", gated.command)
+    with hostexec.run_grant(mismatch):
+        assert not hostexec.permission(settings, gated.command, cwd).allowed
 
 
 def test_decided_approval_cannot_be_redecided(gated):
@@ -353,7 +378,7 @@ def test_policy_blocked_is_never_passed(gated, tmp_path):
     assert pipeline.TestOutcome("blocked", "x", policy=True) == pipeline.TestOutcome("blocked", "x")
 
 
-def test_allowed_test_env_has_no_secrets(gated, monkeypatch, tmp_path):
+def test_allowed_test_env_has_no_secrets(gated, tty, monkeypatch, tmp_path):
     monkeypatch.setenv("FAKE_API_KEY", "s3cret-value")
     monkeypatch.setenv("FAKE_PLAIN", "plain-value")
     monkeypatch.setattr(hostexec, "opt_in", lambda settings: True)
@@ -415,30 +440,48 @@ def test_notifications_show_the_approval_summary(gated, capsys):
     assert f"[{approval}]" in out and "SUMMARY-LINE" in out and "make-it-so" in out
 
 
-def test_web_decide_host_tests_needs_confirm(service):  # noqa: F811
+def test_web_refuses_to_approve_host_tests_and_says_where(service):  # noqa: F811
+    """Replaces ``test_web_decide_host_tests_needs_confirm``: the page no longer approves host tests at all (a typed
+    id in a browser is not a person at the terminal); it shows the request and points at ``ah approve``."""
     app = web.WebApp(service, list_models=lambda provider, key: [])
     store = service.store
     approval = store.request_approval("run:web", hostexec.ACTION, "Run host tests", {
         "summary": "SUM", "command": "make-it-so"})
     entry = next(a for a in app.state()["approvals"] if a["id"] == approval)
-    assert entry["summary"] == "SUM" and entry["command"] == "make-it-so"
-    for body in ({"approve": True}, {"approve": True, "confirm": "wrong"}):
+    assert entry["summary"] == "SUM" and entry["command"] == "make-it-so" and entry["terminal_only"] is True
+    for body in ({"approve": True}, {"approve": True, "confirm": approval}, {"approve": True, "confirm": "wrong"}):
         with pytest.raises(web.ApiError) as refused:
             app.decide(approval, body)
-        assert refused.value.status == 400
+        assert refused.value.status == 403
+        assert f"approve from a terminal: ah approve {approval}" in str(refused.value)
     assert store.approval(approval)["status"] == "pending"
-    assert app.decide(approval, {"approve": True, "confirm": approval}) == {"ok": True}
-    assert store.approval(approval)["status"] == "approved"
     declined = store.request_approval("run:web2", hostexec.ACTION, "Run host tests", {})
-    assert app.decide(declined, {"approve": False}) == {"ok": True}  # declining needs no confirmation
+    assert app.decide(declined, {"approve": False}) == {"ok": True}  # declining is harmless and stays possible
     assert store.approval(declined)["status"] == "denied"
     other = store.request_approval("s", "push", "Push", {})
+    assert next(a for a in app.state()["approvals"] if a["id"] == other)["terminal_only"] is False
     assert app.decide(other, {"approve": True}) == {"ok": True}  # other approvals are unchanged
 
 
-def test_web_page_hides_diff_and_confirms_host_tests():
+def test_web_refuses_to_approve_a_serve_chat_bash_command(service):  # noqa: F811
+    app = web.WebApp(service, list_models=lambda provider, key: [])
+    store = service.store
+    bash = store.request_approval("chat-1", "tool", "bash: touch x", {"call_id": "c1", "tool": "bash", "summary": "s"})
+    write = store.request_approval("chat-1", "tool", "write: x", {"call_id": "c2", "tool": "write"})
+    assert next(a for a in app.state()["approvals"] if a["id"] == bash)["terminal_only"] is True
+    with pytest.raises(web.ApiError) as refused:
+        app.decide(bash, {"approve": True})
+    assert refused.value.status == 403 and f"ah approve {bash}" in str(refused.value)
+    assert store.approval(bash)["status"] == "pending"
+    assert not store.decide(bash, True) and not store.decide(bash, True, human=False)  # nor through the store
+    assert app.decide(write, {"approve": True}) == {"ok": True}  # a file edit is still answered on the page
+    assert app.decide(bash, {"approve": False}) == {"ok": True}
+
+
+def test_web_page_shows_terminal_only_approvals_without_an_approve_button():
     page = (SRC / "web" / "app.js").read_text(encoding="utf-8")
-    assert 'approval.action === "host_tests"' in page and "!hostTests" in page and "confirm" in page
+    assert "terminal_only" in page and "ah approve" in page and "terminalOnly ? null" in page
+    assert "confirm" not in page and "window.prompt" not in page  # no typed id in the browser
 
 
 # --- the user-layer opt-in counts only in a foreground `ah do` ------------------------------------
@@ -465,7 +508,7 @@ def opted(gated, isolated_home):
     return SimpleNamespace(settings=settings, sentinel=gated.sentinel, command=gated.command, repo=gated.repo)
 
 
-def test_opt_in_is_honoured_only_inside_a_foreground_do(opted, tmp_path):
+def test_opt_in_is_honoured_only_inside_a_foreground_do(opted, tty, tmp_path):
     settings, cwd = opted.settings, worktree_dir(opted.settings)
     assert not hostexec.foreground()
     outside = hostexec.permission(settings, opted.command, cwd)
@@ -478,7 +521,7 @@ def test_opt_in_is_honoured_only_inside_a_foreground_do(opted, tmp_path):
     assert hostexec.permission(settings, "", cwd).mode == "not_needed"  # no command, nothing to refuse
 
 
-def test_opt_in_is_refused_in_threads_and_mcp_jobs_even_inside_a_foreground_do(opted, tmp_path, monkeypatch):
+def test_opt_in_is_refused_in_threads_and_mcp_jobs_even_inside_a_foreground_do(opted, tty, tmp_path, monkeypatch):
     settings, cwd = opted.settings, worktree_dir(opted.settings)
     seen = {}
 
@@ -495,6 +538,78 @@ def test_opt_in_is_refused_in_threads_and_mcp_jobs_even_inside_a_foreground_do(o
         assert not hostexec.foreground() and not hostexec.permission(settings, opted.command, cwd).allowed
         assert pipeline.run_tests(settings, cwd, tmp_path / "t.log").outcome == "blocked"
     assert not opted.sentinel.exists()
+
+
+def test_foreground_needs_a_terminal_even_inside_foreground_run(opted, monkeypatch, tmp_path):
+    """``ah do`` in the background, from cron or a script (no terminal) is not "a human at a terminal": the opt-in is
+    not honoured there even though the run entered ``foreground_run``."""
+    settings, cwd = opted.settings, worktree_dir(opted.settings)
+    monkeypatch.setattr(hostexec, "tty_available", lambda: False)
+    with hostexec.foreground_run():
+        assert not hostexec.foreground()
+        refused = hostexec.permission(settings, opted.command, cwd)
+        assert not refused.allowed and refused.mode == "blocked"
+        assert pipeline.run_tests(settings, cwd, tmp_path / "t.log").outcome == "blocked"
+        monkeypatch.setattr(hostexec, "tty_available", lambda: True)  # control: the same call with a terminal
+        assert hostexec.foreground() and hostexec.permission(settings, opted.command, cwd).mode == "opt_in"
+    assert not opted.sentinel.exists()
+
+
+def capture_test_timeout(monkeypatch):
+    seen = []
+
+    def fake_run(command, **kwargs):
+        seen.append(kwargs["timeout"])
+        return SimpleNamespace(stdout="1 passed\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", fake_run)
+    return seen
+
+
+def test_a_user_layer_project_timeout_bounds_the_test_command(opted, isolated_home, tty, monkeypatch, tmp_path):
+    with (isolated_home / "config.toml").open("a", encoding="utf-8") as handle:
+        handle.write("timeout = 7\n")  # the last table of the file is [projects."<id>".tests]
+    settings = config.load(opted.repo)
+    assert settings.data["projects"][hostexec.project_id(settings)]["tests"]["timeout"] == 7
+    assert pipeline.tests_timeout(settings) == 7 and pipeline.tests_timeout(opted.settings) == 1800
+    seen = capture_test_timeout(monkeypatch)
+    with hostexec.foreground_run():
+        assert pipeline.run_tests(settings, worktree_dir(settings), tmp_path / "t.log").outcome == "passed"
+    assert seen == [7]
+
+
+def test_a_repo_project_entry_cannot_raise_the_test_timeout_or_opt_in(gated, isolated_home, tty, monkeypatch,
+                                                                       tmp_path):
+    project = (f"[projects.{json.dumps(str(gated.repo.resolve()))}.tests]\ntimeout = 999999\nunsandboxed = true\n")
+    path = gated.repo / ".agent-harness" / "config.toml"
+    path.write_text(path.read_text() + project)
+    settings = config.load(gated.repo)
+    assert not hostexec.opt_in(settings)
+    assert pipeline.tests_timeout(settings) == 1800  # lowered to the ceiling, never above it
+    seen = capture_test_timeout(monkeypatch)
+    with hostexec.foreground_run():
+        result = pipeline.run_tests(settings, worktree_dir(settings), tmp_path / "t.log")
+    assert result.outcome == "blocked" and seen == []  # still inert: nothing ran
+    # a lower repo value is honoured (narrowing is allowed)
+    path.write_text(path.read_text().replace("999999", "30"))
+    assert pipeline.tests_timeout(config.load(gated.repo)) == 30
+
+
+def test_a_background_do_with_the_opt_in_asks_for_an_approval_instead_of_using_it(opted, monkeypatch):
+    monkeypatch.setattr(hostexec, "tty_available", lambda: False)
+    calls = fake_roles(monkeypatch)
+    seen = {}
+
+    def on_sleep():
+        seen["pending"] = store_of(opted.settings).approvals()
+        answer(opted.settings, False)
+
+    fake_time(monkeypatch, on_sleep)
+    run, status = pipeline.pipeline(opted.settings, "task", plan_text="plan", run_id="bg-opt-in", max_rounds=0)
+    assert status == "blocked" and calls == [] and not opted.sentinel.exists()
+    [approval] = seen["pending"]
+    assert approval["action"] == "host_tests" and approval["session"] == "run:bg-opt-in"
+    assert run_status(run).get("host_tests") != "user_opt_in"
 
 
 def test_bare_execute_is_blocked_with_the_opt_in(opted, monkeypatch):
@@ -574,23 +689,31 @@ def test_serve_on_ship_is_blocked_with_the_opt_in(chat_service, tmp_path):  # no
     assert not sentinel.exists()
 
 
-def test_mcp_job_with_the_opt_in_still_asks_and_runs_nothing_unasked(opted, monkeypatch):
-    """A job the MCP server started (``AGENT_HARNESS_SURFACE=mcp``) never takes the opt-in's shortcut: it asks for
-    the per-run approval like any run without one, and ends ``blocked`` when the answer is no."""
+def test_mcp_job_never_runs_host_tests_even_with_the_opt_in(opted, tty, monkeypatch):
+    """A job the MCP server started (``AGENT_HARNESS_SURFACE=mcp``) never takes the opt-in's shortcut and never asks
+    for an approval either: the run ends ``blocked`` at once, with no model call and no approval row."""
     monkeypatch.setenv("AGENT_HARNESS_SURFACE", "mcp")
     calls = fake_roles(monkeypatch)
-    seen = {}
-
-    def on_sleep():
-        seen["pending"] = store_of(opted.settings).approvals()
-        answer(opted.settings, False)
-
-    fake_time(monkeypatch, on_sleep)
+    fake_time(monkeypatch, lambda: pytest.fail("an MCP job waited for an approval"))
     run, status = pipeline.pipeline(opted.settings, "task", plan_text="plan", run_id="mcp-opt-in", max_rounds=0)
     assert status == "blocked" and calls == [] and not opted.sentinel.exists()
-    [pending] = seen["pending"]
-    assert pending["action"] == hostexec.ACTION and pending["session"] == "run:mcp-opt-in"
-    assert json.loads((run.dir / "run.json").read_text())["host_tests"] != "user_opt_in"
+    assert store_of(opted.settings).approvals(None) == []
+    meta = run_status(run)
+    assert meta["status"] == "blocked" and meta["tests_status"] == "blocked"
+    assert "MCP jobs never run host tests" in meta["reason"] and meta.get("host_tests") != "user_opt_in"
+    assert "MCP jobs never run host tests" in (run.dir / "report.md").read_text()
+    assert not (opted.settings.state_dir / "wt" / "mcp-opt-in").exists()  # no worktree either
+
+
+def test_mcp_job_without_a_test_command_runs_normally(repo, monkeypatch):
+    """The refusal is about the host test command: a project without one is not blocked."""
+    monkeypatch.setenv("AGENT_HARNESS_SURFACE", "mcp")
+    settings = config.load(repo)
+    assert not settings.section("tests").get("command")
+    calls = fake_roles(monkeypatch)
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="mcp-no-tests", max_rounds=0)
+    assert status == "ready" and calls == ["executor", "reviewer"]
+    assert store_of(settings).approvals(None) == []
 
 
 # --- the pending approval dies with its run ---------------------------------------------------------
@@ -656,6 +779,49 @@ def test_sigterm_while_waiting_ends_the_run_blocked_and_expires_the_approval(gat
     assert not store_of(gated.settings).decide(approval["id"], True, human=True)
 
 
+def test_a_second_sigterm_cannot_cut_the_cleanup_short(gated, monkeypatch):
+    """The handler sets SIGTERM to ``SIG_IGN`` first and it stays ignored until ``pipeline``'s ``finally`` has
+    written the blocked status and the report; then the previous handler is back. A handler called twice, and a
+    real SIGTERM sent while the report is written, still end the run ``blocked`` with the report on disk."""
+    import os
+
+    calls = fake_roles(monkeypatch)
+    before = signal.getsignal(signal.SIGTERM)
+    seen = {"during_finish": []}
+
+    def on_sleep():
+        handler = signal.getsignal(signal.SIGTERM)
+        for _ in range(2):  # the second delivery must not escape the first one's bookkeeping
+            with pytest.raises(hostexec.HostTestsRefused, match="SIGTERM"):
+                handler(signal.SIGTERM, None)
+        seen["after_handler"] = signal.getsignal(signal.SIGTERM)
+        handler(signal.SIGTERM, None)  # and the wait is left by an exception, as in production
+
+    original_finish = pipeline.Run.finish
+
+    def finish(self, *args, **kwargs):
+        seen["during_finish"].append(signal.getsignal(signal.SIGTERM))
+        os.kill(os.getpid(), signal.SIGTERM)  # a retried cancel while the status and report are being written
+        return original_finish(self, *args, **kwargs)
+
+    fake_time(monkeypatch, on_sleep)
+    monkeypatch.setattr(pipeline.Run, "finish", finish)
+    try:
+        run, status = do(gated, "terminated-twice")
+        restored = signal.getsignal(signal.SIGTERM)
+    finally:
+        hostexec.restore_sigterm()
+        signal.signal(signal.SIGTERM, before)
+    assert seen["after_handler"] == signal.SIG_IGN
+    assert seen["during_finish"] and all(state == signal.SIG_IGN for state in seen["during_finish"])
+    assert status == "blocked" and calls == [] and not gated.sentinel.exists()
+    meta = run_status(run)
+    assert meta["status"] == "blocked" and "SIGTERM" in meta["reason"]
+    assert "SIGTERM" in (run.dir / "report.md").read_text()
+    assert restored is before  # restored only after the status and the report were written
+    assert [a["status"] for a in store_of(gated.settings).approvals(None)] == ["expired"]
+
+
 def test_an_unanswered_approval_never_waits_longer_than_the_cap(gated, isolated_home, monkeypatch):
     (isolated_home / "config.toml").write_text("[tests]\napproval_timeout = 1e30\napproval_poll = 1\n")
     settings = config.load(gated.repo)
@@ -667,19 +833,18 @@ def test_an_unanswered_approval_never_waits_longer_than_the_cap(gated, isolated_
     assert store_of(settings).approvals(None)[0]["status"] == "expired"
 
 
-def test_mcp_do_job_blocks_at_the_timeout_and_the_slot_frees(gated, monkeypatch, capsys):
-    """The `ah do` an MCP job runs: no answer in time -> ``blocked`` and exit 1 (the process ends, so the job is no
-    longer ``running`` and its slot is free), with the approval expired."""
+def test_mcp_do_job_is_blocked_at_once_and_the_slot_frees(gated, monkeypatch, capsys):
+    """The `ah do` an MCP job runs: ``blocked`` and exit 1 at once (the process ends, so the job is no longer
+    ``running`` and its slot is free), with no model call, no wait and no approval row."""
     monkeypatch.setenv("AGENT_HARNESS_SURFACE", "mcp")
     calls = fake_roles(monkeypatch)
     clock = fake_time(monkeypatch)
-    assert cli.main(["do", "--run-id", "do-mcp-timeout", "add a thing"]) == 1
-    assert calls == [] and len(clock.sleeps) == 5 and not gated.sentinel.exists()
-    assert "do-mcp-timeout: blocked" in capsys.readouterr().out
-    meta = json.loads((gated.settings.state_dir / "runs" / "do-mcp-timeout" / "run.json").read_text())
-    assert meta["status"] == "blocked" and "expired" in meta["reason"]
-    [approval] = store_of(gated.settings).approvals(None)
-    assert approval["status"] == "expired" and approval["session"] == "run:do-mcp-timeout"
+    assert cli.main(["do", "--run-id", "do-mcp-blocked", "add a thing"]) == 1
+    assert calls == [] and clock.sleeps == [] and not gated.sentinel.exists()
+    assert "do-mcp-blocked: blocked" in capsys.readouterr().out
+    meta = json.loads((gated.settings.state_dir / "runs" / "do-mcp-blocked" / "run.json").read_text())
+    assert meta["status"] == "blocked" and "MCP jobs never run host tests" in meta["reason"]
+    assert store_of(gated.settings).approvals(None) == []
 
 
 def test_cancelling_an_mcp_job_expires_its_approval_and_frees_the_slot(gated, monkeypatch):
@@ -810,6 +975,18 @@ def test_printable_strips_escapes_and_control_characters(text, shown):
     assert hostexec.printable(text) == shown
 
 
+@pytest.mark.parametrize("char", ["\u2028", "\u2029", "\u200b", "\u200c", "\u200d", "\u2060", "\ufeff"])
+def test_printable_strips_separators_and_zero_width_characters(char):
+    assert hostexec.printable(f"rm{char} -rf") == "rm -rf"
+    assert hostexec.printable(f"ls{char}\n", multiline=True) == "ls\n"
+    assert hostexec.printable(f"{char}a{char}b{char}") == "ab"
+
+
+def test_printable_strips_other_format_characters():
+    assert hostexec.printable("a\u00adb\U000e0041c") == "abc"          # soft hyphen, a Unicode tag character
+    assert hostexec.printable("a\u00a0b") == "a\u00a0b"                # a no-break space is visible: kept
+
+
 def test_printable_keeps_line_breaks_only_for_the_multiline_summary():
     assert hostexec.printable("a\nb\x1b[1mc", multiline=True) == "a\nbc"
     assert "\x1b" not in hostexec.printable(EVIL) and hostexec.printable(EVIL).isprintable()
@@ -819,6 +996,35 @@ def test_approval_summary_shows_the_command_without_escapes(gated):
     summary = hostexec.approval_summary(gated.settings, "run-1", "base", EVIL)
     assert "\x1b" not in summary and "\x07" not in summary and "\r" not in summary
     assert summary.count("\n") == hostexec.approval_summary(gated.settings, "run-1", "base", "x").count("\n")
+
+
+def test_approval_summary_says_the_command_runs_code_the_agents_wrote(gated):
+    summary = hostexec.approval_summary(gated.settings, "run-1", "base", "make test")
+    assert "code the agents wrote in that worktree" in summary
+
+
+def test_cli_approve_also_shows_the_summary_on_the_terminal(gated, monkeypatch, capsys):
+    """Redirecting stdout (``ah approve ID > /dev/null``) must not hide the command from the person."""
+    approval = store_of(gated.settings).request_approval(
+        "run:cli-tty", hostexec.ACTION, "Run host tests",
+        {"summary": f"SUMMARY\n  command:    make\u200b-it\u2028so {EVIL}"})
+    on_tty = []
+    monkeypatch.setattr(hostexec, "write_tty", lambda text: on_tty.append(text) or True)
+    monkeypatch.setattr(hostexec, "tty_available", lambda: True)
+    monkeypatch.setattr(hostexec, "read_tty_line", lambda prompt: f"approve {approval}")
+    assert cli.main(["approve", approval]) == 0
+    [shown] = on_tty
+    assert "SUMMARY" in shown and "make-itso" in shown
+    assert "\x1b" not in shown and "\u200b" not in shown and "\u2028" not in shown
+    assert shown in capsys.readouterr().out                           # and the same text on stdout
+
+
+def test_write_tty_without_a_terminal_is_a_quiet_false(monkeypatch):
+    def no_tty(*args, **kwargs):
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr(hostexec, "open", no_tty, raising=False)
+    assert hostexec.write_tty("x") is False
 
 
 def test_cli_approve_and_notifications_show_no_escapes(gated, monkeypatch, capsys):

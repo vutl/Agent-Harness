@@ -175,11 +175,15 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
     run.meta(pr=pr)
     run.log(f"PR: {pr}")
     rounds = int(settings.section("git").get("fix_ci_rounds", 2))
+    config_before = gitops.agent_config_fingerprint(worktree)  # .claude/, .codex/, .mcp.json, .envrc
     for round_number in range(rounds + 1):
         state, output = wait_for_checks(worktree, pr)
         run.log(f"CI: {state}")
         if state != "fail" or round_number == rounds:
             break
+        if changed := gitops.agent_config_changes(worktree, config_before):
+            raise ShipError("agent/shell configuration appeared or changed in the worktree since the run started ("
+                            + ", ".join(changed[:10]) + "); not running the CI fixer; work kept")
         round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
         result = run_role(settings, executor, prompt(
             "fix_ci", settings, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),

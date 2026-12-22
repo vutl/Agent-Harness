@@ -80,6 +80,20 @@ LEASE_SECONDS = 1800
 MAX_ATTEMPTS = 3
 
 
+def human_only(row: dict[str, Any] | None) -> bool:
+    """True for an approval only a person at a terminal may approve (``ah approve``: a tty and the typed
+    ``approve <id>``): running the repository's test command on the host (``host_tests``) and any shell command an
+    ``ah serve`` chat session asks about (a ``tool`` approval for ``bash``; an older row with no tool name counts).
+    Nothing that can reach the store or the web page approves them: the web page shows them and says where to
+    answer."""
+    if not row:
+        return False
+    if row["action"] == "host_tests":
+        return True
+    detail = row.get("detail")
+    return row["action"] == "tool" and (detail.get("tool", "bash") if isinstance(detail, dict) else "bash") == "bash"
+
+
 class ClaimLost(RuntimeError):
     """The event batch is no longer owned by this claim."""
 
@@ -317,12 +331,16 @@ class EventStore:
     def decide(self, approval: str, approved: bool, note: str = "", *, human: bool = False) -> bool:
         """Answer once; the answer becomes an inbox event for the waiting session.
 
-        A ``host_tests`` approval (running a repository's test command on the host) can only be approved
-        with ``human=True``, which only the interactive ``ah approve`` and the confirmed web action pass."""
+        A ``human_only`` approval (running a repository's test command on the host, or a shell command an
+        ``ah serve`` chat asks about) can only be approved with ``human=True``, which only the interactive
+        ``ah approve`` passes (a tty and the typed confirmation); the web page cannot."""
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM approvals WHERE id=? AND status='pending'", (approval,)).fetchone()
-            if row is None or (approved and row["action"] == "host_tests" and not human):
+            if row is not None and approved and not human and human_only(
+                    {"action": row["action"], "detail": json.loads(row["detail"] or "{}")}):
+                row = None
+            if row is None:
                 db.execute("COMMIT")
                 return False
             db.execute("UPDATE approvals SET status=?, decided=? WHERE id=?",

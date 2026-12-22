@@ -141,7 +141,7 @@ def test_status_and_runs_show_test_configuration(settings, monkeypatch, capsys):
     assert "tests: unknown" in out and "tests: not configured" in out
 
 
-def test_ah_do_toy_smoke(repo, monkeypatch, capsys):
+def test_ah_do_toy_smoke(repo, tty, monkeypatch, capsys):
     from agent_harness import engines, pipeline
     from conftest import git
 

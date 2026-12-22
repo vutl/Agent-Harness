@@ -306,7 +306,8 @@ class Service:
         provider, model = self.provider_factory()
         ctx = Context(root=self.workspace(session, state), policy=policy(self.settings, self.settings.section("chat")),
                       defer=True, memory=self.memory, approved=set(state.get("approved", [])),
-                      denied=set(state.get("denied", [])), edited=bool(state.get("edited", False)))
+                      denied=set(state.get("denied", [])), edited=bool(state.get("edited", False)),
+                      deny_runners=True)   # nobody is at a terminal: no interpreter, script or test runner (until S3)
         index = self.memory.index_text()
         system = ASSISTANT_SYSTEM.format(root=self.root, rules=self.settings.rules_text(),
                                          memory="\n" + index if index else "")
@@ -331,8 +332,11 @@ class Service:
         state = snapshot()
         if result.stop == "approval":
             call = result.pending.call
-            approval = self.store.request_approval(session, "tool", f"{call.name}: {result.pending.subject[:120]}",
-                                                   {"call_id": call.id, "summary": result.text[:600]})
+            # A bash approval is terminal-only (``ah approve``: tty and typed confirmation): the web page and
+            # anything else that can reach the store cannot answer it (``events.human_only``).
+            approval = self.store.request_approval(
+                session, "tool", f"{call.name}: {result.pending.subject[:120]}",
+                {"call_id": call.id, "tool": call.name, "summary": result.text[:600]})
             state["waiting"] = approval
             self.sessions.save(session, messages, state)
             return f"waiting for approval {approval}"
@@ -472,7 +476,7 @@ def launch_agent(settings: Settings) -> tuple[str, str]:
     """(path, plist) of a macOS LaunchAgent that keeps ``ah serve`` running for this repository."""
     root = settings.root or Path.cwd()
     label = "dev.agent-harness.serve." + re.sub(r"[^A-Za-z0-9]+", "-", root.name).strip("-").lower()
-    argv = [sys.executable, "-m", "agent_harness.cli", "serve"]
+    argv = [sys.executable, "-P", "-m", "agent_harness.cli", "serve"]  # -P: the agent runs in the repository
     args = "".join(f"<string>{shlex.quote(a) if ' ' in a else a}</string>" for a in argv)
     log = settings.state_dir / "serve.log"
     path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"

@@ -47,7 +47,9 @@ def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: P
     check_name(settings, job_id)
     meta_path = directory / f"{job_id}.json"
     log_path = directory / f"{job_id}.log"
-    command = [sys.executable, "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
+    # -P: `-m` would otherwise put the current directory (the repository) first on sys.path, and a planted
+    # agent_harness/ there would run on the host.
+    command = [sys.executable, "-P", "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
     env = {**os.environ, "AGENT_HARNESS_SURFACE": "mcp"}
     owned: list[Path] = []
     process = None

@@ -17,7 +17,8 @@ API (JSON):
     POST /api/sessions                    {text, session?}      a message (new session when absent)
     POST /api/sessions/<id>/ship          {title?}              ship the session as a PR (asks approval)
     GET  /api/approvals/<id>/diff         the diff an approval would push
-    POST /api/approvals/<id>              {approve, note?, confirm?}  answer an approval (host tests: confirm = id)
+    POST /api/approvals/<id>              {approve, note?}      answer an approval (host tests and shell commands
+                                          can only be approved from a terminal: ``ah approve <id>``; 403 here)
     GET  /api/setup                       providers (key set or not) and the chat model
     POST /api/setup                       {provider, api_key, model?}  store a key, set the chat model
 """
@@ -37,6 +38,7 @@ from typing import Any
 from . import config as config_module
 from . import gitops
 from .core import hostexec
+from .core.events import human_only
 from .core.providers import resolve_key
 from .core.session import to_json
 
@@ -114,7 +116,8 @@ class WebApp:
         sessions.sort(key=lambda s: s["updated"], reverse=True)
         # What the person is asked to approve is shown with control characters and ANSI escapes removed.
         approvals = [{k: a[k] for k in ("id", "session", "action", "created")} |
-                     {"title": hostexec.printable(a["title"]),
+                     {"terminal_only": human_only(a),
+                      "title": hostexec.printable(a["title"]),
                       "summary": hostexec.printable((a.get("detail") or {}).get("summary", ""), multiline=True),
                       "command": hostexec.printable((a.get("detail") or {}).get("command", ""))}
                      for a in store.approvals()]
@@ -191,15 +194,11 @@ class WebApp:
         if not isinstance(body.get("approve"), bool):
             raise ApiError(HTTPStatus.BAD_REQUEST, "approve must be true or false")
         row = self.service.store.approval(approval_id)
-        human = False
-        if body["approve"] and row is not None and row["action"] == hostexec.ACTION:
-            # Running the repository's test command on the host: the page must have shown the command and the
-            # person typed this approval's id.
-            if body.get("confirm") != approval_id:
-                raise ApiError(HTTPStatus.BAD_REQUEST, "approving host tests needs confirm = the approval id")
-            human = True
-        if not self.service.store.decide(approval_id, body["approve"], str(body.get("note") or "")[:500],
-                                         human=human):
+        if body["approve"] and human_only(row):
+            # Running the repository's test command or a chat session's shell command on the host: whoever can
+            # reach this page (a script, a browser tab) is not a person at the terminal. Declining is harmless.
+            raise ApiError(HTTPStatus.FORBIDDEN, f"approve from a terminal: ah approve {approval_id}")
+        if not self.service.store.decide(approval_id, body["approve"], str(body.get("note") or "")[:500]):
             raise ApiError(HTTPStatus.CONFLICT, "already answered or unknown")
         self.service.wake.set()
         return {"ok": True}

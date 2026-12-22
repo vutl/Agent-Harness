@@ -107,6 +107,24 @@ def test_chat_approve_and_ship_a_pr_from_the_page(site, remote):  # noqa: F811
     assert git(remote, "show", f"{branch}:feature.txt") == "new behaviour"
 
 
+def test_the_http_endpoint_cannot_approve_host_tests_or_a_chat_shell_command(site):
+    """A script or a browser tab that has the token still cannot approve code that runs on the host: 403 with the
+    command that does it, nothing changes, and the approval can still be declined."""
+    base, token, svc, _ = site
+    host_tests = svc.store.request_approval("run:http", "host_tests", "Run host tests",
+                                            {"command": "c", "summary": "s"})
+    bash = svc.store.request_approval("chat-http", "tool", "bash: touch x", {"call_id": "c1", "tool": "bash"})
+    for approval in (host_tests, bash):
+        for body in ({"approve": True}, {"approve": True, "confirm": approval}):
+            status, refused = call(base, f"/api/approvals/{approval}", token=token, body=body)
+            assert status == 403 and f"approve from a terminal: ah approve {approval}" in refused["error"]
+        assert svc.store.approval(approval)["status"] == "pending"
+    state = call(base, "/api/state", token=token)[1]
+    assert {a["id"]: a["terminal_only"] for a in state["approvals"]} == {host_tests: True, bash: True}
+    assert call(base, f"/api/approvals/{bash}", token=token, body={"approve": False})[0] == 200
+    assert svc.store.approval(bash)["status"] == "denied"
+
+
 def test_setup_checks_the_key_stores_it_privately_and_never_returns_it(site, isolated_home):
     base, token, svc, _ = site
     status, error = call(base, "/api/setup", token=token, body={"provider": "anthropic", "api_key": "sk-bad"})

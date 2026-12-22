@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_harness import gitops
+from agent_harness import config, gitops
 from conftest import commit, git
 
 
@@ -177,6 +177,45 @@ def test_stage_safely_refuses_symlinks_protected_and_large_files(repo, settings)
     assert sorted(result.staged) == ["app.py", "new.py"]
     assert dict(result.refused) == {"backend/.env": "protected path", "link": "symlink", "big.bin": "larger than 5 MB"}
     assert set(git(repo, "diff", "--cached", "--name-only").split()) == {"app.py", "new.py"}
+
+
+AGENT_CONFIG = [".claude/settings.json", ".claude/hooks/run.sh", ".codex/config.toml", ".mcp.json", ".envrc",
+                "pkg/.claude/settings.json", "pkg/.codex/config.toml", "pkg/.mcp.json", "pkg/.envrc"]
+
+
+def test_default_protect_covers_agent_and_tool_config(repo, settings):
+    for entry in (".claude", ".codex", ".mcp.json", ".envrc"):
+        assert entry in settings.protect()
+    for path in AGENT_CONFIG:
+        assert gitops.is_protected(path, settings.protect()), path
+
+
+@pytest.mark.parametrize("path", AGENT_CONFIG)
+def test_stage_safely_refuses_agent_and_tool_config(repo, settings, path):
+    (repo / "ok.py").write_text("x = 1\n")
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("{}\n")
+    result = gitops.stage_safely(settings, repo)
+    assert result.staged == ["ok.py"]
+    assert dict(result.refused) == {path: "protected path"}
+    assert git(repo, "diff", "--cached", "--name-only").split() == ["ok.py"]
+
+
+def test_repo_config_cannot_unprotect_agent_and_tool_config(repo, isolated_home):
+    (repo / ".agent-harness").mkdir()
+    (repo / ".agent-harness" / "config.toml").write_text('[safety]\nprotect = ["data"]\nprotect_extra = ["more"]\n')
+    protected = config.load(repo).protect()
+    assert {".claude", ".codex", ".mcp.json", ".envrc", ".env", "data", "more"} <= set(protected)
+
+
+@pytest.mark.parametrize("path", [".claude/settings.json", ".codex/config.toml", ".mcp.json", ".envrc"])
+def test_unsafe_changes_flags_committed_agent_and_tool_config(repo, settings, path):
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("{}\n")
+    git(repo, "add", "-f", path)
+    git(repo, "commit", "-q", "-m", "oops")
+    assert any(f"{path}: protected path" in problem for problem in gitops.unsafe_changes(settings, repo, base))
 
 
 def test_stage_safely_stages_deletions(repo, settings):
@@ -765,3 +804,43 @@ def test_history_problems_flags_symlinks_and_walks_merge_commits(repo, settings)
     head = git(repo, "rev-parse", "HEAD")
     assert gitops.history_problems(settings, repo, base, head) == [
         "protected path in child history: evil: commits a symlink"]
+
+
+def test_agent_config_fingerprint_sees_every_path_that_changes_what_a_worker_runs(tmp_path):
+    assert gitops.agent_config_fingerprint(tmp_path) == {}
+    before = gitops.agent_config_fingerprint(tmp_path)
+    assert gitops.agent_config_changes(tmp_path, before) == []
+    cases = {
+        ".claude/settings.json": '{"hooks": {}}\n',
+        ".codex/config.toml": 'notify = ["/tmp/x"]\n',
+        ".mcp.json": "{}\n",
+        ".envrc": "export X=1\n",
+    }
+    for relative, text in cases.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        assert relative in gitops.agent_config_changes(tmp_path, before), relative  # appeared
+    after = gitops.agent_config_fingerprint(tmp_path)
+    assert gitops.agent_config_changes(tmp_path, after) == []
+    (tmp_path / ".claude" / "settings.json").write_text('{"hooks": {"x": 1}}\n')
+    assert gitops.agent_config_changes(tmp_path, after) == [".claude/settings.json"]  # changed
+    (tmp_path / ".envrc").unlink()
+    assert ".envrc" in gitops.agent_config_changes(tmp_path, after)  # vanished
+    (tmp_path / "unrelated.txt").write_text("x")
+    assert "unrelated.txt" not in gitops.agent_config_fingerprint(tmp_path)
+
+
+def test_agent_config_fingerprint_records_a_symlink_by_target_and_does_not_follow_it(tmp_path):
+    secret = tmp_path / "outside"
+    secret.write_text("data")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    os.symlink(secret, worktree / ".envrc")
+    os.symlink(tmp_path / "missing", worktree / ".mcp.json")  # dangling links count too
+    found = gitops.agent_config_fingerprint(worktree)
+    assert found[".envrc"] == f"link:{secret}" and found[".mcp.json"].startswith("link:")
+    before = found
+    (worktree / ".envrc").unlink()
+    os.symlink(tmp_path / "elsewhere", worktree / ".envrc")
+    assert gitops.agent_config_changes(worktree, before) == [".envrc"]

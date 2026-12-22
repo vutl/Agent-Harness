@@ -78,6 +78,59 @@ UNUSUAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u00a0\u1680\u2000-\
                      r"\u3000\ufeff]")
 
 
+# Interpreters, script runners, package scripts and test runners: programs that run repository code or code the
+# agent just wrote. An unattended session (``ah serve``) is denied all of them until the sandbox (S3) exists.
+_RUNNER_PROGRAMS = re.compile(
+    r"^(python[0-9.]*|pypy[0-9]*|ipython[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua|pytest|py\.test|tox|nox|"
+    r"npm|npx|yarn|pnpm|uv|uvx|make|gmake|cmake|sh|bash|zsh|dash|ksh|fish|csh|tcsh|rake|bundle|tsx|ts-node|"
+    r"jest|vitest|mocha|mvn|gradle|gradlew)$", re.IGNORECASE)
+_RUNNER_SUBCOMMANDS = {"go": ("run", "test", "generate", "vet", "build", "install", "get"),
+                       "cargo": ("run", "test", "bench", "build", "check", "clippy", "install")}
+_TRANSPARENT = {"env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice", "timeout", "sudo", "doas",
+                "xargs", "stdbuf", "caffeinate", "watch", "unbuffer", "script", "chroot", "parallel"}
+
+
+def code_runner(argv: list[str]) -> str:
+    """The name of the interpreter, script runner or test runner ``argv`` starts ("" when it starts none).
+
+    The program is matched by its base name (``/usr/bin/python3.12``, ``./node``), so a path does not hide it, and
+    a program that starts another one (``env``, ``nohup``, ``timeout``, ``xargs``...) is judged by what it starts:
+    every later word that is not an option is looked at."""
+    words = [word for word in argv if word]
+    if not words:
+        return ""
+    first = os.path.basename(words[0])
+    # A program that starts another one: every later word may be the program (``timeout 5 python x``).
+    candidates = range(len(words)) if first in _TRANSPARENT else range(1)
+    for index in candidates:
+        word = words[index]
+        if index and word.startswith("-"):
+            continue
+        name = os.path.basename(word)
+        if _RUNNER_PROGRAMS.match(name):
+            return name
+        for program, subcommands in _RUNNER_SUBCOMMANDS.items():
+            if name == program:
+                sub = next((arg for arg in words[index + 1:index + 3] if arg in subcommands), "")
+                if sub:
+                    return f"{program} {sub}"
+    return ""
+
+
+def runner_in_command(command: str) -> str:
+    """``code_runner`` over every simple command of ``command`` ("" when none starts one). A command that cannot be
+    parsed counts as starting one if its text names a runner program at all."""
+    parsed = parse(command)
+    for argv in parsed.commands:
+        if name := code_runner(argv):
+            return name
+    if any(risk.startswith("unparsed") for risk in parsed.risks):
+        for word in re.split(r"[\s;&|()<>`'\"]+", command):
+            if _RUNNER_PROGRAMS.match(os.path.basename(word)):
+                return os.path.basename(word)
+    return ""
+
+
 @dataclass
 class Parsed:
     commands: list[list[str]] = field(default_factory=list)

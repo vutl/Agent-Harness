@@ -49,9 +49,10 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "harness_do",
      "description": "Start a multi-model change in the background: plan, plan review, execute in a git worktree, "
                     "tests, code review and fix rounds. It costs many model calls. Returns a run id at once. "
-                    "When the project has a test command, the run first waits (up to 30 minutes, holding the "
-                    "job slot) for the user to approve running it on their machine with `ah approve <id>` from "
-                    "a terminal; you cannot approve it, and without approval it ends blocked with no model call.",
+                    "An MCP job never runs the project's test command on the user's machine: when the project has "
+                    "a test command, the run ends blocked at once, with no model call and no approval request "
+                    "(host tests run only in a foreground `ah do` the user starts in their own terminal). "
+                    "Projects without a test command run normally.",
      "inputSchema": {"type": "object", "properties": {
          "repo": _REPO,
          "task": {"type": "string", "description": "the task, written like a ticket: goal, behaviour, constraints, "
@@ -128,7 +129,7 @@ def _start(settings: Settings, kind: str, argv: list[str], *, task: str | None =
         inputs = settings.state_dir / "tasks"
         task_file, plan_file = inputs / f"{run_id}.md", inputs / f"{run_id}.plan.md"
         created = []
-        command = [sys.executable, "-m", "agent_harness.cli", *argv, "--run-id", run_id]
+        command = [sys.executable, "-P", "-m", "agent_harness.cli", *argv, "--run-id", run_id]  # -P: see jobs.start
         try:
             jobs.check_name(settings, run_id)
             for path in (task_file, plan_file):
