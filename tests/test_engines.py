@@ -113,6 +113,92 @@ def test_lean_claude_flags(settings, monkeypatch):
     assert "--bare" in gateway
 
 
+def claude_roles(settings):
+    return [name for name in settings.data["roles"] if settings.role(name).get("engine") == "claude"]
+
+
+def tools_of(command):
+    return command[command.index("--tools") + 1].split(",")
+
+
+def test_claude_worker_never_loads_project_settings_or_mcp_servers(settings, monkeypatch):
+    """Every claude role, OAuth or gateway, lean or not: ``--restricted`` (no user plugins, no project hooks,
+    writes confined) and ``--strict-mcp-config`` with no ``--mcp-config``, plus ``--tools``. A worktree
+    ``.claude/settings.json`` hook or ``.mcp.json`` never loads; ``--setting-sources user`` is superseded."""
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    roles = claude_roles(settings)
+    assert {"scout", "coder_claude", "reviewer_claude"} <= set(roles)
+    for lean in (True, False):
+        settings.data["claude"] = {**settings.section("claude"), "lean": lean}
+        for name in roles:
+            for gateway in (None, "router"):
+                config = {**settings.role(name), **({"gateway": gateway} if gateway else {})}
+                command = engines.claude_command(settings, config)
+                where = f"{name} lean={lean} gateway={gateway}"
+                assert command.count("--restricted") == 1, where
+                assert "--setting-sources" not in command, where
+                assert command.count("--strict-mcp-config") == 1, where
+                assert command.count("--tools") == 1 and tools_of(command), where
+                assert not any(name.startswith("mcp__") or "(" in name for name in tools_of(command)), where
+                assert "--mcp-config" not in command and not any(part.startswith("--mcp-config") for part in command)
+                assert ("--bare" in command) == (lean and gateway is not None), where
+                assert ("--exclude-dynamic-system-prompt-sections" in command) == lean, where
+                assert command[:2] == ["/bin/claude", "-p"] and "json" in command, where
+
+
+def test_claude_command_runs_with_the_isolation_flags(settings, monkeypatch, tmp_path):
+    """What ``run_claude`` really starts carries the flags (not only ``claude_command`` in isolation)."""
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    seen = []
+
+    def fake_cli(command, prompt, **kwargs):
+        seen.append(command)
+        return '{"type":"result","is_error":false,"result":"ok"}', "", 0
+
+    monkeypatch.setattr(engines, "run_cli", fake_cli)
+    for role in ("scout", "coder_claude"):
+        assert engines.run_claude(settings, role, "p", cwd=tmp_path, log_dir=tmp_path).ok
+    assert len(seen) == 2
+    for command in seen:
+        assert "--restricted" in command and "--strict-mcp-config" in command and "--setting-sources" not in command
+        assert "--tools" in command
+
+
+def test_claude_tools_derive_from_the_roles_allowed_tool_set(settings, monkeypatch):
+    """``--tools`` carries the base names of the role's allowed patterns, so ``--restricted`` drops nothing the
+    role may use; ``--allowedTools`` still carries the full patterns."""
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    # Bash(git log:*) -> Bash, WebSearch -> WebSearch, duplicates once, in order
+    gateway = {"engine": "claude", "model": "m", "gateway": "router", "tool_set": "read", "web": True}
+    command = engines.claude_command(settings, gateway)
+    assert tools_of(command) == ["Read", "Glob", "Grep", "Bash", "WebSearch", "WebFetch"]
+    assert "Bash(git log:*)" in command[command.index("--allowedTools") + 1].split(",")
+    edit = engines.claude_command(settings, {"engine": "claude", "model": "m", "tool_set": "edit"})
+    assert tools_of(edit) == ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash"]
+    # no tool set: the read-only built-ins (plan mode), plus the web tools when the role has web access
+    plan = engines.claude_command(settings, {"engine": "claude", "model": "m", "permission_mode": "plan"})
+    assert tools_of(plan) == ["Read", "Glob", "Grep"] and "--allowedTools" not in plan
+    researcher = engines.claude_command(settings, settings.role("researcher_claude"))
+    assert tools_of(researcher) == ["Read", "Glob", "Grep", "WebSearch", "WebFetch"]
+    # a coding role without a tool set must keep editing: acceptEdits is not a read-only role
+    coder = engines.claude_command(settings, settings.role("coder_claude"))
+    assert tools_of(coder) == ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
+    # MCP tool names are never passed
+    odd = {"engine": "claude", "model": "m", "tool_set": "mixed"}
+    settings.data["claude_tool_sets"]["mixed"] = ["Read", "mcp__x__y", "Bash(ls:*)"]
+    assert tools_of(engines.claude_command(settings, odd)) == ["Read", "Bash"]
+
+
+def test_claude_lean_gateway_keeps_bare(settings, monkeypatch):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    config = {**settings.role("scout"), "gateway": "router"}
+    lean = engines.claude_command(settings, config)
+    assert "--bare" in lean and "--restricted" in lean and "--strict-mcp-config" in lean
+    settings.data["claude"] = {"lean": False}
+    full = engines.claude_command(settings, config)
+    assert "--bare" not in full and "--restricted" in full and "--strict-mcp-config" in full
+
+
 def test_codex_usage_from_json_events():
     events = "\n".join([
         '{"type":"thread.started","thread_id":"t"}',
@@ -660,14 +746,43 @@ def test_codex_command_never_adds_common_git_dir(settings, repo, monkeypatch, tm
     assert add_dirs_of(settings, monkeypatch, tmp_path, repo, [common, common / "hooks", common / "worktrees",
                                                               repo, repo.parent]) == []
     assert add_dirs_of(settings, monkeypatch, tmp_path, repo, [common, other]) == [str(other)]
-    # A linked worktree may add its own git dir and nothing else inside the common one.
+    # A linked worktree gets no exception for its own git dir: <common>/worktrees/<name> is inside the common one.
     worktree = tmp_path / "linked"
     git(repo, "worktree", "add", "-q", "-b", "linked", str(worktree))
     own = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
-    assert own != common.resolve()
-    attempted = [own, common, common / "worktrees", own / "hooks", other]
-    assert add_dirs_of(settings, monkeypatch, tmp_path, worktree, attempted) == [str(own), str(other)]
+    assert own != common.resolve() and own.resolve().is_relative_to(common.resolve())
+    attempted = [own, common, common / "worktrees", own / "hooks", own / "commondir", other]
+    assert add_dirs_of(settings, monkeypatch, tmp_path, worktree, attempted) == [str(other)]
+    assert add_dirs_of(settings, monkeypatch, tmp_path, worktree, [own]) == []
     # Outside a git repository the main checkout's .git is still refused.
     plain = tmp_path / "plain"
     plain.mkdir()
     assert add_dirs_of(settings, monkeypatch, tmp_path, plain, [common, common / "hooks", other]) == [str(other)]
+
+
+def test_safe_add_dirs_starts_no_git_process_without_add_dirs(settings, repo, monkeypatch):
+    def no_git(*args, **kwargs):
+        raise AssertionError(f"git was started: {args}")
+
+    monkeypatch.setattr(engines.subprocess, "run", no_git)
+    monkeypatch.setattr(engines, "_rev_parse_path", no_git)
+    assert engines._safe_add_dirs(settings, repo, []) == []
+    assert engines._safe_add_dirs(settings, repo, None) == []  # type: ignore[arg-type]
+
+
+def test_safe_add_dirs_compares_case_insensitively_on_macos(settings, repo, monkeypatch, tmp_path):
+    other = tmp_path / "scratch"
+    other.mkdir()
+    common = repo / ".git"
+    shouted = [repo / ".GIT", repo / ".Git" / "hooks", repo / ".GIT" / "worktrees" / "X",
+               repo.parent / repo.name.upper()]
+    monkeypatch.setattr(engines, "_case_insensitive", lambda: True)
+    assert engines._safe_add_dirs(settings, repo, [*shouted, common, other]) == [other]
+    monkeypatch.setattr(engines, "_case_insensitive", lambda: False)  # a case-sensitive file system: other names
+    assert engines._safe_add_dirs(settings, repo, [repo / ".GIT", common, other]) == [repo / ".GIT", other]
+
+
+def test_case_insensitive_only_on_macos(monkeypatch):
+    for platform, expected in (("darwin", True), ("linux", False)):
+        monkeypatch.setattr(engines.sys, "platform", platform)
+        assert engines._case_insensitive() is expected

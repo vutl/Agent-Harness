@@ -10,12 +10,13 @@ command line (``core.shell_policy``). When several entries match, the strictest 
 
 - reading, searching and editing inside the root: allowed, except secret-looking files (ask), credential
   stores (deny) and edits to git hooks/config or the harness's own config (ask);
-- bash: ask, except read-only git, listing and test commands, judged per simple command; shell features
+- bash: ask, except read-only git and listing commands, judged per simple command; shell features
   that could change what runs (substitution, redirection, subshells...) need an answer;
+- test runners (``pytest``, ``npm test``, ``go test``, ``cargo test``...): ask, always. They run the repository's
+  own code (and, after an edit, code the agent wrote) on the host, unsandboxed. A user who wants them allowed
+  writes the rule in ``[permissions]``; even then they ask again once the session has edited files, unless
+  ``tests_after_edit = "allow"``;
 - ``git push``, ``rm -rf`` and package installs: ask.
-
-Test commands (pytest, npm test...) run the repository's own code by design: allow them only in
-repositories you trust, or remove those rules from ``permissions``.
 """
 
 from __future__ import annotations
@@ -37,7 +38,20 @@ from .providers import ToolCall, ToolSpec
 MAX_OUTPUT = 20_000
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist",
              "build", ".agent-harness"}
-SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH", re.IGNORECASE)
+# Variables a child process never inherits: anything that looks like a credential, a connection string with a
+# password (DATABASE_URL, *_DSN), a short password name (*_PASS, *_PWD), the Codex account directory, and the
+# SSH agent socket (SSH_AUTH_SOCK: a process that can reach the agent can sign with the user's SSH keys, push
+# and log in as the user without ever seeing a key file, so it is never handed to repository or agent code).
+SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|SSH_AUTH_SOCK|DATABASE_URL|_DSN$|_PASS$|_PWD$"
+                        r"|^CODEX_HOME$", re.IGNORECASE)
+# Harmless variables the broad pattern above would otherwise drop: git identity (GIT_AUTHOR_* matches AUTH) and a
+# tokenizers flag (matches TOKEN) that test suites set.
+SAFE_ENV = re.compile(r"^(GIT_AUTHOR_|GIT_COMMITTER_)|^TOKENIZERS_PARALLELISM$", re.IGNORECASE)
+
+
+def scrub_env(env: dict[str, str]) -> dict[str, str]:
+    """``env`` without secret-looking variables (see ``SECRET_ENV``), keeping the ``SAFE_ENV`` names."""
+    return {key: value for key, value in env.items() if SAFE_ENV.search(key) or not SECRET_ENV.search(key)}
 
 DEFAULT_POLICY = {
     "read": "allow", "glob": "allow", "grep": "allow", "edit": "allow", "write": "allow",
@@ -46,8 +60,11 @@ DEFAULT_POLICY = {
     # Each simple command is matched on its own (see shell_policy): "git status" and "git status ..."
     # are allowed, "git statusx" and "git status; other" are not.
     **{f"bash({prefix}{suffix})": "allow" for prefix in (
-        "git status", "git diff", "git log", "git show", "git branch", "ls", "pwd", "cat", "head", "tail", "wc",
-        "python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test") for suffix in ("", " *")},
+        "git status", "git diff", "git log", "git show", "git branch", "ls", "pwd", "cat", "head", "tail", "wc")
+       for suffix in ("", " *")},
+    # Test runners execute the repository's code (conftest.py, plugins, build scripts) with the user's
+    # privileges: always an answer, before and after the session edits anything.
+    **{f"bash({runner}{suffix})": "ask" for runner in shell_policy.TEST_RUNNERS for suffix in ("", " *")},
     **{f"bash({pattern})": "ask" for pattern in (
         "*git push*", "*rm -rf*", "*pip install*", "*npm install*", "*brew install*", "*curl*|*sh*", "*sudo *")},
 }
@@ -222,7 +239,7 @@ def tool_write(ctx: Context, path: str, content: str) -> str:
 
 def tool_bash(ctx: Context, command: str, timeout: int | None = None) -> str:
     seconds = min(int(timeout or ctx.bash_timeout), 600)
-    env = {key: value for key, value in os.environ.items() if not SECRET_ENV.search(key)}
+    env = scrub_env(dict(os.environ))
     process = subprocess.Popen(command, shell=True, cwd=ctx.root, env=env, stdout=subprocess.PIPE,  # noqa: S602
                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
                                start_new_session=True)

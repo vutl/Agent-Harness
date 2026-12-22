@@ -112,9 +112,12 @@ class WebApp:
             sessions.append({"id": session, "title": session, "updated": time.time(), "messages": 0,
                              "waiting": None, "branch": None, "busy": True})
         sessions.sort(key=lambda s: s["updated"], reverse=True)
-        approvals = [{k: a[k] for k in ("id", "session", "action", "title", "created")} |
-                     {"summary": (a.get("detail") or {}).get("summary", ""),
-                      "command": (a.get("detail") or {}).get("command", "")} for a in store.approvals()]
+        # What the person is asked to approve is shown with control characters and ANSI escapes removed.
+        approvals = [{k: a[k] for k in ("id", "session", "action", "created")} |
+                     {"title": hostexec.printable(a["title"]),
+                      "summary": hostexec.printable((a.get("detail") or {}).get("summary", ""), multiline=True),
+                      "command": hostexec.printable((a.get("detail") or {}).get("command", ""))}
+                     for a in store.approvals()]
         return {"repo": str(self.service.root), "project": self.service.settings.project_name,
                 "sessions": sessions[:100], "approvals": approvals,
                 "notifications": store.notifications(limit=30), "usage": self.usage(), "setup": self.setup()}

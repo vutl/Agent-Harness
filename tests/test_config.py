@@ -203,9 +203,32 @@ def test_repo_ignored_tables(repo, isolated_home, snippet, table, path):
     assert warned(settings, f"ignored repository {path}", "user layer")
 
 
-def test_repo_chat_model_survives_but_not_tools(repo, isolated_home):
+def test_repo_cannot_route_chat_to_another_provider(repo, isolated_home):
+    # Stricter than before: [chat] provider/model would send session content to a provider the repo picks.
+    before = layers(repo, isolated_home).section("chat")
     settings = layers(repo, isolated_home, project='[chat]\nprovider = "openai"\nmodel = "m"\ntools = "assistant"\n')
-    assert settings.section("chat") == {"provider": "openai", "model": "m"}
+    assert settings.section("chat") == before
+    assert "provider" not in settings.section("chat") and "model" not in settings.section("chat")
+    assert warned(settings, "ignored repository chat")
+
+
+def test_repo_can_turn_research_off_but_not_on(repo, isolated_home):
+    on = layers(repo, isolated_home, project='[pipeline]\nresearch = true\n')
+    assert on.section("pipeline")["research"] is False
+    assert warned(on, "ignored repository pipeline.research = true")
+    user_on = layers(repo, isolated_home, user='[pipeline]\nresearch = true\n',
+                     project='[pipeline]\nresearch = false\n')
+    assert user_on.section("pipeline")["research"] is False and user_on.warnings == []
+
+
+def test_repo_project_test_timeout_is_lower_only(repo, isolated_home):
+    settings = layers(repo, isolated_home,
+                      project='[projects.x.tests]\ntimeout = 999999\n[projects.y.tests]\ntimeout = -1\n')
+    projects = settings.section("projects")
+    assert projects["x"]["tests"]["timeout"] == settings.section("tests")["timeout"]
+    assert "timeout" not in projects.get("y", {}).get("tests", {})
+    assert warned(settings, 'ignored repository projects."x".tests.timeout = 999999')
+    assert warned(settings, 'ignored repository projects."y".tests.timeout', "non-negative")
 
 
 def test_user_layer_unaffected(repo, isolated_home):
@@ -339,3 +362,166 @@ def test_unknown_repo_role_key_dropped(repo, isolated_home):
     settings = layers(repo, isolated_home, project='[roles.executor]\nfrobnicate = 1\nmodel = "x"\n')
     assert "frobnicate" not in settings.role("executor") and settings.role("executor")["model"] == "x"
     assert warned(settings, "roles.executor.frobnicate")
+
+
+# --- the repository layer is an allowlist -----------------------------------------------------------
+
+@pytest.mark.parametrize(("snippet", "path", "table", "key"), [
+    ('[git]\nmerge = "auto"\n', "git.merge", "git", "merge"),
+    ('[git]\nremote = "elsewhere"\n', "git.remote", "git", "remote"),
+    ('[git]\nbranch_prefix = ""\n', "git.branch_prefix", "git", "branch_prefix"),
+    ('[prices]\nsonnet = 0\n', "prices.sonnet", "prices", None),
+    ('[mcp]\nmax_jobs = 99\n', "mcp.max_jobs", "mcp", None),
+    ('[memory]\ncommit = true\n', "memory.commit", "memory", None),
+    ('[frobnicate]\nx = 1\n', "frobnicate.x", "frobnicate", None),
+    ('[tests]\nfrob = 1\n', "tests.frob", "tests", "frob"),
+    ('[tests]\napproval_timeout = 0\n', "tests.approval_timeout", "tests", "approval_timeout"),
+    ('[project]\nfrob = 1\n', "project.frob", "project", "frob"),
+    ('[pipeline]\nfrob = 1\n', "pipeline.frob", "pipeline", "frob"),
+    ('[safety]\nfrob = 1\n', "safety.frob", "safety", "frob"),
+    ('[worktree]\nfrob = 1\n', "worktree.frob", "worktree", "frob"),
+    ('[models]\nfrob = 1\n', "models.frob", "models", "frob"),
+    ('[projects.x]\nfrob = 1\n', 'projects."x".frob', "projects", None),
+    ('[projects.x.tests]\nfrob = 1\n', 'projects."x".tests.frob', "projects", None),
+])
+def test_repo_keys_outside_the_allowlist_are_ignored_with_a_warning(repo, isolated_home, snippet, path, table, key):
+    before = layers(repo, isolated_home).data.get(table)
+    settings = layers(repo, isolated_home, project=snippet)
+    after = settings.data.get(table)
+    if table == "projects":
+        assert "frob" not in str(after)
+    else:
+        assert (after or None) == (before or None)  # an emptied table may remain
+        if key is not None:
+            assert (after or {}).get(key) == (before or {}).get(key)
+    assert warned(settings, f"ignored repository {path}", "user layer")
+
+
+def test_repo_git_merge_stays_with_the_user_layer(repo, isolated_home):
+    assert layers(repo, isolated_home, project='[git]\nmerge = "auto"\n').section("git")["merge"] == "manual"
+    user = layers(repo, isolated_home, user='[git]\nmerge = "auto"\n', project='[git]\nmerge = "manual"\n')
+    assert user.section("git")["merge"] == "auto"
+    assert user.section("git")["branch_prefix"] == "harness/" and user.section("git")["remote"] == "origin"
+
+
+def test_repo_limits_can_only_be_lowered(repo, isolated_home):
+    project = ('[tests]\ntimeout = 99999\n[safety]\nmax_file_mb = 500\n[git]\nfix_ci_rounds = 50\n'
+               '[pipeline]\nmax_rounds = 9\nplan_rounds = 9\n')
+    settings = layers(repo, isolated_home, project=project)
+    assert settings.section("tests")["timeout"] == 1800 and settings.section("safety")["max_file_mb"] == 5
+    assert settings.section("git")["fix_ci_rounds"] == 2
+    assert (settings.section("pipeline")["max_rounds"], settings.section("pipeline")["plan_rounds"]) == (2, 2)
+    for path in ("tests.timeout", "safety.max_file_mb", "git.fix_ci_rounds", "pipeline.max_rounds",
+                 "pipeline.plan_rounds"):
+        assert warned(settings, f"ignored repository {path}", "only lower")
+    lowered = layers(repo, isolated_home, project=(
+        '[tests]\ntimeout = 60\n[safety]\nmax_file_mb = 1\n[git]\nfix_ci_rounds = 0\n[pipeline]\nmax_rounds = 1\n'))
+    assert lowered.warnings == []
+    assert (lowered.section("tests")["timeout"], lowered.section("safety")["max_file_mb"]) == (60, 1)
+    assert (lowered.section("git")["fix_ci_rounds"], lowered.section("pipeline")["max_rounds"]) == (0, 1)
+    # the ceiling is the user layer's value, not only the package default
+    user = '[tests]\ntimeout = 3600\n'
+    assert layers(repo, isolated_home, user=user, project='[tests]\ntimeout = 7200\n').section("tests")["timeout"] \
+        == 3600
+    assert layers(repo, isolated_home, user=user, project='[tests]\ntimeout = 100\n').section("tests")["timeout"] \
+        == 100
+    for bad in ("-1", '"fast"', "true"):
+        refused = layers(repo, isolated_home, project=f"[tests]\ntimeout = {bad}\n")
+        assert refused.section("tests")["timeout"] == 1800 and warned(refused, "tests.timeout")
+
+
+def test_repo_protect_can_only_add(repo, isolated_home):
+    builtin = config.load(repo).protect()
+    settings = layers(repo, isolated_home, user='[safety]\nprotect_extra = ["mine"]\n',
+                      project='[safety]\nprotect = ["only-this"]\nprotect_extra = ["theirs"]\n')
+    protected = settings.protect()
+    assert all(entry in protected for entry in builtin) and ".env" in protected
+    assert "only-this" in protected and "mine" in protected and "theirs" in protected  # the user's extra stays
+    assert warned(settings, "safety.protect", "only add") and warned(settings, "safety.protect_extra", "only add")
+    plain = layers(repo, isolated_home, project='[safety]\nprotect_extra = ["data"]\n')
+    assert "data" in plain.protect() and plain.warnings == []
+    wrong = layers(repo, isolated_home, project='[safety]\nprotect = [1]\n')
+    assert wrong.protect() == builtin and warned(wrong, "safety.protect")
+
+
+@pytest.mark.parametrize("entry", [".env", "config/.env.local", "keys/server.pem", "id_rsa", ".npmrc", "a/.netrc",
+                                   "../outside", "/etc", "~/x", "a/../../b", ".agent-harness",
+                                   ".agent-harness/state", ".AGENT-HARNESS/state", ".git", ".git/hooks"])
+def test_repo_worktree_link_refuses_secrets_state_and_paths_outside_the_repository(repo, isolated_home, entry):
+    settings = layers(repo, isolated_home, project=f'[worktree]\nlink = ["data", "{entry}"]\n')
+    assert settings.section("worktree")["link"] == ["data"]
+    assert warned(settings, f"worktree.link entry {entry!r}")
+
+
+def test_repo_worktree_link_keeps_safe_entries_and_the_users_links(repo, isolated_home):
+    settings = layers(repo, isolated_home, user='[worktree]\nlink = [".env"]\n',
+                      project='[worktree]\nlink = ["node_modules", "data/cache", ".env.example"]\n')
+    assert settings.section("worktree")["link"] == [".env", "node_modules", "data/cache", ".env.example"]
+    assert settings.warnings == []
+    refused = layers(repo, isolated_home, project='[worktree]\nlink = "data"\n')
+    assert refused.section("worktree")["link"] == [] and warned(refused, "worktree.link", "unexpected type")
+
+
+def test_repo_rule_files_stay_inside_the_repository(repo, isolated_home):
+    project = '[project]\nrules = ["AGENTS.md", "../../etc/passwd", "/etc/hosts"]\n'
+    settings = layers(repo, isolated_home, project=project)
+    assert settings.section("project")["rules"] == ["AGENTS.md"]
+    assert warned(settings, "project.rules entry '../../etc/passwd'")
+    assert warned(settings, "project.rules entry '/etc/hosts'")
+
+
+def test_repo_wrong_types_are_ignored(repo, isolated_home):
+    project = ('[tests]\ncommand = 1\nbaseline = "no"\n[git]\nbase = 1\n[pipeline]\nresearch = "yes"\n'
+               '[chat]\nprovider = 1\n[project]\nname = 1\nnotes = []\n')
+    settings = layers(repo, isolated_home, project=project)
+    assert settings.section("tests").get("command") == "" and settings.section("tests")["baseline"] is True
+    assert settings.section("git")["base"] == "main" and settings.section("pipeline")["research"] is False
+    assert "provider" not in settings.section("chat") and settings.section("project")["name"] == ""
+    assert warned(settings, "ignored repository chat")
+    for path in ("tests.command", "tests.baseline", "git.base", "pipeline.research", "project.name",
+                 "project.notes"):
+        assert warned(settings, f"ignored repository {path}", "unexpected type")
+
+
+def test_repo_non_table_for_an_allowlisted_table_is_ignored(repo, isolated_home):
+    settings = layers(repo, isolated_home, project='tests = "true"\nsafety = []\n')
+    assert settings.section("tests")["command"] == ""
+    assert warned(settings, "ignored repository tests", "expected a table")
+    assert warned(settings, "ignored repository safety", "expected a table")
+
+
+def test_allowed_repo_keys_still_work(repo, isolated_home):
+    package = config.load(repo)  # before the repository has a config
+    project = ('[project]\nname = "demo"\nrules = ["AGENTS.md"]\nnotes = "be kind"\n'
+               '[tests]\ncommand = "pytest -q"\nbaseline = false\ntimeout = 600\n'
+               '[worktree]\nlink = ["node_modules"]\n'
+               '[safety]\nprotect_extra = ["data", "secret-dir"]\nmax_file_mb = 2\n'
+               '[git]\nbase = "develop"\nfix_ci_rounds = 1\n'
+               '[pipeline]\nmax_rounds = 1\nplan_rounds = 1\nresearch = false\n'
+               '[roles.executor]\nmodel = "other"\neffort = "low"\nsandbox = "read-only"\n'
+               '[roles.researcher]\nweb = false\n'
+               '[claude_tool_sets]\nread = ["Read"]\n'
+               '[projects.x.tests]\ncommand = "x"\ntimeout = 5\n')
+    settings = layers(repo, isolated_home, project=project)
+    assert settings.warnings == []
+    assert settings.section("project") == {"name": "demo", "rules": ["AGENTS.md"], "notes": "be kind"}
+    assert settings.section("tests") == {**package.section("tests"), "command": "pytest -q",
+                                         "baseline": False, "timeout": 600}
+    assert settings.section("worktree")["link"] == ["node_modules"]
+    assert "secret-dir" in settings.protect() and "data" in settings.protect() and ".env" in settings.protect()
+    assert settings.section("safety")["max_file_mb"] == 2
+    assert settings.section("git")["base"] == "develop" and settings.section("git")["fix_ci_rounds"] == 1
+    assert settings.section("pipeline") == {**package.section("pipeline"), "max_rounds": 1,
+                                            "plan_rounds": 1, "research": False}
+    assert settings.role("executor")["model"] == "other" and settings.role("executor")["sandbox"] == "read-only"
+    assert settings.role("researcher")["web"] is False
+    assert settings.data["claude_tool_sets"]["read"] == ["Read"]
+    assert settings.section("projects")["x"]["tests"] == {"command": "x", "timeout": 5}
+    assert "be kind" in settings.rules_text()
+
+
+def test_init_template_config_loads_without_warnings(repo, isolated_home):
+    from agent_harness import cli
+
+    assert cli.main(["init", "--project"]) == 0
+    assert config.load(repo).warnings == []

@@ -683,31 +683,37 @@ def _rev_parse_path(cwd: Path, flag: str) -> Path | None:
     return Path(out).resolve() if done.returncode == 0 and out else None
 
 
+def _case_insensitive() -> bool:
+    """macOS volumes are case-insensitive by default: ``.GIT`` is the git directory there."""
+    return sys.platform == "darwin"
+
+
+def _path_parts(path: Path) -> tuple[str, ...]:
+    return tuple(part.casefold() for part in path.parts) if _case_insensitive() else path.parts
+
+
 def _safe_add_dirs(settings: Settings, cwd: Path, add_dirs: list[Path]) -> list[Path]:
     """Drop ``--add-dir`` paths that would give a worker write access to the repository's git directory.
 
     A worker that can write ``<common>/worktrees/<name>/commondir`` can point the harness's own git calls at
     a crafted git directory, and ``git add`` then runs that directory's ``filter.*`` config: host code
-    execution. So nothing equal to, containing or inside the common git dir passes. The only exception is
-    a *linked* worktree's own git dir (``--git-dir`` differs from ``--git-common-dir``), never the main checkout.
-    Outside a git repository the main checkout's ``.git`` is still refused."""
-    common = _rev_parse_path(cwd, "--git-common-dir")
-    own: Path | None = None
+    execution. So nothing equal to, containing or inside the common git dir passes, and that includes a linked
+    worktree's own git dir ``<common>/worktrees/<name>``: it is inside the common one and is treated the same.
+    Outside a git repository the main checkout's ``.git`` is still refused. Paths compare case-insensitively
+    on macOS. With nothing to check no git process is started."""
+    if not add_dirs:
+        return []
     guards: list[Path] = []
+    common = _rev_parse_path(cwd, "--git-common-dir")
     if common is not None:
         guards.append(common)
-        git_dir = _rev_parse_path(cwd, "--git-dir")
-        if git_dir is not None and git_dir != common:
-            own = git_dir
     if settings.root is not None and (settings.root / ".git").exists():
         guards.append((settings.root / ".git").resolve())
+    guard_parts = [_path_parts(guard) for guard in guards]
     kept = []
     for directory in add_dirs:
-        resolved = Path(directory).resolve()
-        if own is not None and resolved == own:
-            kept.append(directory)
-        elif not any(resolved == guard or guard in resolved.parents or resolved in guard.parents
-                     for guard in guards):
+        parts = _path_parts(Path(directory).resolve())
+        if not any(parts[:len(guard)] == guard or guard[:len(parts)] == parts for guard in guard_parts):
             kept.append(directory)
     return kept
 
@@ -862,22 +868,53 @@ def gateway_env(settings: Settings, name: str) -> dict[str, str]:
     return env
 
 
+_READ_TOOLS = ["Read", "Glob", "Grep"]
+_EDIT_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
+_EDITING_MODES = ("acceptEdits", "bypassPermissions")
+
+
+def claude_base_tools(config: dict[str, Any], allowed: list[str]) -> list[str]:
+    """Built-in tool names for ``--tools``: the base name of each allowed pattern (``Bash(git log:*)`` becomes
+    ``Bash``, ``WebSearch`` stays), in order and without duplicates. A role with no tool set gets the read-only
+    built-ins ``Read,Glob,Grep`` (plus the web tools when it has web access); only when its permission mode
+    lets it edit (``acceptEdits``, ``bypassPermissions``) does it also get ``Edit,Write,Bash``, otherwise
+    ``--restricted`` would silently take a coding role's tools away. MCP tools are never named."""
+    names = [entry.split("(", 1)[0].strip() for entry in allowed]
+    if not config.get("tool_set"):
+        names = (_EDIT_TOOLS if config.get("permission_mode") in _EDITING_MODES else _READ_TOOLS) + names
+    return list(dict.fromkeys(name for name in names if name and not name.startswith("mcp__")))
+
+
 def claude_command(settings: Settings, config: dict[str, Any]) -> list[str]:
+    """The ``claude -p`` command line of a role: always the same isolation, whatever the role or login.
+
+    A worker is not the coordinator: it inherits none of the user's plugins, MCP servers or personal tools.
+
+    - ``--restricted`` (supersedes ``--setting-sources user``): no user plugins, no project or local hooks (a
+      worktree's ``.claude/settings.json`` hook would otherwise run on the host as soon as the worker starts,
+      even in a directory that was never trusted), and writes outside the working directory or into ``.git``
+      are refused. Managed (organisation) plugins still load; they are outside the harness's control.
+    - ``--strict-mcp-config`` with no ``--mcp-config`` (no role passes one): no MCP servers at all, neither the
+      user's plugin servers (the ``ah`` plugin's can start harness jobs) and claude.ai connectors, nor a
+      repository's ``.mcp.json``.
+    - ``--tools`` names the built-in tools the role may use, because ``--restricted`` would otherwise drop
+      tools the role is allowed (``--allowedTools`` only pre-approves patterns among them)."""
+    tool_sets = settings.section("claude_tool_sets")
+    allowed = list(tool_sets.get(config["tool_set"], [])) if config.get("tool_set") else []
+    if config.get("web"):
+        allowed += tool_sets.get("web", ["WebSearch", "WebFetch"])
     command = [binary(settings, "claude"), "-p", "--model", config["model"],
-               "--permission-mode", config.get("permission_mode", "plan"), "--output-format", "json"]
+               "--permission-mode", config.get("permission_mode", "plan"), "--output-format", "json",
+               "--restricted", "--strict-mcp-config", "--tools", ",".join(claude_base_tools(config, allowed))]
     if settings.section("claude").get("lean", True):
-        # No MCP servers (their tool schemas ride along on every turn), and
-        # per-machine prompt sections move out of the cacheable system prompt.
-        command += ["--strict-mcp-config", "--exclude-dynamic-system-prompt-sections"]
+        # Per-machine prompt sections move out of the cacheable system prompt, and the MCP tool schemas that
+        # would ride along on every turn are already gone (--strict-mcp-config above).
+        command.append("--exclude-dynamic-system-prompt-sections")
         if config.get("gateway"):
             # Gateway roles authenticate with a key, so they can skip hooks,
             # plugins, auto-memory and CLAUDE.md discovery (the prompt names the
             # rule files to read). OAuth roles cannot: --bare never reads OAuth.
             command.append("--bare")
-    tool_sets = settings.section("claude_tool_sets")
-    allowed = list(tool_sets.get(config["tool_set"], [])) if config.get("tool_set") else []
-    if config.get("web"):
-        allowed += tool_sets.get("web", ["WebSearch", "WebFetch"])
     if allowed:
         command += ["--allowedTools", ",".join(dict.fromkeys(allowed))]
     return command

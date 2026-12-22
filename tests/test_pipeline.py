@@ -919,6 +919,48 @@ def test_code_review_with_invalid_json_is_retried_once_and_counted(settings, mon
     assert "not valid verdict JSON" in prompts[1]
 
 
+def test_the_invalid_first_reply_is_saved_next_to_the_run_log(settings, monkeypatch):
+    """Only the final reply is otherwise kept: the first, invalid one stays for the person who debugs the retry."""
+    review_replies(monkeypatch, "plan_review", ["not json at all", APPROVE_JSON])
+    run = pipeline.Run.new(settings, "plan-invalid-saved")
+    assert pipeline.make_plan(settings, "task", run=run, planner="planner", max_rounds=1) is not None
+    assert (run.dir / "plan_review.r1.invalid.txt").read_text() == "not json at all"
+    assert (run.dir / "plan_review.r1.raw.txt").read_text() == APPROVE_JSON
+
+    review_replies(monkeypatch, "reviewer", ["{broken", APPROVE_JSON])
+    run = pipeline.Run.new(settings, "review-invalid-saved")
+    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=1)
+    assert outcome.status == "ready"
+    assert (run.dir / "review.r1.invalid.txt").read_text() == "{broken"
+    assert (run.dir / "review.r1.raw.txt").read_text() == APPROVE_JSON
+
+    review_replies(monkeypatch, "reviewer", [APPROVE_JSON])
+    run = pipeline.Run.new(settings, "review-valid-nothing-saved")
+    pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=1)
+    assert not list(run.dir.glob("*.invalid.txt"))
+
+
+def test_review_with_retry_calls_on_invalid_only_before_a_retry():
+    seen = []
+
+    def call(text):
+        return engines.CallResult(ok=True, text="nope", role="r", model="f", account="t", seconds=0, log_path=None)
+
+    _result, verdict = pipeline.review_with_retry(call, "p", on_invalid=seen.append)
+    assert seen == ["nope"] and verdict["verdict"] != "approve"
+    seen.clear()
+    pipeline.review_with_retry(call, "p", on_invalid=seen.append, can_retry=lambda: False)
+    assert seen == []  # no retry: the reply is the final one and is saved as the raw reply by the caller
+
+
+def test_unsafe_branch_finding_does_not_tell_the_executor_to_amend():
+    import inspect
+
+    source = inspect.getsource(pipeline)
+    assert "git rm --cached" not in source and "amend the commit" not in source  # the harness commits, not the worker
+    assert "do not run git add, git rm or git commit" in source
+
+
 def test_code_review_invalid_twice_is_blocking(settings, monkeypatch):
     calls, _prompts = review_replies(monkeypatch, "reviewer", ["{broken"])
     outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "review-invalid"), task="t", plan="p",

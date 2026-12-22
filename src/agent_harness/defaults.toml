@@ -1,6 +1,7 @@
 # Built-in defaults. Override any key in ~/.config/agent-harness/config.toml
-# (your machine: accounts, gateways, models) or <repo>/.agent-harness/config.toml
-# (one project: rules, tests, protected paths, git policy).
+# (your machine: accounts, gateways, models, permissions, merge policy, limits). A repository's
+# <repo>/.agent-harness/config.toml may set only project facts (rules, tests, protected paths, linked files,
+# base branch) and can only narrow limits and permissions; anything else in it is ignored with a warning.
 
 [binaries]
 # "auto": PATH first, then the VS Code extension bundles.
@@ -34,7 +35,8 @@ timeout = 1800
 baseline = true
 # The test command runs unsandboxed on this machine, so `ah do` asks for approval first
 # (`ah approve <id>` from a terminal) unless the user config opts in with
-# [projects."<absolute repo path>".tests] unsandboxed = true. Seconds to wait for the answer, and how
+# [projects."<absolute repo path>".tests] unsandboxed = true, which only a foreground `ah do` honours
+# (orchestrate, serve and MCP jobs ignore it). Seconds to wait for the answer (at most 86400), and how
 # often to look (user/package layers only; a repository cannot set these).
 approval_timeout = 1800
 approval_poll = 2
@@ -55,7 +57,7 @@ base = "main"
 remote = "origin"
 branch_prefix = "harness/"
 # "manual": open a PR (or leave the branch) and wait for a human.
-# "auto": merge once CI passes and the reviewer approves.
+# "auto": merge once CI passes and the reviewer approves. User layer only: a repository cannot set it.
 merge = "manual"
 # Rounds of "CI failed → executor fixes → push" before giving up.
 fix_ci_rounds = 2
@@ -164,9 +166,11 @@ api_key_env = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
 # Tools a gateway role (dontAsk mode) may use; everything else is refused.
 read = ["Read", "Glob", "Grep", "Bash(ls:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)",
         "Bash(git status:*)"]
+# No interpreter, test runner or package-script entries: `python`, `pytest`, `npm test|run` and `npx` run code the
+# worker just wrote (or the repository's own) on the host, unsandboxed. Add them to your own user-layer set only
+# for repositories and roles you trust.
 edit = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash(ls:*)", "Bash(git log:*)", "Bash(git show:*)",
-        "Bash(git diff:*)", "Bash(git status:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(pytest:*)",
-        "Bash(npm test:*)", "Bash(npm run:*)", "Bash(npx tsc:*)"]
+        "Bash(git diff:*)", "Bash(git status:*)"]
 web = ["WebSearch", "WebFetch"]
 
 # Anthropic-compatible gateways for `claude -p` (user config), e.g.:

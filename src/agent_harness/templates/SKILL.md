@@ -37,7 +37,10 @@ runs at a time. Shipping and merging stay on the CLI, after the user agrees.
 When the project has a test command, `ah do` first asks the user to approve running it on their
 machine (`host tests need approval: ah approve <id>`). You cannot approve it: tell the user to run
 `ah approve <id>` in a terminal (`harness_notifications` shows the command it will run). Until then the
-run waits, holding the single run slot; without approval it ends `blocked` with no model call.
+run waits, holding the single run slot; without approval it ends `blocked` with no model call. The
+terminal check is same-user trust, not proof that a human approved: never try to approve it yourself, by
+the store, the config or a shell. The boundary is your own permission prompts. `ah orchestrate` and `ah serve`
+never hold an approval: their tests end `blocked`.
 
 Run artifacts: `.agent-harness/state/runs/<run>/` (task, research, plan, plan
 reviews, execute notes, test logs, reviews, report.md). The branch lives in
@@ -60,7 +63,7 @@ you already know matter, how to test.
 
 - Read the run's report, plan and diff (`git -C <worktree> diff <base>...HEAD`)
   before shipping or merging. Nothing merges itself unless the project's
-  `[git] merge = "auto"` says so.
+  `[git] merge = "auto"` in the user's own config says so (a repository's config cannot set it).
 - Ask the user before `ah ship` or `ah merge` unless they already told you to
   ship this work.
 - Never `git add -A` / `git add .` in a harness worktree; the harness stages

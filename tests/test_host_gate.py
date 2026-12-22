@@ -8,14 +8,17 @@ a fake clock whose ``sleep`` can answer the approval, and tty presence is simula
 import json
 import re
 import shlex
+import signal
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_serve import remote, service  # noqa: F401  (fixtures used by name)
+from test_serve import chat_service, drain, remote, service  # noqa: F401  (fixtures used by name)
+from test_ship import shipping  # noqa: F401  (fixture used by name)
 
-from agent_harness import cli, config, engines, gitops, integrate, pipeline, web
+from agent_harness import cli, config, engines, gitops, integrate, jobs, mcp, pipeline, serve, ship, web
 from agent_harness.core import hostexec
 from agent_harness.core.events import EventStore
 from conftest import git
@@ -355,7 +358,10 @@ def test_allowed_test_env_has_no_secrets(gated, monkeypatch, tmp_path):
     monkeypatch.setenv("FAKE_PLAIN", "plain-value")
     monkeypatch.setattr(hostexec, "opt_in", lambda settings: True)
     log = tmp_path / "env.log"
-    result = pipeline.run_tests(gated.settings, worktree_dir(gated.settings), log, override="env")
+    # The opt-in alone is not enough: it counts only inside a foreground `ah do` run.
+    assert pipeline.run_tests(gated.settings, worktree_dir(gated.settings), log, override="env").outcome == "blocked"
+    with hostexec.foreground_run():
+        result = pipeline.run_tests(gated.settings, worktree_dir(gated.settings), log, override="env")
     assert result.outcome == "passed"
     output = log.read_text()
     assert "FAKE_PLAIN=plain-value" in output and "PATH=" in output
@@ -433,3 +439,433 @@ def test_web_decide_host_tests_needs_confirm(service):  # noqa: F811
 def test_web_page_hides_diff_and_confirms_host_tests():
     page = (SRC / "web" / "app.js").read_text(encoding="utf-8")
     assert 'approval.action === "host_tests"' in page and "!hostTests" in page and "confirm" in page
+
+
+# --- the user-layer opt-in counts only in a foreground `ah do` ------------------------------------
+# Nothing below is monkeypatched: the opt-in is the real ``[projects."<id>".tests] unsandboxed = true`` of the
+# user config, and every surface that is not a foreground `ah do` must end `blocked` with it set.
+
+def opt_in_line(repo):
+    return f"[projects.{json.dumps(str(Path(repo).resolve()))}.tests]\nunsandboxed = true\n"
+
+
+def enable_opt_in(settings):
+    """The same setting in an already loaded ``Settings`` (what the user layer would have put there)."""
+    settings.data["projects"] = {hostexec.project_id(settings): {"tests": {"unsandboxed": True}}}
+    assert hostexec.opt_in(settings)
+
+
+@pytest.fixture
+def opted(gated, isolated_home):
+    """``gated`` with the opt-in in the user config file."""
+    with (isolated_home / "config.toml").open("a", encoding="utf-8") as handle:
+        handle.write(opt_in_line(gated.repo))
+    settings = config.load(gated.repo)
+    assert hostexec.opt_in(settings)
+    return SimpleNamespace(settings=settings, sentinel=gated.sentinel, command=gated.command, repo=gated.repo)
+
+
+def test_opt_in_is_honoured_only_inside_a_foreground_do(opted, tmp_path):
+    settings, cwd = opted.settings, worktree_dir(opted.settings)
+    assert not hostexec.foreground()
+    outside = hostexec.permission(settings, opted.command, cwd)
+    assert not outside.allowed and outside.mode == "blocked" and "foreground `ah do`" in outside.reason
+    with hostexec.foreground_run():
+        assert hostexec.foreground()
+        assert hostexec.permission(settings, opted.command, cwd).mode == "opt_in"
+    assert not hostexec.foreground() and not hostexec.permission(settings, opted.command, cwd).allowed
+    assert pipeline.run_tests(settings, cwd, tmp_path / "t.log").outcome == "blocked" and not opted.sentinel.exists()
+    assert hostexec.permission(settings, "", cwd).mode == "not_needed"  # no command, nothing to refuse
+
+
+def test_opt_in_is_refused_in_threads_and_mcp_jobs_even_inside_a_foreground_do(opted, tmp_path, monkeypatch):
+    settings, cwd = opted.settings, worktree_dir(opted.settings)
+    seen = {}
+
+    def in_thread():
+        seen.update(permission=hostexec.permission(settings, opted.command, cwd), foreground=hostexec.foreground())
+
+    with hostexec.foreground_run():
+        thread = threading.Thread(target=in_thread)
+        thread.start()
+        thread.join()
+        assert seen["foreground"] is False and not seen["permission"].allowed  # parallel work never inherits it
+        assert hostexec.permission(settings, opted.command, cwd).allowed        # control: the owner thread does
+        monkeypatch.setenv("AGENT_HARNESS_SURFACE", "mcp")                      # a job the MCP server started
+        assert not hostexec.foreground() and not hostexec.permission(settings, opted.command, cwd).allowed
+        assert pipeline.run_tests(settings, cwd, tmp_path / "t.log").outcome == "blocked"
+    assert not opted.sentinel.exists()
+
+
+def test_bare_execute_is_blocked_with_the_opt_in(opted, monkeypatch):
+    calls = fake_roles(monkeypatch)
+    settings = opted.settings
+    settings.data["tests"]["baseline"] = False
+    for stop_on_blocked in (True, False):
+        run = pipeline.Run.new(settings, f"bare-opt-{stop_on_blocked}")
+        outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=2,
+                                   stop_on_blocked=stop_on_blocked)
+        assert outcome.status == "blocked" and outcome.executor_calls == 0 and outcome.tests_status == "blocked"
+        assert "opt-in" in json.loads((run.dir / "run.json").read_text())["tests_summary"]
+    assert calls == [] and not opted.sentinel.exists()
+
+
+def test_orchestrate_is_blocked_with_the_opt_in(repo, isolated_home, monkeypatch):
+    from test_supervisor import Roles, graph_of, node, run_goal, write_config, write_node_file
+
+    sentinel = repo.parent / "orchestrate-opt-in-sentinel"
+    write_config(repo, isolated_home, tests=f"touch {shlex.quote(str(sentinel))}", baseline=True)
+    with (isolated_home / "config.toml").open("a", encoding="utf-8") as handle:
+        handle.write(opt_in_line(repo))
+    settings = config.load(repo)
+    assert hostexec.opt_in(settings)
+    roles = Roles(monkeypatch, write_node_file)
+    supervisor, goal, row = run_goal(settings, graph_of(node("a", ["a"])))
+    assert roles.calls == [] and not sentinel.exists()
+    assert [n["status"] for n in supervisor.store.nodes(goal)] == ["env_blocked"]
+    assert row["baseline"]["outcome"] == "blocked" and row["phase"] != "ready"
+
+
+def test_goal_baseline_merge_and_final_verify_are_blocked_with_the_opt_in(repo, isolated_home, tmp_path):
+    from test_supervisor import put, unsafe_setup, write_config
+
+    sentinel = tmp_path / "integrate-opt-in-sentinel"
+    write_config(repo, isolated_home, tests=f"touch {shlex.quote(str(sentinel))}", baseline=True)
+    with (isolated_home / "config.toml").open("a", encoding="utf-8") as handle:
+        handle.write(opt_in_line(repo))
+    settings = config.load(repo)
+    assert hostexec.opt_in(settings)
+    cwd, _base, _branch = gitops.create_worktree(settings, "opt-in-wt")
+    assert integrate.goal_baseline(settings, cwd, "sha", tmp_path / "logs")["outcome"] == "blocked"
+    supervisor, goal, ctx, node_row, attempt = unsafe_setup(settings, repo, put("src/ok.txt"))
+    result = integrate.merge_node(ctx, node_row, attempt)
+    assert result.status == "blocked" and "unsandboxed" in result.detail
+    assert supervisor.store.node(goal, "a")["status"] == "env_blocked"
+    outcome, summary = integrate.final_verify(ctx)
+    assert outcome == "blocked" and "unsandboxed" in summary
+    assert not sentinel.exists()
+
+
+def test_serve_ci_fix_is_blocked_with_the_opt_in(service, remote, tmp_path):  # noqa: F811
+    sentinel = tmp_path / "ci-fix-opt-in-sentinel"
+    service.settings.data["tests"] = {"command": f"touch {shlex.quote(str(sentinel))}"}
+    enable_opt_in(service.settings)
+    assert service.poll_github() == 1
+    ticks = 0
+    while service.tick():
+        ticks += 1
+        assert ticks < 10
+    [approval] = [a for a in service.store.approvals() if a["action"] == "push"]
+    assert approval["detail"]["tests_status"] == "blocked" and "tests: blocked" in approval["detail"]["summary"]
+    assert not sentinel.exists()
+
+
+def test_serve_on_ship_is_blocked_with_the_opt_in(chat_service, tmp_path):  # noqa: F811
+    sentinel = tmp_path / "ship-opt-in-sentinel"
+    svc = chat_service
+    svc.settings.data["tests"] = {"command": f"touch {shlex.quote(str(sentinel))}"}
+    enable_opt_in(svc.settings)
+    serve.send(svc.settings, "add the new behaviour", "gate-ship")
+    drain(svc)
+    serve.request_ship(svc.settings, "gate-ship")
+    drain(svc)
+    [approval] = [a for a in svc.store.approvals() if a["action"] == "ship"]
+    assert approval["detail"]["tests_status"] == "blocked" and "tests: blocked" in approval["detail"]["summary"]
+    assert not sentinel.exists()
+
+
+def test_mcp_job_with_the_opt_in_still_asks_and_runs_nothing_unasked(opted, monkeypatch):
+    """A job the MCP server started (``AGENT_HARNESS_SURFACE=mcp``) never takes the opt-in's shortcut: it asks for
+    the per-run approval like any run without one, and ends ``blocked`` when the answer is no."""
+    monkeypatch.setenv("AGENT_HARNESS_SURFACE", "mcp")
+    calls = fake_roles(monkeypatch)
+    seen = {}
+
+    def on_sleep():
+        seen["pending"] = store_of(opted.settings).approvals()
+        answer(opted.settings, False)
+
+    fake_time(monkeypatch, on_sleep)
+    run, status = pipeline.pipeline(opted.settings, "task", plan_text="plan", run_id="mcp-opt-in", max_rounds=0)
+    assert status == "blocked" and calls == [] and not opted.sentinel.exists()
+    [pending] = seen["pending"]
+    assert pending["action"] == hostexec.ACTION and pending["session"] == "run:mcp-opt-in"
+    assert json.loads((run.dir / "run.json").read_text())["host_tests"] != "user_opt_in"
+
+
+# --- the pending approval dies with its run ---------------------------------------------------------
+
+def run_status(run):
+    return json.loads((run.dir / "run.json").read_text())
+
+
+def test_expire_run_approvals_touches_only_pending_approvals_of_that_run(gated):
+    store = store_of(gated.settings)
+    mine = store.request_approval("run:r1", hostexec.ACTION, "t", {})
+    again = store.request_approval("run:r1", hostexec.ACTION, "t", {})
+    other = store.request_approval("run:r2", hostexec.ACTION, "t", {})
+    decided = store.request_approval("run:r1", hostexec.ACTION, "t", {})
+    push = store.request_approval("run:r1", "push", "t", {})
+    assert store.decide(decided, True, human=True)
+    assert hostexec.expire_run_approvals(gated.settings, "r1") == 2
+    status = {a["id"]: a["status"] for a in store.approvals(None)}
+    assert status[mine] == status[again] == "expired" and status[decided] == "approved"
+    assert status[other] == "pending" and status[push] == "pending"
+    assert hostexec.expire_run_approvals(gated.settings, "r1") == 0
+
+
+def test_expire_run_approvals_without_a_store_creates_none(gated):
+    assert not (gated.settings.state_dir / "serve.db").exists()
+    assert hostexec.expire_run_approvals(gated.settings, "nothing") == 0
+    assert not (gated.settings.state_dir / "serve.db").exists()
+
+
+def test_run_that_dies_while_waiting_leaves_no_pending_approval(gated, monkeypatch):
+    fake_roles(monkeypatch)
+
+    def on_sleep():
+        raise RuntimeError("the run was torn down")
+
+    fake_time(monkeypatch, on_sleep)
+    with pytest.raises(RuntimeError, match="torn down"):
+        do(gated, "dies")
+    [approval] = store_of(gated.settings).approvals(None)
+    assert approval["status"] == "expired" and approval["session"] == "run:dies"
+
+
+def test_sigterm_while_waiting_ends_the_run_blocked_and_expires_the_approval(gated, monkeypatch):
+    """``harness_cancel`` and a plain kill send SIGTERM: the wait becomes a refusal, so the run finishes
+    ``blocked`` (not killed in the middle) and nobody can approve it afterwards."""
+    calls = fake_roles(monkeypatch)
+    before = signal.getsignal(signal.SIGTERM)
+    seen = {}
+
+    def on_sleep():
+        handler = signal.getsignal(signal.SIGTERM)
+        seen["installed"] = handler is not before and callable(handler)
+        handler(signal.SIGTERM, None)  # what the signal would do: raise out of the wait
+
+    fake_time(monkeypatch, on_sleep)
+    run, status = do(gated, "terminated")
+    assert seen["installed"] and status == "blocked" and calls == [] and not gated.sentinel.exists()
+    assert signal.getsignal(signal.SIGTERM) is before  # the handler lives only while the run waits
+    meta = run_status(run)
+    assert meta["status"] == "blocked" and "SIGTERM" in meta["reason"]
+    [approval] = store_of(gated.settings).approvals(None)
+    assert approval["status"] == "expired"
+    assert not store_of(gated.settings).decide(approval["id"], True, human=True)
+
+
+def test_an_unanswered_approval_never_waits_longer_than_the_cap(gated, isolated_home, monkeypatch):
+    (isolated_home / "config.toml").write_text("[tests]\napproval_timeout = 1e30\napproval_poll = 1\n")
+    settings = config.load(gated.repo)
+    fake_roles(monkeypatch)
+    clock = fake_time(monkeypatch)
+    clock.on_sleep = lambda: setattr(clock, "now", clock.now + hostexec.MAX_TIMEOUT)  # one poll later: the cap passed
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="capped", max_rounds=0)
+    assert status == "blocked" and "within 86400s" in run_status(run)["reason"]
+    assert store_of(settings).approvals(None)[0]["status"] == "expired"
+
+
+def test_mcp_do_job_blocks_at_the_timeout_and_the_slot_frees(gated, monkeypatch, capsys):
+    """The `ah do` an MCP job runs: no answer in time -> ``blocked`` and exit 1 (the process ends, so the job is no
+    longer ``running`` and its slot is free), with the approval expired."""
+    monkeypatch.setenv("AGENT_HARNESS_SURFACE", "mcp")
+    calls = fake_roles(monkeypatch)
+    clock = fake_time(monkeypatch)
+    assert cli.main(["do", "--run-id", "do-mcp-timeout", "add a thing"]) == 1
+    assert calls == [] and len(clock.sleeps) == 5 and not gated.sentinel.exists()
+    assert "do-mcp-timeout: blocked" in capsys.readouterr().out
+    meta = json.loads((gated.settings.state_dir / "runs" / "do-mcp-timeout" / "run.json").read_text())
+    assert meta["status"] == "blocked" and "expired" in meta["reason"]
+    [approval] = store_of(gated.settings).approvals(None)
+    assert approval["status"] == "expired" and approval["session"] == "run:do-mcp-timeout"
+
+
+def test_cancelling_an_mcp_job_expires_its_approval_and_frees_the_slot(gated, monkeypatch):
+    settings, job = gated.settings, "do-cancel-wait"
+    jobs.start(settings, job, "do", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=gated.repo)
+    store = store_of(settings)
+    waiting = store.request_approval(f"run:{job}", hostexec.ACTION, "t", {})
+    unrelated = store.request_approval("run:another-run", hostexec.ACTION, "t", {})
+    arguments = {"repo": str(gated.repo), "task": "t"}
+    try:
+        assert [j["id"] for j in jobs.running(settings)] == [job]
+        with pytest.raises(mcp.ToolFailure, match="already running"):
+            mcp.call_tool("harness_do", arguments)  # the one slot is taken
+        assert mcp.call_tool("harness_cancel", {"repo": str(gated.repo), "run_id": job}) == "cancelled"
+    finally:
+        jobs.cancel(settings, job)
+    assert store.approval(waiting)["status"] == "expired" and store.approval(unrelated)["status"] == "pending"
+    assert not store.decide(waiting, True, human=True)
+    assert jobs.running(settings) == []
+    started = []
+    monkeypatch.setattr(jobs, "start", lambda s, job_id, kind, argv, *, cwd: started.append(job_id) or {})
+    assert "started do run" in mcp.call_tool("harness_do", arguments) and len(started) == 1
+
+
+# --- coverage: every surface ends blocked, never passed, without an approval ------------------------------
+
+def test_orchestrate_without_a_baseline_is_blocked_by_the_preflight(repo, isolated_home, monkeypatch):
+    """``[tests] baseline = false`` skips the baseline run, not the gate: the node's preflight (before any model
+    call) ends it ``env_blocked``."""
+    from test_supervisor import Roles, graph_of, node, run_goal, write_config, write_node_file
+
+    sentinel = repo.parent / "orchestrate-no-baseline-sentinel"
+    write_config(repo, isolated_home, tests=f"touch {shlex.quote(str(sentinel))}", baseline=False)
+    settings = config.load(repo)
+    assert settings.section("tests")["baseline"] is False
+    roles = Roles(monkeypatch, write_node_file)
+    supervisor, goal, row = run_goal(settings, graph_of(node("a", ["a"])))
+    assert roles.calls == [] and not sentinel.exists()
+    assert [n["status"] for n in supervisor.store.nodes(goal)] == ["env_blocked"]
+    assert row["baseline"]["outcome"] == "skipped" and row["phase"] != "ready"
+
+
+def test_supervisor_merge_node_ends_blocked_never_passed(repo, isolated_home, tmp_path):
+    from test_supervisor import put, unsafe_setup, write_config
+
+    from agent_harness.core import graph as g
+
+    sentinel = tmp_path / "sup-merge-sentinel"
+    write_config(repo, isolated_home, tests=f"touch {shlex.quote(str(sentinel))}", baseline=True)
+    settings = config.load(repo)
+    supervisor, goal, ctx, node_row, _attempt = unsafe_setup(settings, repo, put("src/ok.txt"))
+    verified = supervisor.store.goal(goal)["verified_head"]
+    assert supervisor._integrate(ctx.fence, ctx, node_row) is None  # not a halt: the node is blocked
+    assert supervisor.store.node(goal, "a")["status"] == g.ENV_BLOCKED
+    assert supervisor.store.goal(goal)["verified_head"] == verified  # nothing merged, nothing verified
+    assert not sentinel.exists()
+
+
+def test_supervisor_final_verify_ends_blocked_never_passed(repo, isolated_home, tmp_path):
+    from test_supervisor import put, unsafe_setup, write_config
+
+    from agent_harness.core import graph as g
+
+    sentinel = tmp_path / "sup-final-sentinel"
+    write_config(repo, isolated_home, tests=f"touch {shlex.quote(str(sentinel))}", baseline=True)
+    settings = config.load(repo)
+    supervisor, goal, ctx, _node_row, _attempt = unsafe_setup(settings, repo, put("src/ok.txt"))
+    with supervisor.store.transaction(ctx.fence) as tx:
+        tx.set_node("a", g.DONE, expect=g.MERGING, ended=tx.now)  # a merged node: only the final tests are left
+    supervisor._finish(ctx.fence, ctx)
+    row = supervisor.store.goal(goal)
+    assert row["phase"] == g.PARTIAL and row["phase"] != g.READY
+    assert "final_tests:blocked" in row["status"]
+    assert not sentinel.exists()
+
+
+def test_serve_on_ship_reports_tests_blocked_without_an_approval(chat_service, tmp_path):  # noqa: F811
+    sentinel = tmp_path / "ship-sentinel"
+    svc = chat_service
+    svc.settings.data["tests"] = {"command": f"touch {shlex.quote(str(sentinel))}"}
+    assert not hostexec.opt_in(svc.settings)
+    serve.send(svc.settings, "add the new behaviour", "gate-ship-plain")
+    drain(svc)
+    serve.request_ship(svc.settings, "gate-ship-plain")
+    drain(svc)
+    [approval] = [a for a in svc.store.approvals() if a["action"] == "ship"]
+    assert approval["detail"]["tests_status"] == "blocked" and "tests: blocked" in approval["detail"]["summary"]
+    assert not sentinel.exists()
+
+
+def test_ship_ci_fix_never_passes_an_extra_directory(shipping, monkeypatch):  # noqa: F811
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    seen = []
+
+    def role(settings, role, prompt, **kwargs):
+        if role == "executor":
+            seen.append(kwargs)
+            (kwargs["cwd"] / "fix.py").write_text("fixed")
+            fake.ci = "pass"
+        return engines.CallResult(True, APPROVE, role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    assert ship.ship(settings, meta, merge="auto")
+    assert len(seen) == 1 and seen[0]["add_dirs"] == []  # a worker never gets the common git directory
+
+
+# --- what the person is asked to approve is shown without escapes ------------------------------------
+
+EVIL = "make \x1b[2J\x1b[Hsafe\x1b]0;title\x07 && rm -rf x\r\x00\x08\x7f\u202eg\u2066h\x9b31m"
+
+
+@pytest.mark.parametrize(("text", "shown"), [
+    ("plain command --flag", "plain command --flag"),
+    ("\x1b[31mred\x1b[0m", "red"),                                # CSI colour
+    ("a\x1b[2J\x1b[Hb", "ab"),                                    # clear screen, cursor home
+    ("a\x1b]0;window title\x07b", "ab"),                          # OSC, BEL-terminated
+    ("a\x1b]8;;http://evil\x1b\\link\x1b]8;;\x1b\\b", "alinkb"),  # OSC hyperlink, ST-terminated
+    ("a\x1bPdcs\x1b\\b", "ab"),                                   # DCS
+    ("a\x9b31mb", "ab"),                                          # 8-bit CSI
+    ("a\x00b\x07c\x08d\x7fe\rf", "abcdef"),                       # other control characters
+    ("line1\nline2", "line1\\nline2"),                            # a newline cannot fake a second summary line
+    ("tab\there", "tab here"),
+    ("a\u202eb\u2066c\u200fd", "abcd"),                           # bidi overrides cannot reorder the command
+    ("git commit -m 'é ✓ 日本'", "git commit -m 'é ✓ 日本'"),       # printable text is untouched
+])
+def test_printable_strips_escapes_and_control_characters(text, shown):
+    assert hostexec.printable(text) == shown
+
+
+def test_printable_keeps_line_breaks_only_for_the_multiline_summary():
+    assert hostexec.printable("a\nb\x1b[1mc", multiline=True) == "a\nbc"
+    assert "\x1b" not in hostexec.printable(EVIL) and hostexec.printable(EVIL).isprintable()
+
+
+def test_approval_summary_shows_the_command_without_escapes(gated):
+    summary = hostexec.approval_summary(gated.settings, "run-1", "base", EVIL)
+    assert "\x1b" not in summary and "\x07" not in summary and "\r" not in summary
+    assert summary.count("\n") == hostexec.approval_summary(gated.settings, "run-1", "base", "x").count("\n")
+
+
+def test_cli_approve_and_notifications_show_no_escapes(gated, monkeypatch, capsys):
+    approval = store_of(gated.settings).request_approval(
+        "run:cli-evil", hostexec.ACTION, "Run host tests \x1b[31mred", {"summary": f"SUMMARY\n  command:    {EVIL}"})
+    assert cli.main(["notifications"]) == 0
+    out = capsys.readouterr().out
+    assert "SUMMARY" in out and "\x1b" not in out and "\x07" not in out and "\r" not in out
+    monkeypatch.setattr(hostexec, "tty_available", lambda: True)
+    monkeypatch.setattr(hostexec, "read_tty_line", lambda prompt: f"approve {approval}")
+    assert cli.main(["approve", approval]) == 0
+    out = capsys.readouterr().out
+    assert "SUMMARY" in out and "\x1b" not in out and "\x07" not in out and "\r" not in out
+
+
+def test_web_state_shows_no_escapes(service):  # noqa: F811
+    app = web.WebApp(service, list_models=lambda provider, key: [])
+    service.store.request_approval("run:web-evil", hostexec.ACTION, "Run host tests\x1b[2J", {
+        "summary": f"SUM\n  command:    {EVIL}", "command": EVIL})
+    [entry] = [a for a in app.state()["approvals"] if a["session"] == "run:web-evil"]
+    for field in ("title", "summary", "command"):
+        assert "\x1b" not in entry[field] and "\x07" not in entry[field] and "\r" not in entry[field], field
+    assert entry["command"].startswith("make ") and "\n" not in entry["command"]
+    assert "SUM" in entry["summary"] and entry["title"] == "Run host tests"
+
+
+# --- the environment of an allowed test command ------------------------------------------------------
+
+def test_scrubbed_env_keeps_git_identity_and_drops_connection_secrets():
+    env = {"PATH": "/bin", "HOME": "/h", "PWD": "/w", "OLDPWD": "/o", "TOKENIZERS_PARALLELISM": "false",
+           "GIT_AUTHOR_NAME": "A", "GIT_AUTHOR_EMAIL": "a@x", "GIT_COMMITTER_NAME": "C",
+           "GIT_COMMITTER_EMAIL": "c@x", "GIT_COMMITTER_DATE": "now", "DSN": "kept", "PASS": "kept",
+           "PASSENGER": "kept", "COMPASS": "kept", "PASSTHROUGH": "kept",
+           "SSH_AUTH_SOCK": "/tmp/agent.sock", "DATABASE_URL": "postgres://u:p@h/db", "TEST_DATABASE_URL": "x",
+           "SENTRY_DSN": "https://k@sentry", "DB_PASS": "x", "DB_PWD": "x", "CODEX_HOME": "/home/u/.codex",
+           "FAKE_API_KEY": "x", "GITHUB_TOKEN": "x", "AWS_SECRET_ACCESS_KEY": "x", "DB_PASSWORD": "x",
+           "GOOGLE_CREDENTIALS": "x", "ANTHROPIC_AUTH_TOKEN": "x"}
+    kept = hostexec.scrubbed_env(env)
+    assert set(kept) == {"PATH", "HOME", "PWD", "OLDPWD", "TOKENIZERS_PARALLELISM", "GIT_AUTHOR_NAME",
+                         "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE",
+                         "DSN", "PASS", "PASSENGER", "COMPASS", "PASSTHROUGH"}
+    assert "SSH_AUTH_SOCK" not in kept  # an agent socket would let the tests sign with the user's SSH keys
+
+
+def test_scrubbed_env_reads_the_process_environment_by_default(monkeypatch):
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Someone")
+    monkeypatch.setenv("CODEX_HOME", "/home/u/.codex")
+    env = hostexec.scrubbed_env()
+    assert "SSH_AUTH_SOCK" not in env and "CODEX_HOME" not in env and env["GIT_AUTHOR_NAME"] == "Someone"

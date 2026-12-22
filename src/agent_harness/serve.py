@@ -306,7 +306,7 @@ class Service:
         provider, model = self.provider_factory()
         ctx = Context(root=self.workspace(session, state), policy=policy(self.settings, self.settings.section("chat")),
                       defer=True, memory=self.memory, approved=set(state.get("approved", [])),
-                      denied=set(state.get("denied", [])))
+                      denied=set(state.get("denied", [])), edited=bool(state.get("edited", False)))
         index = self.memory.index_text()
         system = ASSISTANT_SYSTEM.format(root=self.root, rules=self.settings.rules_text(),
                                          memory="\n" + index if index else "")
@@ -318,12 +318,17 @@ class Service:
         agent, ctx = self._agent(session, state)
         messages, _used = compact(messages, agent.provider, agent.model, role="serve", session=session,
                                   limit_tokens=int(self.config.get("compact_at_tokens", 60_000)))
+        def snapshot() -> dict[str, Any]:
+            # ``edited`` travels with the session: a later turn (a new run, a resume after an approval) must not
+            # forget that earlier turns changed files, or test runners would look like the user's own code again.
+            return {**{k: v for k, v in state.items() if k != "waiting"},
+                    "approved": sorted(ctx.approved), "denied": sorted(ctx.denied), "edited": ctx.edited}
+
         # Saved before each tool call, so the web chat shows the work as it happens.
-        agent.on_event = lambda kind, *_args: (self.sessions.save(session, messages, state)
+        agent.on_event = lambda kind, *_args: (self.sessions.save(session, messages, snapshot())
                                                if kind == "tool_call" else None)
         result = agent.run(messages)
-        state = {**{k: v for k, v in state.items() if k != "waiting"},
-                 "approved": sorted(ctx.approved), "denied": sorted(ctx.denied)}
+        state = snapshot()
         if result.stop == "approval":
             call = result.pending.call
             approval = self.store.request_approval(session, "tool", f"{call.name}: {result.pending.subject[:120]}",

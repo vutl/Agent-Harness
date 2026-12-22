@@ -104,14 +104,19 @@ def parse_verdict(text: str, *, ok: bool = True) -> dict[str, Any]:
 
 def review_with_retry(call: Callable[[str], Any], review_prompt: str, *,
                       on_call: Callable[[Any], None] | None = None,
-                      can_retry: Callable[[], bool] = lambda: True) -> tuple[Any, dict[str, Any]]:
+                      can_retry: Callable[[], bool] = lambda: True,
+                      on_invalid: Callable[[str], None] | None = None) -> tuple[Any, dict[str, Any]]:
     """Run a review call. A reply that is not valid verdict JSON is asked for once more, with the parse error
-    appended; only a second invalid reply counts as a blocking finding. A failed or capped call is not retried."""
+    appended; only a second invalid reply counts as a blocking finding. A failed or capped call is not retried.
+    ``on_invalid`` receives the text of the invalid first reply before the retry (callers save it next to the
+    run log: only the final reply is otherwise kept)."""
     result = call(review_prompt)
     if on_call is not None:
         on_call(result)
     verdict, error = verdict_error(result.text, ok=result.ok)
     if verdict is None and result.ok and not getattr(result, "capped", False) and can_retry():
+        if on_invalid is not None:
+            on_invalid(result.text)
         result = call(review_prompt + "\n\nYour previous reply was not valid verdict JSON "
                       f"({error}). Reply again with only the JSON verdict object that matches the schema.")
         if on_call is not None:
@@ -371,7 +376,8 @@ def make_plan(settings: Settings, task: str, *, run: Run, planner: str, max_roun
             review_call, review = review_with_retry(
                 lambda text: run_role(settings, "plan_review", text, schema=VERDICT_SCHEMA, log_dir=run.dir,
                                       wait_for_quota=False),
-                prompt("plan_review", settings, task=task, plan=plan))
+                prompt("plan_review", settings, task=task, plan=plan),
+                on_invalid=lambda text, n=round_number: run.save(f"plan_review.r{n}.invalid.txt", text))
         except BudgetExhausted:
             run.save("plan.md", plan)
             run.log("plan saved unreviewed")
@@ -667,7 +673,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         review_call, review = review_with_retry(
             lambda text: run_role(settings, "reviewer", text, cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir,
                                   wait_for_quota=False, **call_kwargs()),
-            review_prompt, on_call=count_review, can_retry=lambda: (left := tokens_left()) is None or left > 0)
+            review_prompt, on_call=count_review, can_retry=lambda: (left := tokens_left()) is None or left > 0,
+            on_invalid=lambda text, n=round_number: run.save(f"review.r{n}.invalid.txt", text))
         run.save(f"review.r{round_number}.raw.txt", review_call.text)
         if review_call.capped:
             run.log("reviewer call stopped at the token cap")
@@ -687,7 +694,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         issues += failures
         if unsafe:
             run.log("unsafe branch: " + "; ".join(unsafe))
-            fix = "remove it from the branch (git rm --cached, then amend the commit)"
+            fix = ("delete the offending file, symlink or submodule from the worktree; the harness stages and "
+                   "commits changes itself, so do not run git add, git rm or git commit")
             issues += [{"severity": "blocking", "file": None, "line": None, "problem": problem, "fix": fix}
                        for problem in unsafe]
         if not passed:
@@ -715,15 +723,17 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
     rounds = max_rounds if max_rounds is not None else int(settings.section("pipeline").get("max_rounds", 2))
     try:
         # Before any model call: pin the base, then get this run's host-test approval (if the policy needs one).
+        # This is the foreground `ah do` context: the only one where the user-layer opt-in counts.
         base = gitops.git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}", cwd=gitops._root(settings))
         try:
-            grant = hostexec.request_run_approval(settings, run, tests_command(settings, tests_override), base)
+            with hostexec.foreground_run():
+                grant = hostexec.request_run_approval(settings, run, tests_command(settings, tests_override), base)
         except hostexec.HostTestsRefused as refusal:
             run.meta(status="blocked", tests_status="blocked", reason=str(refusal))
             run.log(f"blocked: {refusal}; no model was called")
             run.finish()
             return run, "blocked"
-        with hostexec.run_grant(grant):
+        with hostexec.foreground_run(), hostexec.run_grant(grant):
             if plan_text:
                 plan = plan_text
                 run.save("plan.md", plan)
@@ -749,3 +759,7 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
         run.log(f"stopped: {exc}")
         run.finish()
         return run, terminal
+    finally:
+        # However the run ends (any status, an exception, a signal that unwinds the stack), no approval of
+        # its own stays pending for someone to answer later.
+        hostexec.expire_run_approvals(settings, run.id)

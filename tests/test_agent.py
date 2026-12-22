@@ -123,6 +123,25 @@ def test_api_role_runs_the_loop_and_falls_back_on_provider_errors(repo, isolated
     assert engines.run_role(settings, "api_coder", "x", log_dir=repo / "logs").text == "from fallback"
 
 
+API_ROLE_CONFIG = ('[providers.fake]\nkind = "openai"\nbase_url = "http://x/v1"\n'
+                   '[roles.api_coder]\nengine = "api"\nprovider = "fake"\nmodel = "m"\ntools = "edit"\n')
+
+
+@pytest.mark.parametrize("command", ["pytest -q", "python -m pytest", "uv run pytest tests", "npm test",
+                                     "go test ./...", "cargo test"])
+def test_api_role_is_refused_test_runners_before_any_edit(repo, isolated_home, monkeypatch, command):
+    """An ``engine = "api"`` role runs unattended: a test runner is an ``ask`` even before the first edit, so it is
+    refused and the repository's code never runs on the host."""
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "config.toml").write_text(API_ROLE_CONFIG)
+    settings = config.load(repo)
+    assert t.decide(engines.policy(settings, settings.role("api_coder")), call("bash", command=command)) == "ask"
+    scripted = ScriptedProvider(reply("", call("bash", command=command)), reply("Could not run it."))
+    monkeypatch.setattr(engines, "api_provider", lambda s, name: scripted)
+    result = engines.run_role(settings, "api_coder", "run the tests", log_dir=repo / "logs")
+    assert f"! not approved: bash {command}" in result.log_path.read_text()
+
+
 def test_chat_one_shot(repo, isolated_home, monkeypatch, capsys):
     isolated_home.mkdir(parents=True, exist_ok=True)
     (isolated_home / "config.toml").write_text('[chat]\nprovider = "openai"\nmodel = "m"\n')

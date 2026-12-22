@@ -12,5 +12,5 @@ Ship harness run `$ARGUMENTS`:
 2. Read the diff (`git -C <worktree> diff <base>...HEAD`). Tell the user in two or three lines what
    will be pushed.
 3. Run `ah ship $ARGUMENTS` with the Bash tool (`~/.local/bin/ah` if `ah` is not on PATH) and report the PR link, the CI result and the review
-   verdict. The project's `[git] merge` policy decides whether it merges. Never merge by any other
+   verdict. The user's `[git] merge` policy (their own config; a repository cannot set it) decides whether it merges. Never merge by any other
    means.

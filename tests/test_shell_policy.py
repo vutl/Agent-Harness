@@ -25,13 +25,38 @@ def decide(command, root, policy=None):
 ALLOWED = ["git status", "git status --short", "git diff HEAD~1 -- src/app.py", "git log --oneline -5",
            "git log origin/main..HEAD", "git show HEAD:src/app.py", "git branch", "git branch -a --list",
            "ls", "ls -la src", "pwd", "cat src/app.py", "head -n 5 src/app.py", "wc -l src/*.py",
-           "pytest -q", "python -m pytest -q -k 'a and b'", "npm test", "git log | head -5",
-           "git status && git diff", "pytest -q 2>&1", "git diff 2>/dev/null", "pytest >/dev/null 2>&1"]
+           "git log | head -5", "git status && git diff", "git status 2>&1", "git diff 2>/dev/null",
+           "git status >/dev/null 2>&1"]
 
 
 @pytest.mark.parametrize("command", ALLOWED)
 def test_read_only_commands_stay_allowed(command, root):
     assert decide(command, root) == "allow", sp.bash_decision(dict(t.DEFAULT_POLICY), command, root)
+
+
+# Test runners execute the repository's code on the host: no default rule allows them, edited or not.
+TEST_RUNNER_COMMANDS = ["pytest", "pytest -q", "python -m pytest", "python -m pytest -q -k 'a and b'",
+                        "uv run pytest", "uv run pytest -q", "npm test", "npm test --silent", "go test",
+                        "go test ./...", "cargo test", "cargo test --release", "pytest -q 2>&1",
+                        "pytest >/dev/null 2>&1", "pytest -q -p no:cacheprovider", "git status && pytest -q"]
+
+
+@pytest.mark.parametrize("command", TEST_RUNNER_COMMANDS)
+@pytest.mark.parametrize("edited", [False, True])
+def test_test_runners_always_ask_by_default(command, edited, root):
+    assert sp.bash_decision(dict(t.DEFAULT_POLICY), command, root, edited=edited)[0] == "ask", command
+    ctx = t.Context(root=root, edited=edited, approve=lambda call, subject: False)
+    out, error = t.run_tool(ctx, ToolCall("p", "bash", {"command": command}), t.tool_set("edit"))
+    assert error and out.startswith("not approved"), command  # an unattended run refuses them
+
+
+def test_no_default_rule_allows_a_test_runner():
+    allowed = [rule for rule, decision in t.DEFAULT_POLICY.items() if decision == "allow" and rule.startswith("bash(")]
+    for rule in allowed:
+        for runner in sp.TEST_RUNNERS:
+            assert runner not in rule, rule
+    for runner in sp.TEST_RUNNERS:
+        assert t.DEFAULT_POLICY[f"bash({runner})"] == "ask" and t.DEFAULT_POLICY[f"bash({runner} *)"] == "ask"
 
 
 ASKED = [
@@ -121,7 +146,6 @@ def test_red_team_bypasses_are_closed(command, root):
 
 
 @pytest.mark.parametrize("command", ["ls *.nomatch", "cat src/*.rs", "ls .git*", "ls -a", "cat .github/*",
-                                     "pytest -q -p no:cacheprovider", "pytest -p no:cacheprovider -q",
                                      "git show HEAD@{1}", "git log --pretty=format:%h,%s", "head -n5 src/app.py"])
 def test_red_team_fixes_keep_ordinary_commands(command, root):
     assert decide(command, root) == "allow", command
@@ -153,11 +177,16 @@ def test_secret_names_are_matched_after_casefolding(name):
 
 
 def test_tests_need_an_answer_after_the_session_edits(root):
-    policy = dict(t.DEFAULT_POLICY)
+    """A user who allowed a test runner in ``[permissions]`` still gets asked once the session has edited."""
+    default = dict(t.DEFAULT_POLICY)
+    assert sp.bash_decision(default, "pytest -q", root)[0] == "ask"            # the default: always
+    assert sp.bash_decision(default, "pytest -q", root, edited=True)[0] == "ask"
+    policy = {**default, "bash(pytest)": "allow", "bash(pytest *)": "allow"}   # the user's own rule
     assert sp.bash_decision(policy, "pytest -q", root)[0] == "allow"
     assert sp.bash_decision(policy, "pytest -q", root, edited=True)[0] == "ask"
     assert sp.bash_decision({**policy, "tests_after_edit": "allow"}, "pytest -q", root, edited=True)[0] == "allow"
-    ctx = t.Context(root=root)
+    assert sp.bash_decision({**default, "tests_after_edit": "allow"}, "pytest -q", root, edited=True)[0] == "ask"
+    ctx = t.Context(root=root, policy=policy)
     tools = t.tool_set("edit")
     t.run_tool(ctx, ToolCall("b", "bash", {"command": "git status"}), tools)
     assert not ctx.edited                        # an allowed read-only command does not count

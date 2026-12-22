@@ -195,6 +195,96 @@ def test_chat_session_pauses_for_approval_and_resumes(settings, monkeypatch):
     assert "approved-step" in tool.content and not tool.is_error and "waiting" not in state
 
 
+class Turns:
+    """A provider that replays its replies in order, across turns and runs."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+
+    def complete(self, *, model, system, messages, tools, max_tokens, role=None, session=None):
+        return self.replies.pop(0)
+
+
+def tool_reply(text, call_id, name, **arguments):
+    return Reply(text, [ToolCall(call_id, name, arguments)], Usage(), "tool_use", "m")
+
+
+def done_reply(text="done"):
+    return Reply(text, [], Usage(), "end", "m")
+
+
+def chat_with(settings, provider):
+    return serve.Service(settings, provider_factory=lambda: (provider, "m"), desktop=None, log=lambda _: None,
+                         gh=lambda *a, **k: subprocess.CompletedProcess(a, 0, "[]", ""))
+
+
+def drain(svc):
+    while svc.tick():
+        pass
+
+
+def test_fresh_serve_chat_asks_before_running_pytest(settings):
+    """The default policy asks about a test runner from the first call, with no edit needed."""
+    svc = chat_with(settings, Turns(tool_reply("testing", "b1", "bash", command="pytest -q"), done_reply()))
+    serve.send(settings, "run the tests", "chat-fresh")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert approval["action"] == "tool" and "pytest -q" in approval["title"]
+    messages, state = svc.sessions.load("chat-fresh")
+    assert not [m for m in messages if m.role == "tool"] and state["waiting"] == approval["id"]
+
+
+def test_serve_chat_remembers_edits_across_turns(settings):
+    """A user rule allows ``pytest``; the session still asks once an earlier turn edited a file. The ``edited``
+    flag is saved with the session, so a new run (turn 2) cannot forget it."""
+    allow = {"write": "allow", "bash(pytest)": "allow", "bash(pytest *)": "allow"}
+    settings.data["chat"] = {"permissions": allow}
+    provider = Turns(tool_reply("adding", "w1", "write", path="feature.txt", content="x = 1\n"), done_reply("added"),
+                     tool_reply("testing", "b1", "bash", command="pytest -q"), done_reply("tested"))
+    svc = chat_with(settings, provider)
+    serve.send(settings, "add a feature", "chat-edit")
+    drain(svc)
+    _messages, state = svc.sessions.load("chat-edit")
+    assert state["edited"] is True and not svc.store.approvals()
+    serve.send(settings, "now run the tests", "chat-edit")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert approval["action"] == "tool" and "pytest -q" in approval["title"]
+    messages, state = svc.sessions.load("chat-edit")
+    assert state["edited"] is True and state["waiting"] == approval["id"]
+    assert not [m for m in messages if m.role == "tool" and m.tool_name == "bash"]  # pytest has not run
+
+
+def test_serve_chat_without_an_edit_runs_an_allowed_runner(settings):
+    """Control for the test above: the same user rule, no earlier edit, no question."""
+    settings.data["chat"] = {"permissions": {"bash(pytest)": "allow", "bash(pytest *)": "allow"}}
+    svc = chat_with(settings, Turns(tool_reply("checking", "b1", "bash", command="pytest --version"),
+                                    done_reply("ran it")))
+    serve.send(settings, "which pytest?", "chat-clean")
+    drain(svc)
+    messages, state = svc.sessions.load("chat-clean")
+    assert not svc.store.approvals() and state["edited"] is False
+    assert [m for m in messages if m.role == "tool" and m.tool_name == "bash"]
+
+
+def test_edited_survives_an_approval_resume(settings):
+    """The flag also survives the pause for an approval and the resume that follows it."""
+    settings.data["chat"] = {"permissions": {"write": "ask", "bash(pytest)": "allow", "bash(pytest *)": "allow"}}
+    provider = Turns(tool_reply("adding", "w1", "write", path="feature.txt", content="x = 1\n"),
+                     tool_reply("testing", "b1", "bash", command="pytest -q"), done_reply())
+    svc = chat_with(settings, provider)
+    serve.send(settings, "add a feature and test it", "chat-resume")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert approval["action"] == "tool" and approval["title"].startswith("write")
+    assert svc.store.decide(approval["id"], True)
+    drain(svc)
+    [asked] = svc.store.approvals()                        # the write ran; the runner now needs its own answer
+    assert "pytest -q" in asked["title"]
+    _messages, state = svc.sessions.load("chat-resume")
+    assert state["edited"] is True
+
+
 def test_timer_message_reaches_its_session(settings):
     store = serve.store_for(settings)
     store.schedule("standup", "message", {"text": "summarise yesterday"}, at=0, session="timer-standup")

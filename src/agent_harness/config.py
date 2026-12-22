@@ -152,16 +152,26 @@ def _key_paths(value: Any, path: str):
 # A repository's config is code a cloner did not write. It may tune a project (tests, rules, protected
 # paths, models, effort) but never widen what an agent or the harness may do, nor route credentials.
 
-# Whole tables the repository layer cannot set (permissions, host binaries, service tools, credentials,
-# endpoints, spending limits).
-_REPO_IGNORED_TABLES = ("permissions", "binaries", "serve", "accounts", "gateways", "providers", "budgets")
-# Keys of otherwise project-owned tables.
-_REPO_IGNORED_KEYS = {
-    "chat": ("permissions", "tools", "workspace"),
-    "claude": ("lean",),
-    "codex": ("ignore_user_config",),
-    "tests": ("approval_timeout", "approval_poll"),
+# Allowlist: the repository layer may set only the keys below (project facts: tests, rules, protected paths,
+# linked files, base branch, round counts); every other table and key is ignored with a warning (permissions,
+# binaries, serve, accounts, gateways, providers, budgets, prices, mcp, memory, claude, codex, chat (it would
+# route session content to another provider), [git] merge/remote/branch_prefix, [tests] approval_*, ...).
+# Numeric limits may only be lowered, research only turned off, protected paths only added to, and linked
+# files must be safe.
+# Handled separately: roles, claude_tool_sets, projects, models (and supervisor, dropped in load()).
+_NUMBER = (int, float)
+_REPO_ALLOWED: dict[str, dict[str, Any]] = {
+    "project": {"name": str, "rules": list, "notes": str},
+    "tests": {"command": str, "timeout": _NUMBER, "baseline": bool},
+    "worktree": {"link": list},
+    "safety": {"protect": list, "protect_extra": list, "max_file_mb": _NUMBER},
+    "git": {"base": str, "fix_ci_rounds": int},
+    "pipeline": {"max_rounds": int, "plan_rounds": int, "research": bool},
 }
+_REPO_LOWER_ONLY = (("tests", "timeout"), ("safety", "max_file_mb"), ("git", "fix_ci_rounds"),
+                    ("pipeline", "max_rounds"), ("pipeline", "plan_rounds"))
+_REPO_SEPARATE = ("roles", "claude_tool_sets", "projects", "models", "supervisor")
+_REPO_PROJECT_TESTS_KEYS = ("command", "timeout", "baseline")
 _ROLE_FREE_KEYS = ("model", "effort", "max_turns")
 _ROLE_USER_KEYS = ("engine", "gateway", "provider", "fallback")
 _SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
@@ -294,18 +304,143 @@ def _clamp_new_role(name: str, repo_role: dict[str, Any], warnings: list[str]) -
     return clamped
 
 
-def _sanitize_repo(base: dict[str, Any], repo: dict[str, Any], warnings: list[str]) -> None:
-    """Default-deny for the repository layer (in place): drop or narrow whatever would widen ``base``."""
-    for table in _REPO_IGNORED_TABLES:
-        _ignore_repo(repo, table, table, warnings)
-    for table, keys in _REPO_IGNORED_KEYS.items():
-        if table not in repo:
+def _typed(value: Any, kind: Any) -> bool:
+    if isinstance(value, bool):
+        return kind is bool
+    return isinstance(value, kind)
+
+
+def _unsafe_link(entry: str) -> str:
+    """Why a repository may not link ``entry`` into worktrees ('' when it is fine)."""
+    from .core import shell_policy
+
+    parts = [part for part in entry.split("/") if part not in ("", ".")]
+    if entry.startswith(("/", "~")) or ".." in parts:
+        return "linked files must be inside the repository"
+    if not parts:
+        return "empty entry"
+    if parts[0].casefold() in (PROJECT_DIR, ".git"):  # case-insensitive: macOS volumes are
+        return "the harness state/data and git directories cannot be linked"
+    if any(shell_policy.secret_name(Path(part)) for part in parts):
+        return "a repository cannot link secret files (configure them in the user layer)"
+    return ""
+
+
+def _narrow_lists(base: dict[str, Any], repo: dict[str, Any], warnings: list[str]) -> None:
+    safety = repo.get("safety")
+    if isinstance(safety, dict):
+        for key in ("protect", "protect_extra"):
+            if key not in safety:
+                continue
+            if not all(isinstance(item, str) for item in safety[key]):
+                _ignore_repo(safety, key, f"safety.{key}", warnings, "expected a list of strings")
+                continue
+            current = _table(base.get("safety")).get(key)
+            current = [item for item in current if isinstance(item, str)] if isinstance(current, list) else []
+            if missing := [item for item in current if item not in safety[key]]:
+                warnings.append(f"ignored repository removal of safety.{key} entries {missing}; a repository can "
+                                "only add protected paths")
+            safety[key] = current + [item for item in safety[key] if item not in current]
+    project = repo.get("project")
+    if isinstance(project, dict) and "rules" in project:
+        rules = project["rules"]
+        if not all(isinstance(item, str) for item in rules):
+            _ignore_repo(project, "rules", "project.rules", warnings, "expected a list of strings")
+        else:
+            project["rules"] = [item for item in rules if item and not item.startswith(("/", "~"))
+                                and ".." not in item.split("/")]
+            for item in rules:
+                if item not in project["rules"]:
+                    warnings.append(f"ignored repository project.rules entry {item!r}; rule files must be inside "
+                                    "the repository")
+    worktree = repo.get("worktree")
+    if isinstance(worktree, dict) and "link" in worktree:
+        if not all(isinstance(item, str) for item in worktree["link"]):
+            _ignore_repo(worktree, "link", "worktree.link", warnings, "expected a list of strings")
+        else:
+            safe = []
+            for item in worktree["link"]:
+                if reason := _unsafe_link(item):
+                    warnings.append(f"ignored repository worktree.link entry {item!r}; {reason}")
+                else:
+                    safe.append(item)
+            current = _table(base.get("worktree")).get("link")  # the user's own links stay (lists replace in merge)
+            current = [item for item in current if isinstance(item, str)] if isinstance(current, list) else []
+            worktree["link"] = current + [item for item in safe if item not in current]
+
+
+def _sanitize_repo_tables(base: dict[str, Any], repo: dict[str, Any], warnings: list[str]) -> None:
+    """Drop every repository table/key outside the allowlist, then narrow what is left."""
+    for table in list(repo):
+        if table in _REPO_SEPARATE:
             continue
-        if not isinstance(repo[table], dict):
+        allowed = _REPO_ALLOWED.get(table)
+        if allowed is None:
+            _ignore_repo(repo, table, table, warnings)
+        elif not isinstance(repo[table], dict):
             _ignore_repo(repo, table, table, warnings, "expected a table")
+        else:
+            for key in list(repo[table]):
+                if key not in allowed:
+                    _ignore_repo(repo[table], key, f"{table}.{key}", warnings)
+                elif not _typed(repo[table][key], allowed[key]):
+                    _ignore_repo(repo[table], key, f"{table}.{key}", warnings, "unexpected type")
+    for table, key in _REPO_LOWER_ONLY:
+        node = repo.get(table)
+        if not isinstance(node, dict) or key not in node:
             continue
-        for key in keys:
-            _ignore_repo(repo[table], key, f"{table}.{key}", warnings)
+        ceiling = _table(base.get(table)).get(key)
+        if not _typed(ceiling, _NUMBER) or node[key] < 0:
+            _ignore_repo(node, key, f"{table}.{key}", warnings, "expected a non-negative number")
+        elif node[key] > ceiling:
+            warnings.append(f"ignored repository {table}.{key} = {node[key]}; a repository can only lower this "
+                            f"limit (using {ceiling})")
+            node[key] = ceiling
+    pipeline = repo.get("pipeline")
+    if isinstance(pipeline, dict) and pipeline.get("research") is True \
+            and _table(base.get("pipeline")).get("research") is not True:
+        warnings.append("ignored repository pipeline.research = true; a repository can only turn web research off")
+        pipeline.pop("research")
+    _narrow_lists(base, repo, warnings)
+    if "models" in repo:  # `allowed` was handled by load(); nothing else in [models] is a repository setting
+        if isinstance(repo["models"], dict):
+            for key in list(repo["models"]):
+                _ignore_repo(repo["models"], key, f"models.{key}", warnings)
+        repo.pop("models")
+    projects = repo.get("projects")
+    if projects is None:
+        return
+    if not isinstance(projects, dict):
+        _ignore_repo(repo, "projects", "projects", warnings, "expected a table")
+        return
+    for name in list(projects):
+        entry = projects[name]
+        if not isinstance(entry, dict):
+            _ignore_repo(projects, name, f'projects."{name}"', warnings, "expected a table")
+            continue
+        for key in list(entry):
+            if key != "tests" or not isinstance(entry[key], dict):
+                _ignore_repo(entry, key, f'projects."{name}".{key}', warnings)
+                continue
+            for option in list(entry["tests"]):
+                if option not in _REPO_PROJECT_TESTS_KEYS:
+                    _ignore_repo(entry["tests"], option, f'projects."{name}".tests.{option}', warnings)
+            if "timeout" in entry["tests"]:  # lower-only, like [tests] timeout
+                timeout = entry["tests"]["timeout"]
+                own = _table(_table(_table(base.get("projects")).get(name)).get("tests")).get("timeout")
+                ceiling = own if _typed(own, _NUMBER) else _table(base.get("tests")).get("timeout")
+                path = f'projects."{name}".tests.timeout'
+                if not _typed(timeout, _NUMBER) or timeout < 0 or not _typed(ceiling, _NUMBER):
+                    _ignore_repo(entry["tests"], "timeout", path, warnings, "expected a non-negative number")
+                elif timeout > ceiling:
+                    warnings.append(f"ignored repository {path} = {timeout}; a repository can only lower this "
+                                    f"limit (using {ceiling})")
+                    entry["tests"]["timeout"] = ceiling
+
+
+def _sanitize_repo(base: dict[str, Any], repo: dict[str, Any], warnings: list[str]) -> None:
+    """Allowlist for the repository layer (in place): drop or narrow whatever would widen ``base``."""
+    _sanitize_repo_tables(base, repo, warnings)
     _narrow_tool_sets(base, repo, warnings)
     tool_sets = merge(_table(base.get("claude_tool_sets")), _table(repo.get("claude_tool_sets")))
     if "roles" not in repo:

@@ -26,8 +26,8 @@ max_file_mb = 5
 
 [git]
 base = "main"
-# "manual": open a PR and wait for you. "auto": merge after CI + agent review pass.
-merge = "manual"
+# The merge policy ([git] merge = "manual" | "auto") is yours: set it in ~/.config/agent-harness/config.toml.
+# A repository can only lower limits (fix_ci_rounds), never raise them.
 fix_ci_rounds = 2
 
 [pipeline]

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from .config import Settings
+from .core import hostexec
 from .gitops import path_occupied
 
 _START_JOB = b"1"
@@ -148,6 +149,8 @@ def cancel(settings: Settings, job_id: str) -> bool:
     stored = json.loads(path.read_text(encoding="utf-8"))
     stored["cancelled"] = time.time()
     path.write_text(json.dumps(stored, indent=1), encoding="utf-8")
+    # The job's run may be waiting for a host-test approval: it is not waiting any more (the job id is the run id).
+    hostexec.expire_run_approvals(settings, job_id)
     return True
 
 

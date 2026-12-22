@@ -25,10 +25,13 @@ def isolated_home(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def host_tests_opt_in(request, monkeypatch):
-    """Stands in for the user-layer ``[projects."<id>".tests] unsandboxed = true`` opt-in, so tests that run a
-    real test command need no approval. Tests of the gate itself carry the ``host_gate`` marker."""
+    """Stands in for the user-layer ``[projects."<id>".tests] unsandboxed = true`` opt-in, honoured as in a
+    foreground ``ah do`` run, so tests that run a real test command need no approval. Real runs honour the opt-in
+    only in that context; tests of the gate itself (the ``host_gate`` marker) use the real rules and cover every
+    other surface with the opt-in set."""
     if request.node.get_closest_marker("host_gate") is None:
         monkeypatch.setattr(hostexec, "opt_in", lambda settings: True)
+        monkeypatch.setattr(hostexec, "foreground", lambda: True)
 
 
 @pytest.fixture

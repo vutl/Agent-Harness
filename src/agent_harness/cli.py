@@ -215,9 +215,11 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         line(config.exists(), f"project config: {config if config.exists() else 'missing (ah init)'}")
         tests = settings.section("tests").get("command")
         line(bool(tests), f"tests: {tests or 'not set'}")
-        mode = ("user opt-in (the test command runs unsandboxed without asking)" if hostexec.opt_in(settings)
-                else "blocked by default; `ah do` asks for approval per run (ah approve <id> from a terminal); "
-                     "orchestrate, serve and background jobs stay blocked")
+        mode = ("user opt-in (a foreground `ah do` runs the test command unsandboxed without asking; "
+                "orchestrate and serve stay blocked, and an MCP job still asks for approval)"
+                if hostexec.opt_in(settings)
+                else "blocked by default; `ah do` (also as an MCP job) asks for approval per run "
+                     "(ah approve <id> from a terminal); orchestrate and serve stay blocked")
         line(None, f"host tests [{hostexec.project_id(settings)}]: {mode}")
         line(None, "warning: worktrees and command allowlists are not a sandbox; S3 is the real fix")
         rules = [n for n in settings.section("project").get("rules") or [] if (settings.root / n).is_file()]
@@ -359,7 +361,8 @@ def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
             return True
         if not sys.stdin.isatty():
             return False
-        answer = input(f"  allow {call.name}: {subject[:200]}? [y/N/a=always this] ").strip().lower()
+        shown = hostexec.printable(subject)[:200]  # no ANSI escapes or control characters in the prompt
+        answer = input(f"  allow {call.name}: {shown}? [y/N/a=always this] ").strip().lower()
         if answer == "a":
             rules[f"{call.name}({subject})"] = "allow"
         return answer in ("y", "yes", "a")
@@ -370,7 +373,7 @@ def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
         elif kind == "tool_call":
             call = event[0]
             detail = call.arguments.get("command") or call.arguments.get("path") or call.arguments.get("pattern") or ""
-            print(f"  → {call.name} {str(detail)[:160]}", flush=True)
+            print(f"  → {call.name} {hostexec.printable(detail)[:160]}", flush=True)
         elif kind == "tool_result" and event[2]:
             print(f"  ✗ {str(event[1]).splitlines()[0][:200] if event[1] else 'failed'}", flush=True)
 
@@ -596,7 +599,8 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
         call, verdict = review_with_retry(
             lambda text: run_role(settings, "reviewer", text, cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir,
                                   wait_for_quota=False),
-            prompt("pr_review", settings, title=f"working tree vs {base}", body="", diff=diff[:150_000]))
+            prompt("pr_review", settings, title=f"working tree vs {base}", body="", diff=diff[:150_000]),
+            on_invalid=lambda text: run.save("review.invalid.txt", text))
         run.save("review.raw.txt", call.text)
     from .pipeline import approved
     from .ship import format_review
@@ -765,14 +769,14 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
             sys.exit(f"approval {args.id} runs the repository's test command on this machine unsandboxed; "
                      "approve it yourself from an interactive terminal (`ah approve` needs a tty), "
                      "not from a script, an agent or MCP")
-        print(approval["detail"].get("summary") or approval["title"])
+        print(hostexec.printable(approval["detail"].get("summary") or approval["title"], multiline=True))
         if hostexec.read_tty_line(f"Type 'approve {args.id}' to allow it: ") != f"approve {args.id}":
             sys.exit("not approved: the confirmation did not match")
         human = True
     if not store.decide(args.id, approve, args.note or "", human=human):
         sys.exit(f"approval {args.id} was already answered ({approval['status']})")
     waiting = "ah do continues" if approval["action"] == hostexec.ACTION else "ah serve continues"
-    print(f"{'approved' if approve else 'denied'}: {approval['title']} ({waiting})")
+    print(f"{'approved' if approve else 'denied'}: {hostexec.printable(approval['title'])} ({waiting})")
     return 0
 
 
@@ -784,8 +788,8 @@ def cmd_notifications(args: argparse.Namespace, settings: Settings) -> int:
     if pending:
         print("Waiting for you:")
         for approval in pending:
-            print(f"  [{approval['id']}] {approval['title']} ({_ago(approval['created'])})")
-            summary = approval["detail"].get("summary", "")
+            print(f"  [{approval['id']}] {hostexec.printable(approval['title'])} ({_ago(approval['created'])})")
+            summary = hostexec.printable(approval["detail"].get("summary", ""), multiline=True)
             for line in summary.strip().splitlines()[:8]:
                 print(f"      {line}")
             print(f"      ah approve {approval['id']}   ·   ah deny {approval['id']}")

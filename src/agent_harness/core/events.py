@@ -342,3 +342,10 @@ class EventStore:
             cursor = db.execute("UPDATE approvals SET status='expired', decided=? WHERE id=? AND status='pending'",
                                 (self.clock(), approval))
         return cursor.rowcount > 0
+
+    def expire(self, session: str, action: str) -> int:
+        """Withdraw every pending approval of ``action`` asked in ``session`` (its run ended). Returns how many."""
+        with self._db() as db:
+            cursor = db.execute("UPDATE approvals SET status='expired', decided=? "
+                                "WHERE session=? AND action=? AND status='pending'", (self.clock(), session, action))
+        return cursor.rowcount

@@ -136,7 +136,8 @@ def review_pr(settings: Settings, pr: str, *, cwd: Path, log_dir: Path, post: bo
     call, verdict = review_with_retry(
         lambda text: run_role(settings, "reviewer", text, cwd=cwd, schema=VERDICT_SCHEMA, log_dir=log_dir,
                               wait_for_quota=False),
-        prompt("pr_review", settings, title=info.get("title", ""), body=info.get("body") or "", diff=diff))
+        prompt("pr_review", settings, title=info.get("title", ""), body=info.get("body") or "", diff=diff),
+        on_invalid=lambda text: (log_dir / "pr_review.invalid.txt").write_text(text, encoding="utf-8"))
     (log_dir / "pr_review.raw.txt").write_text(call.text, encoding="utf-8")
     if post:
         body = format_review(verdict)
