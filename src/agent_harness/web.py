@@ -17,7 +17,7 @@ API (JSON):
     POST /api/sessions                    {text, session?}      a message (new session when absent)
     POST /api/sessions/<id>/ship          {title?}              ship the session as a PR (asks approval)
     GET  /api/approvals/<id>/diff         the diff an approval would push
-    POST /api/approvals/<id>              {approve, note?}      answer an approval
+    POST /api/approvals/<id>              {approve, note?, confirm?}  answer an approval (host tests: confirm = id)
     GET  /api/setup                       providers (key set or not) and the chat model
     POST /api/setup                       {provider, api_key, model?}  store a key, set the chat model
 """
@@ -36,6 +36,7 @@ from typing import Any
 
 from . import config as config_module
 from . import gitops
+from .core import hostexec
 from .core.providers import resolve_key
 from .core.session import to_json
 
@@ -112,7 +113,8 @@ class WebApp:
                              "waiting": None, "branch": None, "busy": True})
         sessions.sort(key=lambda s: s["updated"], reverse=True)
         approvals = [{k: a[k] for k in ("id", "session", "action", "title", "created")} |
-                     {"summary": (a.get("detail") or {}).get("summary", "")} for a in store.approvals()]
+                     {"summary": (a.get("detail") or {}).get("summary", ""),
+                      "command": (a.get("detail") or {}).get("command", "")} for a in store.approvals()]
         return {"repo": str(self.service.root), "project": self.service.settings.project_name,
                 "sessions": sessions[:100], "approvals": approvals,
                 "notifications": store.notifications(limit=30), "usage": self.usage(), "setup": self.setup()}
@@ -185,7 +187,16 @@ class WebApp:
     def decide(self, approval_id: str, body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(body.get("approve"), bool):
             raise ApiError(HTTPStatus.BAD_REQUEST, "approve must be true or false")
-        if not self.service.store.decide(approval_id, body["approve"], str(body.get("note") or "")[:500]):
+        row = self.service.store.approval(approval_id)
+        human = False
+        if body["approve"] and row is not None and row["action"] == hostexec.ACTION:
+            # Running the repository's test command on the host: the page must have shown the command and the
+            # person typed this approval's id.
+            if body.get("confirm") != approval_id:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "approving host tests needs confirm = the approval id")
+            human = True
+        if not self.service.store.decide(approval_id, body["approve"], str(body.get("note") or "")[:500],
+                                         human=human):
             raise ApiError(HTTPStatus.CONFLICT, "already answered or unknown")
         self.service.wake.set()
         return {"ok": True}

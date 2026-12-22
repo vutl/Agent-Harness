@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_harness import config, gitops
+from agent_harness.core import hostexec
 
 
 def git(cwd, *args):
@@ -20,6 +21,14 @@ def isolated_home(tmp_path, monkeypatch):
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         monkeypatch.delenv(key, raising=False)
     return home
+
+
+@pytest.fixture(autouse=True)
+def host_tests_opt_in(request, monkeypatch):
+    """Stands in for the user-layer ``[projects."<id>".tests] unsandboxed = true`` opt-in, so tests that run a
+    real test command need no approval. Tests of the gate itself carry the ``host_gate`` marker."""
+    if request.node.get_closest_marker("host_gate") is None:
+        monkeypatch.setattr(hostexec, "opt_in", lambda settings: True)
 
 
 @pytest.fixture

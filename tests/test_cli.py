@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from agent_harness import cli, config
 
 
@@ -27,6 +29,36 @@ def test_doctor_warns_about_ignored_governance(repo, monkeypatch, capsys):
     for key in ("models.allowed", "supervisor", 'projects."example".tests.unsandboxed',
                 'projects."example".tests.network'):
         assert f"warning: ignored repository {key}" in out
+
+
+@pytest.mark.host_gate
+def test_doctor_shows_host_test_policy(repo, isolated_home, monkeypatch, capsys):
+    import shutil
+    from pathlib import Path
+
+    (repo / "AGENTS.md").write_text("rules")
+    (repo / ".agent-harness").mkdir()
+    (repo / ".agent-harness/config.toml").write_text(
+        '[tests]\ncommand = "true"\n[permissions]\nbash = "allow"\n[binaries]\ncodex = "/tmp/x"\n'
+        '[chat]\ntools = "assistant"\n[roles.executor]\nsandbox = "danger-full-access"\n')
+    monkeypatch.setattr(cli, "_used_providers", lambda settings: set())
+    monkeypatch.setattr(cli, "binary", lambda *args: "/bin/tool")
+    monkeypatch.setattr(cli, "_version", lambda path: "1.0")
+    monkeypatch.setattr(cli, "accounts", lambda settings: [{"name": "example"}])
+    monkeypatch.setattr(cli, "gh_ready", lambda root: (True, "ready"))
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(Path, "home", lambda: repo)
+    cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert f"host tests [{repo.resolve()}]: blocked by default" in out
+    assert "worktrees and command allowlists are not a sandbox; S3 is the real fix" in out
+    for key in ("permissions.bash", "binaries.codex", "chat.tools", "roles.executor.sandbox"):
+        assert out.count(f"warning: ignored repository {key};") == 1  # listed once, not per call
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "config.toml").write_text(
+        f"[projects.{json.dumps(str(repo.resolve()))}.tests]\nunsandboxed = true\n")
+    cli.main(["doctor"])
+    assert "user opt-in" in capsys.readouterr().out
 
 
 def test_init_writes_config_gitignore_agents_and_ci(repo, capsys):

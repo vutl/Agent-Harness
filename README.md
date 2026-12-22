@@ -305,6 +305,55 @@ Merging is `manual` by default: the harness opens the PR and stops. Set
 `[git] merge = "auto"` per project to merge after CI passes and the agent review
 has no blocking issues.
 
+### Host tests need your approval
+
+`[tests] command` comes from the repository, and the harness runs it on your machine with your
+privileges, in a worktree and with secret-looking variables (`*KEY*`, `*TOKEN*`, ...) removed from
+its environment, but **not in a sandbox**. So it only runs when you allow it:
+
+- **Per run (`ah do`).** Before any model call, `ah do` prints `host tests need approval: ah approve <id>`
+  and waits (`[tests] approval_timeout`, default 1800 s). `ah approve <id>` needs an interactive terminal:
+  it shows the repository, project id, run, base commit and the exact command, and you type
+  `approve <id>`. Scripts, agents and MCP cannot approve (`ah deny <id>` works anywhere). The approval is
+  bound to that run, base commit and command. On denial or timeout the run ends `blocked` with zero model
+  calls. The report says `host tests ran unsandboxed, approved for this run (approval <id>)`. The web page
+  asks for the id too.
+- **Always, for a project (user config only).** `[projects."<absolute path of the checkout>".tests]
+  unsandboxed = true`. A repository cannot set it.
+- **Everything else stays blocked.** `ah orchestrate`, goal resume, `ah serve` jobs (CI fixes, shipping),
+  threads and MCP background jobs never hold an approval: their test outcome is `blocked`, never
+  `passed` (coding nodes end `env_blocked` with no model call) until you opt in or run a sandbox.
+  A job started through MCP (`harness_do`) waits for your `ah approve`, and holds the single job slot
+  meanwhile.
+
+This is a stop-gap. Worktrees, allowlists and a typed confirmation are not a sandbox, and an agent that
+runs as you could still edit the approval store. The real fix is running tests in a sandbox (S3).
+Codex workers are also no longer given write access to the repository's common `.git` directory
+(`--add-dir`), which let a worker redirect the harness's own git calls.
+
+### What a repository's config can change
+
+A repository's `.agent-harness/config.toml` is code someone else wrote. It may tune the project, never widen
+what agents or the harness may do. Everything below is dropped with a warning (`ah do` and `ah doctor`
+print them): configure it in your user config.
+
+| Repository layer | Rule |
+|---|---|
+| `[permissions]`, `[binaries]`, `[serve]`, `[accounts]`, `[gateways]`, `[providers]`, `[budgets]` | ignored |
+| `[chat] permissions, tools, workspace`; `[claude] lean`; `[codex] ignore_user_config` | ignored |
+| `[tests] approval_timeout, approval_poll`; `[projects."<id>".tests] unsandboxed, network`; `[supervisor]` | ignored |
+| `[claude_tool_sets]` | only removing entries from your sets; new sets and added entries are dropped |
+| `roles.<existing>`: `model`, `effort`, `max_turns` | accepted |
+| `roles.<existing>`: `sandbox`, `tools`, `web`, `mcp`, `tool_set`, `permission_mode`, `permissions` | only stricter than your role (`permission_mode`: your value or `plan`; `mcp`: a subset; `permissions`: stricter values or new `deny` rules) |
+| `roles.<existing>`: `engine`, `gateway`, `provider`, `fallback`, anything else | ignored |
+| `roles.<new>` | only `engine = "codex"` or `"claude"`, forced to `read-only` / `plan` / `read`; `model`, `effort`, `max_turns` |
+
+Migration: if a project relied on one of these, move the setting to your user config. A project that needs
+MCP servers for a role must configure them in the user layer.
+Not yet covered, recommended for a follow-up: a repository can still replace `[safety] protect`, point
+`[worktree] link` at absolute or `..` paths, set `[memory]` options and `[git] merge = "auto"`; review a
+repository's config before running `ah do` on it.
+
 ## Token cost
 
 Agent sessions re-send their context every turn, so the harness keeps it small:
@@ -351,8 +400,10 @@ repository list narrows it by intersection. An empty intersection blocks all mod
 The user config owns `[supervisor]`, including `approve_plan = "always"`,
 `interactive_reserve = 0.3`, `[supervisor.fallback] read = "route", code = "route"`
 (or `"park"` to opt in to parking), and future goal caps.
-It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`.
-These supervisor and test sandbox policies are stored for later slices.
+It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`, where `<id>`
+is the absolute path of the main checkout (`ah doctor` prints it). `unsandboxed = true` is the opt-in
+that lets the project's test command run on this machine without asking (see Safety). The supervisor
+and `network` policies are stored for later slices.
 
 ## Development
 

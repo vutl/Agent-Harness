@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     action TEXT NOT NULL,
     title TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'pending',      -- pending, approved, denied
+    status TEXT NOT NULL DEFAULT 'pending',      -- pending, approved, denied, expired
     created REAL NOT NULL,
     decided REAL
 );
@@ -314,12 +314,15 @@ class EventStore:
                               " ORDER BY created DESC LIMIT 50", ((status,) if status else ())).fetchall()
         return [dict(row) | {"detail": json.loads(row["detail"])} for row in rows]
 
-    def decide(self, approval: str, approved: bool, note: str = "") -> bool:
-        """Answer once; the answer becomes an inbox event for the waiting session."""
+    def decide(self, approval: str, approved: bool, note: str = "", *, human: bool = False) -> bool:
+        """Answer once; the answer becomes an inbox event for the waiting session.
+
+        A ``host_tests`` approval (running a repository's test command on the host) can only be approved
+        with ``human=True``, which only the interactive ``ah approve`` and the confirmed web action pass."""
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM approvals WHERE id=? AND status='pending'", (approval,)).fetchone()
-            if row is None:
+            if row is None or (approved and row["action"] == "host_tests" and not human):
                 db.execute("COMMIT")
                 return False
             db.execute("UPDATE approvals SET status=?, decided=? WHERE id=?",
@@ -332,3 +335,10 @@ class EventStore:
                        ("approval", row["session"], f"approval:{approval}", json.dumps(payload), now, now))
             db.execute("COMMIT")
         return True
+
+    def cancel(self, approval: str) -> bool:
+        """Withdraw a pending approval (the asker gave up). It becomes ``expired``, never ``approved``."""
+        with self._db() as db:
+            cursor = db.execute("UPDATE approvals SET status='expired', decided=? WHERE id=? AND status='pending'",
+                                (self.clock(), approval))
+        return cursor.rowcount > 0

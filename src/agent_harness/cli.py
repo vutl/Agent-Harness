@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from typing import Any
 
 from . import __version__, gitops
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
-from .core import usage
+from .core import hostexec, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
 from .core.providers import Message, ProviderError, ToolCall, resolve_key
 from .core.tools import Context, tool_set
@@ -214,6 +215,11 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         line(config.exists(), f"project config: {config if config.exists() else 'missing (ah init)'}")
         tests = settings.section("tests").get("command")
         line(bool(tests), f"tests: {tests or 'not set'}")
+        mode = ("user opt-in (the test command runs unsandboxed without asking)" if hostexec.opt_in(settings)
+                else "blocked by default; `ah do` asks for approval per run (ah approve <id> from a terminal); "
+                     "orchestrate, serve and background jobs stay blocked")
+        line(None, f"host tests [{hostexec.project_id(settings)}]: {mode}")
+        line(None, "warning: worktrees and command allowlists are not a sandbox; S3 is the real fix")
         rules = [n for n in settings.section("project").get("rules") or [] if (settings.root / n).is_file()]
         line(bool(rules), f"rule files: {', '.join(rules) or 'none (write AGENTS.md)'}")
         line(None, f"remote: {'yes' if gitops.has_remote(settings) else 'none (local merges only)'}; "
@@ -435,10 +441,14 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
     if not task:
         sys.exit("ah do: give --task FILE or a task text")
     plan = args.plan.read_text(encoding="utf-8") if args.plan else None
+    for warning in settings.warnings:  # once, here: the repository config tried to widen something
+        print(f"warning: {warning}", file=sys.stderr)
     run, status = pipeline(settings, task, plan_text=plan, run_id=args.run_id, planner=args.planner,
                            executor=args.executor, max_rounds=args.max_rounds, with_research=args.research,
                            tests_override=args.tests)
     print(f"run {run.id}: {status}; report {run.dir / 'report.md'}")
+    if status == "blocked":
+        print(f"host tests: {hostexec.POLICY_LINE}")
     if status == "ready" and args.ship:
         return cmd_ship(argparse.Namespace(run=run.id, executor=args.executor, merge=None), settings)
     return 0 if status == "ready" else 1
@@ -579,15 +589,15 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
             print(f"ah review: {exc}", file=sys.stderr)
             return 1
     else:
-        from .pipeline import VERDICT_SCHEMA, parse_verdict, prompt
+        from .pipeline import VERDICT_SCHEMA, prompt, review_with_retry
 
         base = args.base or settings.section("git").get("base", "main")
         diff = gitops.git("diff", f"{base}...HEAD", cwd=root) + "\n" + gitops.git("diff", "HEAD", cwd=root)
-        call = run_role(settings, "reviewer", prompt(
-            "pr_review", settings, title=f"working tree vs {base}", body="", diff=diff[:150_000]),
-            cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False)
+        call, verdict = review_with_retry(
+            lambda text: run_role(settings, "reviewer", text, cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir,
+                                  wait_for_quota=False),
+            prompt("pr_review", settings, title=f"working tree vs {base}", body="", diff=diff[:150_000]))
         run.save("review.raw.txt", call.text)
-        verdict = parse_verdict(call.text, ok=call.ok)
     from .pipeline import approved
     from .ship import format_review
 
@@ -747,9 +757,22 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
     approval = store.approval(args.id)
     if approval is None:
         sys.exit(f"no approval {args.id!r}; pending: " + (", ".join(a["id"] for a in store.approvals()) or "none"))
-    if not store.decide(args.id, args.func_name == "approve", args.note or ""):
+    approve = args.func_name == "approve"
+    human = False
+    if approve and approval["action"] == hostexec.ACTION:
+        # Running the repository's test command on the host: only a person at a terminal can allow it.
+        if os.environ.get("AGENT_HARNESS_SURFACE") == "mcp" or not hostexec.tty_available():
+            sys.exit(f"approval {args.id} runs the repository's test command on this machine unsandboxed; "
+                     "approve it yourself from an interactive terminal (`ah approve` needs a tty), "
+                     "not from a script, an agent or MCP")
+        print(approval["detail"].get("summary") or approval["title"])
+        if hostexec.read_tty_line(f"Type 'approve {args.id}' to allow it: ") != f"approve {args.id}":
+            sys.exit("not approved: the confirmation did not match")
+        human = True
+    if not store.decide(args.id, approve, args.note or "", human=human):
         sys.exit(f"approval {args.id} was already answered ({approval['status']})")
-    print(f"{'approved' if args.func_name == 'approve' else 'denied'}: {approval['title']} (ah serve continues)")
+    waiting = "ah do continues" if approval["action"] == hostexec.ACTION else "ah serve continues"
+    print(f"{'approved' if approve else 'denied'}: {approval['title']} ({waiting})")
     return 0
 
 

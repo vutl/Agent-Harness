@@ -24,6 +24,7 @@ packages = ["src/agent_harness"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = ["host_gate: exercises the host-test gate itself (no user-layer opt-in is assumed)"]
 
 [tool.ruff]
 line-length = 120

@@ -48,7 +48,10 @@ TOOLS: list[dict[str, Any]] = [
                      "required": ["run_id"]}},
     {"name": "harness_do",
      "description": "Start a multi-model change in the background: plan, plan review, execute in a git worktree, "
-                    "tests, code review and fix rounds. It costs many model calls. Returns a run id at once.",
+                    "tests, code review and fix rounds. It costs many model calls. Returns a run id at once. "
+                    "When the project has a test command, the run first waits (up to 30 minutes, holding the "
+                    "job slot) for the user to approve running it on their machine with `ah approve <id>` from "
+                    "a terminal; you cannot approve it, and without approval it ends blocked with no model call.",
      "inputSchema": {"type": "object", "properties": {
          "repo": _REPO,
          "task": {"type": "string", "description": "the task, written like a ticket: goal, behaviour, constraints, "

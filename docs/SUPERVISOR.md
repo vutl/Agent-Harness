@@ -624,7 +624,12 @@ registry.
 
 **Tests outside the sandbox.** Refused by default. A project opts in only in the user layer,
 keyed per project (`[projects."<id>".tests] unsandboxed = true` or `network = true`); a repo layer
-cannot opt in. Without a sandbox and without the opt-in, the outcome is `blocked`.
+cannot opt in. Without a sandbox and without the opt-in, the outcome is `blocked`. The gate is
+enforced in `pipeline._run_test_command` (`core/hostexec.py`) for every caller: the baseline, node tests,
+integration and `final_verify`. `execute` checks it before the baseline, so a coding node ends
+`env_blocked` with no model call. The per-run approval that `ah do` can ask for is never available to
+the supervisor, goal resume or `ah serve`. The user-layer key is the absolute path of the main checkout
+(`ah doctor` prints it). This is a stop-gap and not a sandbox; S3 is the fix.
 
 **Long term: a controlled test runner.** Some test suites need `npm install`, a local HTTP server,
 Chromium, a database or network. The sandbox profile cannot express these safely. A later slice
@@ -987,7 +992,8 @@ Deviations from the design above:
   `./data/` is `data`) and every entry of the user-layer list `[supervisor] keep_ignored` (default
   `[".venv", "node_modules"]`; a repository value is ignored with a warning). `clean` does not follow
   symlinks, so link targets are never touched. Residual risk: a kept directory can still be poisoned by
-  the tests until they run sandboxed (S3).
+  the tests until they run sandboxed (S3). Tests themselves are `blocked` without the user-layer opt-in
+  (see "Tests outside the sandbox").
 - **History that cannot be checked.** Raw diff and log calls pass `--ignore-submodules=none`, git runs
   with `GIT_NO_REPLACE_OBJECTS=1`, and a node is `needs_human` (`history_unverifiable:<node>`) when the
   repository is shallow or has `info/grafts`.

@@ -780,10 +780,10 @@ def test_execute_write_git_false_omits_dot_git(settings, monkeypatch):
     assert calls[0][1]["add_dirs"] == []
 
 
-def test_pipeline_still_passes_dot_git(settings, monkeypatch):
+def test_pipeline_passes_no_dot_git(settings, monkeypatch):
     calls = exec_roles(monkeypatch)
     run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="with-git", max_rounds=0)
-    assert status == "ready" and calls[0][1]["add_dirs"] == [settings.root / ".git"]
+    assert status == "ready" and calls[0][1]["add_dirs"] == []
     assert all("max_tokens" not in kwargs for _role, kwargs in calls)  # existing fakes never see the new kwarg
 
 
@@ -869,3 +869,59 @@ def test_execute_records_call_counts_in_the_run_meta_after_every_model_call(sett
     recorded = meta(run)
     assert (recorded["executor_calls"], recorded["reviewer_calls"], recorded["tokens_used"],
             recorded["unmeasured_calls"]) == (1, 0, 10 + 5 + 2, 0)
+
+
+APPROVE_JSON = json.dumps({"verdict": "approve", "issues": []})
+
+
+def review_replies(monkeypatch, role_name, replies):
+    """Fake roles whose ``role_name`` answers ``replies`` in order (then the last one again)."""
+    calls, prompts = [], []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append(role)
+        if role == role_name:
+            prompts.append(prompt)
+            text = replies[min(len([c for c in calls if c == role_name]) - 1, len(replies) - 1)]
+        elif role == "executor":
+            (cwd / "f.py").write_text("x = 1\n")
+            text = "done"
+        else:
+            text = "# Plan\nadd f.py" if role == "planner" else APPROVE_JSON
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    return calls, prompts
+
+
+def test_plan_review_with_invalid_json_is_retried_once_with_the_parse_error(settings, monkeypatch):
+    calls, prompts = review_replies(monkeypatch, "plan_review", ["not json at all", APPROVE_JSON])
+    run = pipeline.Run.new(settings, "plan-retry")
+    plan = pipeline.make_plan(settings, "task", run=run, planner="planner", max_rounds=1)
+    assert plan is not None and calls.count("plan_review") == 2
+    assert "not valid verdict JSON" in prompts[1] and "not valid verdict JSON" not in prompts[0]
+    assert json.loads((run.dir / "plan_review.r1.json").read_text())["verdict"] == "approve"
+
+
+def test_plan_review_invalid_twice_is_blocking(settings, monkeypatch):
+    calls, _prompts = review_replies(monkeypatch, "plan_review", ["nope"])
+    run = pipeline.Run.new(settings, "plan-invalid")
+    assert pipeline.make_plan(settings, "task", run=run, planner="planner", max_rounds=1) is None
+    assert calls.count("plan_review") == 2 * int(settings.section("pipeline").get("plan_rounds", 2))
+    assert "invalid review" in (run.dir / "plan_review.r1.json").read_text()
+
+
+def test_code_review_with_invalid_json_is_retried_once_and_counted(settings, monkeypatch):
+    calls, prompts = review_replies(monkeypatch, "reviewer", ["{broken", APPROVE_JSON])
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "review-retry"), task="t", plan="p",
+                               executor="executor", max_rounds=1)
+    assert outcome.status == "ready" and calls.count("reviewer") == 2 and outcome.reviewer_calls == 2
+    assert "not valid verdict JSON" in prompts[1]
+
+
+def test_code_review_invalid_twice_is_blocking(settings, monkeypatch):
+    calls, _prompts = review_replies(monkeypatch, "reviewer", ["{broken"])
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "review-invalid"), task="t", plan="p",
+                               executor="executor", max_rounds=0)
+    assert outcome.status == "changes" and calls.count("reviewer") == 2
+    assert any("invalid review" in issue["problem"] for issue in outcome.open_issues)

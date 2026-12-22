@@ -103,20 +103,31 @@ function renderApprovals(approvals) {
   if (!approvals.length) { box.replaceChildren(el("div", { class: "empty", text: "Nothing is waiting for you." })); return; }
   box.replaceChildren(...approvals.map((approval) => {
     const note = el("input", { type: "text", placeholder: "note (optional)" });
+    const hostTests = approval.action === "host_tests";
     const answer = async (approve) => {
       try {
-        await api("approvals/" + approval.id, { approve, note: note.value });
+        const body = { approve, note: note.value };
+        if (approve && hostTests) {
+          // Runs the repository's test command on this machine, unsandboxed: show the command, ask to confirm.
+          const text = `Run this command on your machine with no sandbox?\n\n${approval.command || approval.summary}\n\n` +
+            `Type the approval id (${approval.id}) to confirm.`;
+          const typed = window.prompt(text, "");
+          if (typed !== approval.id) { toast("Not approved: the id did not match."); return; }
+          body.confirm = typed;
+        }
+        await api("approvals/" + approval.id, body);
         toast(approve ? "Approved; the service continues." : "Declined.");
         refresh();
       } catch (error) { toast(error.message); }
     };
-    const kind = { ship: "Open a pull request", push: "Push a CI fix", tool: "Run a tool" }[approval.action] || approval.action;
+    const kind = { ship: "Open a pull request", push: "Push a CI fix", tool: "Run a tool",
+                   host_tests: "Run the tests on this machine" }[approval.action] || approval.action;
     return el("article", { class: "card" },
       el("h2", { text: approval.title }),
       el("div", { class: "meta", text: `${kind} · ${approval.session} · ${ago(approval.created)}` }),
       approval.summary ? el("pre", { text: approval.summary }) : null,
       el("div", { class: "row" },
-        approval.action !== "tool" ? el("button", { type: "button", text: "View diff", onclick: () => showApprovalDiff(approval) }) : null,
+        approval.action !== "tool" && !hostTests ? el("button", { type: "button", text: "View diff", onclick: () => showApprovalDiff(approval) }) : null,
         note,
         el("button", { type: "button", class: "danger", text: "Decline", onclick: () => answer(false) }),
         el("button", { type: "button", class: "primary", text: "Approve", onclick: () => answer(true) })));

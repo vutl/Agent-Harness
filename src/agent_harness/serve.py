@@ -191,11 +191,11 @@ class Service:
 
         role = self.config.get("fixer", "executor")
         result = run_role(self.settings, role, task, cwd=worktree, log_dir=self.settings.state_dir / "serve-logs",
-                          add_dirs=[self.root / ".git"], timeout=5400, wait_for_quota=False)
+                          add_dirs=[], timeout=5400, wait_for_quota=False)
         return result.text
 
     def on_ci_failed(self, events: list[Event]) -> str:
-        from .pipeline import Run, format_tests, prompt, run_tests, stage_and_commit, test_state, tests_command
+        from .pipeline import Run, format_tests, prompt, run_tests, stage_and_commit, tests_command, tests_state_of
 
         data = events[-1].payload
         pr, head, sha = data["pr"], data["head"], data["sha"]
@@ -213,8 +213,11 @@ class Service:
                       tests=tests_command(self.settings) or "no test command configured")
         summary = self.fixer(worktree, task)
         run.save("fix.md", summary)
-        passed, tests = run_tests(self.settings, worktree, run.dir / "tests.log")
-        tests_status = test_state(self.settings, passed)
+        # The service never holds a host-test grant (only `ah do` does): without the user-layer opt-in the
+        # tests are blocked and this reports `tests: blocked`.
+        result = run_tests(self.settings, worktree, run.dir / "tests.log")
+        passed, tests = result
+        tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
         stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
@@ -371,7 +374,7 @@ class Service:
 
     def on_ship(self, events: list[Event]) -> str:
         """Commit a chat session's changes and ask one approval to push them and open a PR."""
-        from .pipeline import Run, format_tests, run_tests, stage_and_commit, test_state
+        from .pipeline import Run, format_tests, run_tests, stage_and_commit, tests_state_of
 
         session = events[-1].session or ""
         title = str(events[-1].payload.get("title") or "").strip()
@@ -392,8 +395,9 @@ class Service:
         if problems:
             self.tell("outcome", f"{session}: not offered for shipping", "\n".join(problems), session=session)
             return "unsafe"
-        passed, tests = run_tests(self.settings, worktree, run.dir / "tests.log")
-        tests_status = test_state(self.settings, passed)
+        result = run_tests(self.settings, worktree, run.dir / "tests.log")  # blocked here without the opt-in
+        passed, tests = result
+        tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
         stat = self._git("diff", "--stat", f"{state['base']}..HEAD", cwd=worktree)

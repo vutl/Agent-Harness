@@ -15,7 +15,16 @@ from urllib.parse import urlsplit
 from . import gitops
 from .config import Settings
 from .engines import run_role
-from .pipeline import VERDICT_SCHEMA, Run, approved, blocking, parse_verdict, prompt, stage_and_commit, tests_command
+from .pipeline import (
+    VERDICT_SCHEMA,
+    Run,
+    approved,
+    blocking,
+    prompt,
+    review_with_retry,
+    stage_and_commit,
+    tests_command,
+)
 
 
 class ShipError(RuntimeError):
@@ -124,12 +133,11 @@ def review_pr(settings: Settings, pr: str, *, cwd: Path, log_dir: Path, post: bo
     diff = gh("pr", "diff", pr, cwd=cwd).stdout
     if len(diff) > 150_000:
         diff = diff[:150_000] + "\n… (diff truncated; inspect the rest with git)"
-    call = run_role(
-        settings, "reviewer", prompt("pr_review", settings, title=info.get("title", ""), body=info.get("body") or "",
-                                     diff=diff),
-        cwd=cwd, schema=VERDICT_SCHEMA, log_dir=log_dir, wait_for_quota=False)
+    call, verdict = review_with_retry(
+        lambda text: run_role(settings, "reviewer", text, cwd=cwd, schema=VERDICT_SCHEMA, log_dir=log_dir,
+                              wait_for_quota=False),
+        prompt("pr_review", settings, title=info.get("title", ""), body=info.get("body") or "", diff=diff))
     (log_dir / "pr_review.raw.txt").write_text(call.text, encoding="utf-8")
-    verdict = parse_verdict(call.text, ok=call.ok)
     if post:
         body = format_review(verdict)
         body_file = log_dir / "pr_review.md"
@@ -175,7 +183,7 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
         result = run_role(settings, executor, prompt(
             "fix_ci", settings, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),
             tests=tests_command(settings) or "no test command configured"),
-            cwd=worktree, log_dir=run.dir, add_dirs=[settings.root / ".git"], timeout=5400, wait_for_quota=False)
+            cwd=worktree, log_dir=run.dir, add_dirs=[], timeout=5400, wait_for_quota=False)
         run.save(f"fix_ci.r{round_number + 1}.md", result.text)
         stage_and_commit(settings, worktree, f"harness {run.id}: fix CI round {round_number + 1}", run)
         if not result.ok:

@@ -673,6 +673,45 @@ def _project_mcp_servers(settings: Settings) -> list[str]:
         return []
 
 
+def _rev_parse_path(cwd: Path, flag: str) -> Path | None:
+    try:
+        done = subprocess.run(["git", "rev-parse", "--path-format=absolute", flag], cwd=cwd, capture_output=True,
+                              text=True, check=False, env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
+    except (OSError, ValueError):
+        return None
+    out = done.stdout.strip()
+    return Path(out).resolve() if done.returncode == 0 and out else None
+
+
+def _safe_add_dirs(settings: Settings, cwd: Path, add_dirs: list[Path]) -> list[Path]:
+    """Drop ``--add-dir`` paths that would give a worker write access to the repository's git directory.
+
+    A worker that can write ``<common>/worktrees/<name>/commondir`` can point the harness's own git calls at
+    a crafted git directory, and ``git add`` then runs that directory's ``filter.*`` config: host code
+    execution. So nothing equal to, containing or inside the common git dir passes. The only exception is
+    a *linked* worktree's own git dir (``--git-dir`` differs from ``--git-common-dir``), never the main checkout.
+    Outside a git repository the main checkout's ``.git`` is still refused."""
+    common = _rev_parse_path(cwd, "--git-common-dir")
+    own: Path | None = None
+    guards: list[Path] = []
+    if common is not None:
+        guards.append(common)
+        git_dir = _rev_parse_path(cwd, "--git-dir")
+        if git_dir is not None and git_dir != common:
+            own = git_dir
+    if settings.root is not None and (settings.root / ".git").exists():
+        guards.append((settings.root / ".git").resolve())
+    kept = []
+    for directory in add_dirs:
+        resolved = Path(directory).resolve()
+        if own is not None and resolved == own:
+            kept.append(directory)
+        elif not any(resolved == guard or guard in resolved.parents or resolved in guard.parents
+                     for guard in guards):
+            kept.append(directory)
+    return kept
+
+
 def codex_command(settings: Settings, config: dict[str, Any], *, cwd: Path, out_file: Path,
                   schema: Path | None, add_dirs: list[Path]) -> list[str]:
     command = [binary(settings, "codex")]
@@ -695,7 +734,7 @@ def codex_command(settings: Settings, config: dict[str, Any], *, cwd: Path, out_
             command += ["-c", f'mcp_servers.{server}={{ command = "true", enabled = false }}']
     if schema:
         command += ["--output-schema", str(schema)]
-    for directory in add_dirs:
+    for directory in _safe_add_dirs(settings, cwd, add_dirs):
         command += ["--add-dir", str(directory)]
     command.append("-")
     return command

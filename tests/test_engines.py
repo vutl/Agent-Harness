@@ -5,6 +5,7 @@ import pytest
 from agent_harness import engines
 from agent_harness.config import ConfigError
 from agent_harness.core import providers, usage
+from conftest import git
 
 
 def test_cooldown_parsing():
@@ -642,3 +643,31 @@ def test_fallback_is_not_spawned_when_the_failed_hop_spent_the_cap(settings, mon
     result = engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, max_tokens=300)
     assert seen == [("reviewer", 300)]  # no second subprocess
     assert result.capped is True and result.ok is False and result.usage["input"] == 250
+
+
+def add_dirs_of(settings, monkeypatch, tmp_path, cwd, extra):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    command = engines.codex_command(settings, settings.role("executor"), cwd=cwd, out_file=tmp_path / "out",
+                                    schema=None, add_dirs=extra)
+    return [command[index + 1] for index, part in enumerate(command) if part == "--add-dir"]
+
+
+def test_codex_command_never_adds_common_git_dir(settings, repo, monkeypatch, tmp_path):
+    other = tmp_path / "scratch"
+    other.mkdir()
+    common = repo / ".git"
+    # The main checkout: nothing equal to, containing or inside the git dir passes, not even its own.
+    assert add_dirs_of(settings, monkeypatch, tmp_path, repo, [common, common / "hooks", common / "worktrees",
+                                                              repo, repo.parent]) == []
+    assert add_dirs_of(settings, monkeypatch, tmp_path, repo, [common, other]) == [str(other)]
+    # A linked worktree may add its own git dir and nothing else inside the common one.
+    worktree = tmp_path / "linked"
+    git(repo, "worktree", "add", "-q", "-b", "linked", str(worktree))
+    own = Path(git(worktree, "rev-parse", "--path-format=absolute", "--git-dir"))
+    assert own != common.resolve()
+    attempted = [own, common, common / "worktrees", own / "hooks", other]
+    assert add_dirs_of(settings, monkeypatch, tmp_path, worktree, attempted) == [str(own), str(other)]
+    # Outside a git repository the main checkout's .git is still refused.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert add_dirs_of(settings, monkeypatch, tmp_path, plain, [common, common / "hooks", other]) == [str(other)]

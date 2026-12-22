@@ -32,6 +32,12 @@ command = ""
 timeout = 1800
 # Run the tests on the base first; failures already there do not block a run.
 baseline = true
+# The test command runs unsandboxed on this machine, so `ah do` asks for approval first
+# (`ah approve <id>` from a terminal) unless the user config opts in with
+# [projects."<absolute repo path>".tests] unsandboxed = true. Seconds to wait for the answer, and how
+# often to look (user/package layers only; a repository cannot set these).
+approval_timeout = 1800
+approval_poll = 2
 
 [worktree]
 # Untracked runtime inputs the tests need, symlinked from the main checkout

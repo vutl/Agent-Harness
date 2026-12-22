@@ -34,6 +34,11 @@ once. `harness_run` checks a run (poll every few minutes, not seconds). `harness
 `harness_status`, `harness_usage` and `harness_cancel` are also available. Only one run per project
 runs at a time. Shipping and merging stay on the CLI, after the user agrees.
 
+When the project has a test command, `ah do` first asks the user to approve running it on their
+machine (`host tests need approval: ah approve <id>`). You cannot approve it: tell the user to run
+`ah approve <id>` in a terminal (`harness_notifications` shows the command it will run). Until then the
+run waits, holding the single run slot; without approval it ends `blocked` with no model call.
+
 Run artifacts: `.agent-harness/state/runs/<run>/` (task, research, plan, plan
 reviews, execute notes, test logs, reviews, report.md). The branch lives in
 `.agent-harness/state/wt/<run>`.

@@ -158,6 +158,29 @@ timer merges duplicates and drops stale notes.
 - **Credentials.** API keys live only in the service process. Tool subprocesses get a scrubbed
   environment. A later option is a credential-injecting proxy for agents that must call
   authenticated APIs.
+- **Host tests.** `[tests] command` is repository-supplied code that runs on the host, unsandboxed,
+  with a scrubbed environment (`core/hostexec.py`). It runs only with (a) the user-layer opt-in
+  `[projects."<project id>".tests] unsandboxed = true`, where the project id is the resolved absolute
+  path of the main checkout (not `[project] name`, which a repository sets), or (b) a per-run
+  approval. Only `ah do` asks: before any model call it records a `host_tests` approval bound to the
+  run, the base commit and the exact command, prints `ah approve <id>` and polls (`[tests]
+  approval_timeout`, `approval_poll`, user/package layers only). The grant is a `ContextVar` set by
+  `pipeline.pipeline` and tied to the asking thread, so threads, `ah serve`, MCP background jobs and
+  the orchestrate path are `blocked`, never `passed`. `EventStore.decide` refuses to approve a
+  `host_tests` approval unless `human=True`; `ah approve` passes it only with a tty, an openable
+  `/dev/tty`, a surface other than MCP and a typed `approve <id>`; the web page passes it only with
+  `confirm = <id>`. No other code calls `decide`. This is a stop-gap: it does not stop an agent that
+  runs as the same user from editing `serve.db` or the user config. S3 (a real sandbox) is the fix.
+- **Repository config narrows only.** `config._sanitize_repo` treats the repository layer as default-deny
+  (README, "What a repository's config can change"): permission policy, host binaries, `[serve]`,
+  credentials, endpoints and budgets are ignored; tool sets and role permission keys can only become
+  stricter; a repository-only role is read-only. Known gaps: `[safety] protect` replacement,
+  `[worktree] link` with absolute or `..` paths, `[memory]`, `[git] merge`.
+- **Git access of workers.** Codex workers are never given `--add-dir` for the common git dir
+  (`engines._safe_add_dirs`): with write access to `<common>/worktrees/<name>/commondir` a worker could
+  point the harness's own git calls at a crafted git dir whose `filter.*` config runs on `git add`. The
+  worktree's `.git` pointer file inside its cwd remains writable; the hardened git flags and
+  `validate_resume_worktree` are the mitigation (S3).
 - **Shell execution.** The bash tool launches an ordinary shell subprocess with its cwd set
   to the context root (the worktree for coding sessions), after tool-policy checks. It scrubs
   environment variables matching secret names, applies the configured timeout (120 seconds
@@ -272,6 +295,10 @@ coding backend only.
   on the merged tree. The base branch and `merge_locally` are never touched.
 - `ah goal status <id> [--json]` and `ah goal resume <id>` show or continue a goal. There is no
   `cancel` yet.
+- Tests run on the host, so without the user-layer opt-in they are `blocked` (§7, "Host tests"): the
+  baseline, node tests, integration and final verification all report `blocked`, coding nodes end
+  `env_blocked` and no model is called. A per-run `ah do` approval is never reused by orchestrate or
+  goal resume.
 
 ## 13. Phases
 
