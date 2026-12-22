@@ -266,6 +266,7 @@ def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None =
         with contextlib.suppress(OSError):
             pipe.close()
 
+    deadline = time.monotonic() + timeout
     try:
         if process.stdin is not None:
             if prompt_bytes:
@@ -281,7 +282,6 @@ def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None =
             os.set_blocking(process.stderr.fileno(), False)
             selector.register(process.stderr, selectors.EVENT_READ, "stderr")
 
-        deadline = time.monotonic() + timeout
         while selector.get_map():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -354,7 +354,14 @@ def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None =
         if pipe is not None:
             with contextlib.suppress(OSError):
                 pipe.close()
-    code = process.wait()
+    remaining = max(0.0, deadline - time.monotonic())
+    try:
+        code = process.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        _kill_and_reap(process)
+        out = "".join(out_chunks)
+        err = "".join(err_chunks)
+        return out, f"TIMEOUT after {timeout}s\n{err}", -1
     return "".join(out_chunks), "".join(err_chunks), code
 
 

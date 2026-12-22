@@ -75,6 +75,16 @@ def test_run_cli_kills_the_whole_process_group_on_timeout(tmp_path):
     assert code == -1 and "TIMEOUT after 2s" in err
 
 
+def test_run_cli_times_out_when_child_closes_pipes():
+    import time
+
+    started = time.monotonic()
+    _, err, code = engines.run_cli(["sh", "-c", "exec >&- 2>&-; sleep 8"], "", timeout=1)
+    assert time.monotonic() - started < 5
+    assert code == -1
+    assert "TIMEOUT" in err
+
+
 def test_run_cli_returns_output_and_code():
     out, err, code = engines.run_cli(["sh", "-c", "cat; echo oops >&2; exit 3"], "hello", timeout=10)
     assert (out, err.strip(), code) == ("hello", "oops", 3)

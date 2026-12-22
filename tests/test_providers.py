@@ -157,7 +157,8 @@ def test_call_result_usage_in_provider_reported_usage():
                  "usage": {"input_tokens": 0, "output_tokens": 12, "cache_read_input_tokens": 0}}
     anth_partial = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "model": "m",
                     "usage": {"input_tokens": 50, "output_tokens": 10}}
-    anth = p.AnthropicProvider("a", base_url="https://x", transport=FakeTransport((200, anth_full), (200, anth_partial)))
+    anth = p.AnthropicProvider("a", base_url="https://x",
+                               transport=FakeTransport((200, anth_full), (200, anth_partial)))
     assert anth.complete(model="m", system="", messages=[p.Message("user", "hi")]).reported_usage == {
         "input": 0, "output": 12, "cached": 0, "total": None,
     }
