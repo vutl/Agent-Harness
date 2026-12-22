@@ -13,11 +13,13 @@ from agent_harness.decompose import check_write_entry, glob_reaches, validate_gr
 def vsettings(repo, isolated_home):
     isolated_home.mkdir(parents=True, exist_ok=True)
     (isolated_home / "config.toml").write_text(
-        '[models]\nallowed = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "sonnet", "fable", "haiku"]\n')
+        '[models]\nallowed = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "sonnet", "fable", "haiku"]\n'
+        # A secret link is the user's own choice: a repository layer can no longer add one.
+        '[worktree]\nlink = ["backend/.env"]\n')
     project = repo / ".agent-harness"
     project.mkdir(exist_ok=True)
     (project / "config.toml").write_text(
-        '[worktree]\nlink = ["linked_data", "backend/.env"]\n'
+        '[worktree]\nlink = ["linked_data"]\n'
         '[safety]\nprotect_extra = ["conf/secret_cfg.py"]\n')
     (repo / "src").mkdir()
     (repo / "conf").mkdir()
