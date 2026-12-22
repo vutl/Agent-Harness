@@ -77,16 +77,32 @@ PYTEST_RISKY = re.compile(r"^(-o|--override-ini|-c|--config-file|--rootdir|--con
                           r"|--import-mode|--cache-dir|-p|--plugins?"
                           r"|-exec|--exec|-toolexec|--toolexec|-overlay|--config|-Z|--script-shell|--prefix"
                           r"|--userconfig|--globalconfig|--node-options)(=.*)?$")
-UNUSUAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f-\u206f"
-                     r"\u3000\ufeff]")
+UNUSUAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u00a0\u115f\u1160\u1680\u2000-\u200f\u2028-\u202f"
+                     r"\u205f-\u206f\u2800\u3000\u3164\ufeff\uffa0]")
 # Characters an approval prompt cannot show as themselves (``hostexec.printable`` writes them as escapes): control
 # characters (C0, DEL, C1), format characters (zero-width, bidi controls, tag characters, soft hyphen), line and
 # paragraph separators, lone surrogates.
 HIDDEN_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
+# Letters and symbols that draw as blank space (Hangul fillers, the blank Braille pattern): they are not "hidden"
+# by category, so they are named. ``printable`` escapes them and ``unusual_characters`` counts them.
+BLANK_LOOKING = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+# A bash command a person cannot read to the end in an approval is never asked about, only denied.
+MAX_COMMAND_CHARS = 4000
+MAX_COMMAND_LINES = 60
 
 
 HIDDEN_COMMAND_REASON = ("control, invisible or format characters in the command (an escape sequence, a zero-width "
-                         "or bidi character): what an approval shows would not be what runs")
+                         "or bidi character, a blank-looking filler): what an approval shows would not be what runs")
+
+
+def command_too_long(command: str) -> str:
+    """Why ``command`` is denied for its size ("" when it is not): over ``MAX_COMMAND_CHARS`` characters or
+    ``MAX_COMMAND_LINES`` lines, a person cannot review it in an approval, so it is never asked about."""
+    lines = command.count("\n") + 1
+    if len(command) > MAX_COMMAND_CHARS or lines > MAX_COMMAND_LINES:
+        return (f"the command is too long to review safely ({len(command)} characters, {lines} lines; the limit is "
+                f"{MAX_COMMAND_CHARS} characters and {MAX_COMMAND_LINES} lines)")
+    return ""
 
 
 def unusual_characters(text: str) -> bool:
@@ -354,6 +370,8 @@ def bash_decision(policy: dict[str, str], command: str, root: Path | None, *,
     shown for it (``hostexec.printable``) must be what runs, and those characters are how it would not be."""
     if unusual_characters(command):
         return "deny", HIDDEN_COMMAND_REASON
+    if too_long := command_too_long(command):
+        return "deny", too_long
     default = policy.get("bash", "ask")
     rules = [(rule[5:-1], decision) for rule, decision in policy.items()
              if rule.startswith("bash(") and rule.endswith(")")]

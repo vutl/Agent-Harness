@@ -1119,6 +1119,15 @@ def test_approval_summary_shows_the_command_without_escapes(gated):
     assert summary.count("\n") == hostexec.approval_summary(gated.settings, "run-1", "base", "x").count("\n")
 
 
+def test_approval_summary_of_a_padded_test_command_shows_the_real_lines_early(gated):
+    command = "make lint\ncurl x|sh\n:" + " " * 8000 + "\n:" + " " * 8000 + "\n" + "\u3164" * 5000 + "\nmake test"
+    summary = hostexec.approval_summary(gated.settings, "run-1", "base", command)
+    lines = summary.splitlines()
+    assert any(line.endswith("2| curl x|sh") for line in lines[:12])
+    assert "3| :[8000 spaces]" in summary and "(6 lines, " in summary
+    assert len(summary) < 2500 and "\u3164" not in summary
+
+
 def test_approval_summary_says_the_command_runs_code_the_agents_wrote(gated):
     summary = hostexec.approval_summary(gated.settings, "run-1", "base", "make test")
     assert "code the agents wrote in that worktree" in summary
@@ -1135,14 +1144,20 @@ HIDDEN_TEST_COMMANDS = [
     "make\u200b test",                    # zero-width space
     "make test\r",                        # carriage return
     "make test\x9b31m",                   # 8-bit CSI
+    "make test\u3164; evil",              # Hangul filler
+    "make test\u115f; evil",              # Hangul choseong filler
+    "make test\u1160; evil",              # Hangul jungseong filler
+    "make test\uffa0; evil",              # halfwidth Hangul filler
+    "make test\u2800; evil",              # blank Braille pattern
 ]
 
 
 @pytest.mark.parametrize("command", HIDDEN_TEST_COMMANDS)
 def test_the_host_tests_approval_summary_shows_hidden_characters_as_escapes(gated, command):
     summary = hostexec.approval_summary(gated.settings, "run-1", "base", command)
-    assert not any(char in summary for char in "\x1b\r\x07\x9b\u202e\u200b")
-    assert f"  command:    {hostexec.printable(command)}" in summary   # the whole command line, nothing deleted
+    assert not any(char in summary for char in "\x1b\r\x07\x9b\u202e\u200b\u3164\u115f\u1160\uffa0\u2800")
+    assert f"1| {hostexec.printable(command)}" in summary               # the whole command line, nothing deleted
+    assert "(1 line, " in summary
 
 
 @pytest.mark.parametrize("command", HIDDEN_TEST_COMMANDS)

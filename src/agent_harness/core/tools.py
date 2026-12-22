@@ -168,6 +168,8 @@ def decide_with_reason(policy: dict[str, str], call: ToolCall, root: Path | None
     if call.name == "bash":
         if shell_policy.unusual_characters(text):    # first: whatever else would apply, this one is never asked
             return "deny", shell_policy.HIDDEN_COMMAND_REASON
+        if too_long := shell_policy.command_too_long(text):
+            return "deny", too_long
         if deny_runners and (runner := shell_policy.runner_in_command(text)):
             return "deny", (f"{runner} runs code on the host and nobody is at a terminal to vouch for it "
                             "(unattended sessions cannot run interpreters, script runners or tests until the "

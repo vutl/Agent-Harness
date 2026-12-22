@@ -34,7 +34,7 @@ from .core import hostexec, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
 from .core.events import human_only
 from .core.providers import Message, ProviderError, ToolCall, resolve_key
-from .core.tools import Context, tool_set
+from .core.tools import Context, call_hash, needs_terminal, tool_set
 from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
 from .pipeline import Run, load_run, pipeline, research
 from .ship import ShipError, clip_diff, gh_ready, review_pr, ship
@@ -355,7 +355,7 @@ def always_refusal(call: ToolCall, root: Path) -> str:
     command that touches a protected path run, or change what runs, on this machine with this user's privileges, and
     are answered one by one."""
     from .core import shell_policy
-    from .core.tools import needs_terminal, subject
+    from .core.tools import subject
 
     if call.name in ("edit", "write"):
         return "writes a protected path" if needs_terminal(call, root) else ""
@@ -409,10 +409,14 @@ def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
             return True
         if not sys.stdin.isatty():
             return False  # unattended: what --yes does not cover is not approved
-        # What will run, whole: the tool and the full command (or path and text), no ANSI escapes or control
-        # characters, nothing cut. Then the question.
+        # What will run: the tool and the command (or path and text), no ANSI escapes or control characters. A call
+        # only a person at a terminal may answer (a shell command, a protected write) is shown whole, with the
+        # same footer of the call's own counts as ``ah approve``. Then the question.
         reason = hostexec.approver_reason(call, subject)
-        print("\n" + hostexec.tool_call_text(call.name, call.arguments, reason=reason), flush=True)
+        terminal = needs_terminal(call, root)
+        print("\n" + hostexec.tool_call_text(call.name, call.arguments, reason=reason, full=terminal), flush=True)
+        if terminal:
+            print(hostexec.tool_footer(call.name, call.arguments, call_hash(call)), flush=True)
         if args.yes:
             print(f"  --yes does not cover this call: {yes_refusal(call, root)}", flush=True)
         # A write to a protected path, an interpreter or a test runner is answered every time: no "always".
@@ -824,6 +828,8 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
         sys.exit(f"no approval {args.id!r}; pending: " + (", ".join(a["id"] for a in store.approvals()) or "none"))
     approve = args.func_name == "approve"
     human = False
+    if approve and hostexec.unreviewable(approval):
+        sys.exit(f"approval {args.id} cannot be approved: {hostexec.unreviewable(approval)}")
     if approve and human_only(approval):
         # Running the repository's test command or a chat session's shell command on the host, or a write to a
         # protected path: only a person at a terminal can allow it.

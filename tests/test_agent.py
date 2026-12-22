@@ -3,6 +3,7 @@ import os
 import pytest
 
 from agent_harness import cli, config, engines
+from agent_harness.core import hostexec
 from agent_harness.core import tools as t
 from agent_harness.core.agent import Agent, Budget
 from agent_harness.core.providers import Message, Reply, ToolCall, Usage
@@ -275,7 +276,36 @@ def test_chat_always_remembers_exactly_that_command_and_shows_the_whole_command(
     assert (repo / "d1").is_dir() and not (repo / "d2").exists()
     assert len(prompts) == 3  # mkdir d1 (a), mkdir d1 again: remembered, mkdir d2 (n), the long echo (n)
     assert "a=always exactly this" in prompts[0]
-    assert "x" * 500 + "END" in out and "508 characters" in out  # the whole command, not cut at 200
+    assert "508 characters" in out and "…(+" not in out  # the whole command, wrapped into rows, never cut
+    assert "echo " + "x" * (hostexec.LINE_SHOWN - 5) in out and "+ " + "x" * 205 + "END" in out
+
+
+def test_chat_shows_a_protected_write_in_full_with_the_footer_before_the_question(repo, isolated_home, monkeypatch,
+                                                                                capsys):
+    content = "".join(f"line {n}\n" for n in range(1000))
+    chat_calls(monkeypatch, isolated_home,
+               call("write", path=".git/hooks/pre-commit", content=content),
+               call("write", path="notes.txt", content=content),
+               call("bash", command="mkdir newdir"),
+               extra='[permissions]\nwrite = "ask"\n')
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    asked = []
+
+    def answer(prompt=""):
+        asked.append(capsys.readouterr().out)         # everything printed since the last question
+        return "n"
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert cli.main(["chat", "go"]) == 0
+    protected, ordinary, shell = asked
+    assert "line 999" in protected and "line 0" in protected and "…(+" not in protected   # the whole text
+    assert "in full:" in protected
+    footer = ("Check before you answer: tool write · path .git/hooks/pre-commit · 1001 lines · "
+              f"{len(content)} characters")
+    assert footer in protected and protected.index("line 999") < protected.index(footer)
+    assert "line 999" not in ordinary and "Check before you answer" not in ordinary      # an ordinary write: preview
+    assert "Check before you answer: tool bash · 1 line · 12 characters" in shell
+    assert "   1| mkdir newdir" in shell
 
 
 def test_chat_one_shot(repo, isolated_home, monkeypatch, capsys):

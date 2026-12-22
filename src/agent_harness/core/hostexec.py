@@ -32,6 +32,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import sqlite3
@@ -48,7 +49,7 @@ from typing import Any
 
 from ..config import user_dir
 from .events import EventStore
-from .shell_policy import HIDDEN_CATEGORIES, unusual_characters
+from .shell_policy import BLANK_LOOKING, HIDDEN_CATEGORIES, command_too_long, unusual_characters
 from .tools import scrub_env
 
 ACTION = "host_tests"
@@ -324,8 +325,9 @@ def printable(text: Any, *, multiline: bool = False) -> str:
     """``text`` made safe to show in an approval prompt (terminal or web), **without deleting anything**: every
     control character (C0, DEL and C1, so the ESC that starts an ANSI/OSC/DCS/APC/PM/SOS sequence and the 8-bit
     CSI too), every format character (zero-width, bidi controls, tag characters, soft hyphen), every line and
-    paragraph separator and every lone surrogate is written as a visible escape (``\\x1b``, ``\\u200b``,
-    ``\\u202e``), except the newline and the tab. What is displayed therefore maps one-to-one to what runs: nothing
+    paragraph separator, every lone surrogate and every blank-looking letter (the Hangul fillers, the blank Braille
+    pattern) is written as a visible escape (``\\x1b``, ``\\u200b``, ``\\u202e``, ``\\u3164``), except the newline and
+    the tab. What is displayed therefore maps one-to-one to what runs: nothing
     can redraw the screen, reorder the text or hide part of a command. A newline becomes a visible ``\\n`` (a real
     line break with ``multiline=True``, for the harness's own multi-line summary); a tab becomes a space."""
     out = []
@@ -334,7 +336,7 @@ def printable(text: Any, *, multiline: bool = False) -> str:
             out.append("\n" if multiline else "\\n")
         elif char == "\t":
             out.append(" ")
-        elif unicodedata.category(char) in HIDDEN_CATEGORIES:
+        elif char in BLANK_LOOKING or unicodedata.category(char) in HIDDEN_CATEGORIES:
             out.append(_escape(char))
         else:
             out.append(char)
@@ -373,6 +375,45 @@ def _multiline(text: str) -> str:
     return collapse_blank_lines(printable(text, multiline=True))
 
 
+LINE_SHOWN = 300          # characters of one displayed row; a longer command line wraps onto more rows, never cut
+_SPACE_RUN = re.compile(r" {3,}")
+
+
+def _show_line(line: str) -> list[str]:
+    """One already-printable command line with every run of 3+ spaces shown as ``[N spaces]``, wrapped into rows of
+    ``LINE_SHOWN`` characters. Nothing is cut: a person approves the whole command (bash over ``MAX_COMMAND_CHARS``
+    is denied before anyone is asked, so the rows are bounded)."""
+    line = _SPACE_RUN.sub(lambda match: f"[{len(match.group())} spaces]", line)
+    return [line[start:start + LINE_SHOWN] for start in range(0, len(line), LINE_SHOWN)] or [""]
+
+
+def command_block(command: str, indent: str = "") -> str:
+    """A command made safe to show, every line numbered from 1 (``  12| ``), so a line count that does not match the
+    footer is visible. Padding is defeated: runs of 3+ spaces are shown as ``[N spaces]``, a line over
+    ``LINE_SHOWN`` characters continues on rows marked ``+`` (never cut), and a run of more than ``MAX_BLANK_RUN`` blank
+    lines becomes ``[N blank lines]`` (the next line's number still shows how many there were)."""
+    lines = printable(command, multiline=True).split("\n")
+    width = max(2, len(str(len(lines))))
+    out: list[str] = []
+    blanks: list[str] = []
+
+    def flush() -> None:
+        out.extend([f"{indent}[{len(blanks)} blank lines]"] if len(blanks) > MAX_BLANK_RUN else blanks)
+        blanks.clear()
+
+    for number, line in enumerate(lines, 1):
+        first, *rest = _show_line(line)
+        shown = f"{indent}  {number:>{width}}| {first}"
+        if line.strip():
+            flush()
+            out.append(shown)
+            out.extend(f"{indent}  {'':>{width}}+ {row}" for row in rest)   # the same line, continued
+        else:
+            blanks.append(shown)
+    flush()
+    return "\n".join(out)
+
+
 def _preview(text: Any, limit: int = PREVIEW_LIMIT, *, full: bool = False) -> str:
     text = str(text)
     if full or len(text) <= limit:
@@ -391,17 +432,23 @@ def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", di
                    agent_note: str = "", full: bool = False) -> str:
     """What a tool call will do, from the call itself (never from the model's words), for an approval prompt: the
     tool, then the model's note when there is one (one line, clipped, labelled untrusted: before the command, so
-    it cannot sit below padding), and for ``bash`` the whole command (every line, with its line count; long runs of
-    blank lines collapsed visibly), for ``edit``/``write`` the path and a short preview of the text (the whole text
-    with ``full``), otherwise the arguments. Made safe to show by ``printable``."""
+    it cannot sit below padding), and for ``bash`` the command (every line numbered, with the line count; padding
+    made visible: blank-line runs, space runs and over-long lines are collapsed or cut with their sizes), for
+    ``edit``/``write`` the path and a short preview of the text (the whole text with ``full``), otherwise the
+    arguments. Made safe to show by ``printable``."""
     lines = [f"Tool: {printable(tool)}"]
     if str(agent_note).strip():
         lines.append(note_line(agent_note))
     if tool == "bash":
         command = str(arguments.get("command", ""))
         count = command.count("\n") + 1
-        lines += [f"Command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):",
-                  _multiline(command)]
+        lines.append(f"Command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):")
+        too_long = command_too_long(command)
+        if too_long:  # never asked by the policy; a stored row like this is shown clipped and cannot be approved
+            head = command_block("\n".join(line[:LINE_SHOWN] for line in command.split("\n")[:10]))
+            lines += [*head.split("\n")[:20], f"[not shown in full: {too_long}; it cannot be approved]"]
+        else:
+            lines.append(command_block(command))                    # within the limit: every character shown
     elif tool in ("edit", "write"):
         lines.append(f"Path: {printable(arguments.get('path', ''))}")
         if tool == "write":
@@ -483,23 +530,39 @@ def describe_approval(approval: dict[str, Any], *, title_fallback: bool = True, 
                           full=full)
 
 
+def unreviewable(approval: dict[str, Any]) -> str:
+    """Why a stored bash approval cannot be approved at all ("" when it can): a command the policy would deny for
+    its size or for hidden characters is never asked about, so a row holding one was not made by the policy."""
+    detail = approval.get("detail") or {}
+    if not structured_tool_approval(approval) or detail.get("tool") != "bash":
+        return ""
+    command = str((detail.get("arguments") or {}).get("command", ""))
+    if unusual_characters(command):
+        return "the command has control, invisible or blank-looking characters"
+    return command_too_long(command)
+
+
 def approval_footer(approval: dict[str, Any]) -> str:
     """One line printed right before the confirmation prompt of ``ah approve``: the tool, how many lines and
     characters the text to run has, its first line and a hash prefix. The numbers are of the stored call, not of what
     was displayed above (which may have collapsed padding), so a person can check one against the other."""
     detail = approval.get("detail") or {}
-    extra = ""
     if structured_tool_approval(approval):
-        tool, arguments = str(detail["tool"]), detail["arguments"]
-        text = arguments.get({"bash": "command", "write": "content", "edit": "new_string"}.get(tool, ""))
-        if text is None:
-            text = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
-        if tool in ("edit", "write"):
-            extra = f" · path {printable(arguments.get('path', ''))}"
-        digest = str(detail.get("call_hash") or "")
-    else:
-        tool, text, digest = str(approval.get("action") or ""), str(detail.get("command") or ""), ""
-    text = str(text)
+        return tool_footer(str(detail["tool"]), detail["arguments"], str(detail.get("call_hash") or ""))
+    return _footer(str(approval.get("action") or ""), str(detail.get("command") or ""), "", "")
+
+
+def tool_footer(tool: str, arguments: dict[str, Any], digest: str = "") -> str:
+    """The ``approval_footer`` line for a tool call given as its tool, arguments and digest (``ah chat`` prints it
+    before asking, like ``ah approve``)."""
+    text = arguments.get({"bash": "command", "write": "content", "edit": "new_string"}.get(tool, ""))
+    if text is None:
+        text = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+    extra = f" · path {printable(arguments.get('path', ''))}" if tool in ("edit", "write") else ""
+    return _footer(tool, str(text), extra, digest)
+
+
+def _footer(tool: str, text: str, extra: str, digest: str) -> str:
     digest = digest or hashlib.sha256(text.encode("utf-8")).hexdigest()
     first = text.split("\n", 1)[0]
     shown = printable(first[:FIRST_LINE_SHOWN]) + (f"…(+{len(first) - FIRST_LINE_SHOWN} chars)"
@@ -518,13 +581,15 @@ def _number(value: Any, default: float, minimum: float) -> float:
 
 
 def approval_summary(settings: Any, run_id: str, base: str, command: str) -> str:
+    count = command.count("\n") + 1
     return "\n".join([
         "Run the repository's test command on this machine, with no sandbox:",
         f"  repository: {settings.root}",
         f"  project id: {project_id(settings)}",
         f"  run:        {run_id}",
         f"  base:       {base}",
-        f"  command:    {printable(command)}",
+        f"  command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):",
+        command_block(command, "    "),
         "The command comes from the repository's config and runs with your privileges, "
         "in the run's worktree, many times (baseline and every fix round).",
         "It runs code the agents wrote in that worktree (the tests import and execute it): the command line "
