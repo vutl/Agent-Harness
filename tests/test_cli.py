@@ -107,3 +107,38 @@ def test_status_and_runs_show_test_configuration(settings, monkeypatch, capsys):
     cli.cmd_runs(Namespace(limit=10), settings)
     out = capsys.readouterr().out
     assert "tests: unknown" in out and "tests: not configured" in out
+
+
+def test_ah_do_toy_smoke(repo, monkeypatch, capsys):
+    from agent_harness import engines, pipeline
+    from conftest import git
+
+    (repo / ".agent-harness").mkdir()
+    (repo / ".agent-harness" / "config.toml").write_text('[tests]\ncommand = "test -f feature.py"\n')
+    git(repo, "add", ".agent-harness/config.toml")
+    git(repo, "commit", "-q", "-m", "add config")
+    main_before = git(repo, "rev-parse", "main")
+
+    def fake_run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "planner":
+            text = "# Plan\nCreate feature.py"
+        elif role in ("plan_review", "reviewer"):
+            text = json.dumps({"verdict": "approve", "issues": []})
+        else:
+            (cwd / "feature.py").write_text("value = 42\n")
+            text = "implemented"
+        return engines.CallResult(ok=True, text=text, role=role, model="fake", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", fake_run_role)
+    code = cli.main(["do", "--run-id", "toy-smoke", "Add feature.py"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "run toy-smoke: ready" in out
+
+    settings = config.load(repo)
+    run_dir = settings.state_dir / "runs" / "toy-smoke"
+    meta = json.loads((run_dir / "run.json").read_text())
+    assert meta["status"] == "ready"
+    assert (run_dir / "report.md").is_file()
+    assert git(repo, "rev-parse", "main") == main_before
+    assert git(repo, "diff", "--name-only", f"{meta['base']}..{meta['branch']}").split() == ["feature.py"]

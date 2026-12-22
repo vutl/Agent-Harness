@@ -149,3 +149,46 @@ def test_make_provider_reads_keys_without_exposing_them(tmp_path, monkeypatch):
     assert p.make_provider("openai", {"kind": "openai"}).cache_key is True
     with pytest.raises(ValueError):
         p.make_provider("x", {"kind": "cohere"})
+
+
+def test_call_result_usage_in_provider_reported_usage():
+    # Anthropic: uncached input, output, cached, total=None; explicit 0 preserved, missing stays None.
+    anth_full = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "model": "m",
+                 "usage": {"input_tokens": 0, "output_tokens": 12, "cache_read_input_tokens": 0}}
+    anth_partial = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "model": "m",
+                    "usage": {"input_tokens": 50, "output_tokens": 10}}
+    anth = p.AnthropicProvider("a", base_url="https://x",
+                               transport=FakeTransport((200, anth_full), (200, anth_partial)))
+    assert anth.complete(model="m", system="", messages=[p.Message("user", "hi")]).reported_usage == {
+        "input": 0, "output": 12, "cached": 0, "total": None,
+    }
+    assert anth.complete(model="m", system="", messages=[p.Message("user", "hi")]).reported_usage == {
+        "input": 50, "output": 10, "cached": None, "total": None,
+    }
+
+    # OpenAI: uncached = prompt - cached when cached_tokens present else prompt; explicit 0 preserved.
+    oai_cached = {"model": "g", "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                  "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                            "prompt_tokens_details": {"cached_tokens": 0}}}
+    oai_missing = {"model": "g", "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+                   "usage": {"prompt_tokens": 30, "completion_tokens": 5}}
+    oai = p.OpenAIProvider("o", base_url="https://x", transport=FakeTransport((200, oai_cached), (200, oai_missing)))
+    assert oai.complete(model="g", system="", messages=[p.Message("user", "hi")]).reported_usage == {
+        "input": 100, "output": 20, "cached": 0, "total": 120,
+    }
+    assert oai.complete(model="g", system="", messages=[p.Message("user", "hi")]).reported_usage == {
+        "input": 30, "output": 5, "cached": None, "total": None,
+    }
+
+    # Gemini: promptTokenCount - (cached or 0), candidatesTokenCount, cachedContentTokenCount, totalTokenCount.
+    gem_full = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 0,
+                                  "cachedContentTokenCount": 0, "totalTokenCount": 50}}
+    gem_missing = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}]}
+    gem = p.GeminiProvider("g", base_url="https://x", transport=FakeTransport((200, gem_full), (200, gem_missing)))
+    assert gem.complete(model="g", system="", messages=[p.Message("user", "hi")]).reported_usage == {
+        "input": 50, "output": 0, "cached": 0, "total": 50,
+    }
+    assert gem.complete(model="g", system="", messages=[p.Message("user", "hi")]).reported_usage == {
+        "input": None, "output": None, "cached": None, "total": None,
+    }

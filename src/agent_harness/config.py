@@ -163,13 +163,21 @@ def load(start: Path | None = None) -> Settings:
     supervisor = user.pop("supervisor", {})
     if not isinstance(supervisor, dict):
         raise ConfigError("[supervisor] must be a table")
-    supervisor = merge({"approve_plan": "always", "interactive_reserve": 0.3, "fallback": {"code": "park"}},
-                       supervisor)
+    supervisor = merge(
+        {"approve_plan": "always", "interactive_reserve": 0.3, "fallback": {"read": "route", "code": "route"}},
+        supervisor,
+    )
     approval = supervisor["approve_plan"]
     if approval in ("risk_based", "preauthorized"):
         raise ConfigError(f"supervisor.approve_plan {approval!r}: not implemented yet")
     if approval != "always":
         raise ConfigError(f"invalid supervisor.approve_plan: {approval!r}")
+    fallback = supervisor.get("fallback")
+    if not isinstance(fallback, dict) or any(
+        not isinstance(value, str) or value not in ("route", "park")
+        for value in fallback.values()
+    ):
+        raise ConfigError("supervisor.fallback must be a table of 'route' or 'park' values")
     if "supervisor" in repo:
         for key in _key_paths(repo.pop("supervisor"), "supervisor"):
             warnings.append(f"ignored repository {key}; configure it in the user layer")

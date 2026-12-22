@@ -716,7 +716,7 @@ Per-worktree tests are a pre-check only. The candidate merged state is what gets
 |---|---|---|
 | Transient CLI error | `ok=False`, not rate-limited | Next account; counts toward the attempt (max 3). |
 | Busy slot | slot acquire | Wait with backoff. Not a failure; no fallback. |
-| Quota (rate limit / gateway) | `QuotaExhausted` after account failover | Checkpoint, then the fallback policy (§3.6): default `quota_parked` with `wake_at`, worktree kept. Other nodes continue. If nothing can run, the goal parks with `goals.wake_at` and `EventStore.schedule("goal.wake")`. |
+| Quota (rate limit / gateway) | `QuotaExhausted` after account failover | Checkpoint, then the fallback policy (§3.6): default `route` along the role's fallback chain; opt-in `park` sets `quota_parked` with `wake_at`, worktree kept. Other nodes continue. If nothing can run, the goal parks with `goals.wake_at` and `EventStore.schedule("goal.wake")`. |
 | Role or model budget | `BudgetExhausted` | Park until `period_end`. No `*_gm` fallback unless the budget sets `fallback = true`. |
 | Goal execution budget | admission, ledger check, wall clock, or in-call token stream | The node becomes `budget_stopped` or is not dispatched. The goal goes to `needs_human(budget)`. `ah goal extend` requests a new human approval and resumes. |
 | Env-blocked | test outcome `blocked` | `env_blocked`, no fix round, notify. Never counted as passed. |

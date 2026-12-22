@@ -53,7 +53,7 @@ def test_user_governance_and_repo_allowlist_intersection(repo, isolated_home, us
     settings = config.load(repo)
     assert settings.section("models").get("allowed") == expected
     assert settings.section("supervisor") == {
-        "approve_plan": "always", "interactive_reserve": 0.3, "fallback": {"code": "park"},
+        "approve_plan": "always", "interactive_reserve": 0.3, "fallback": {"read": "route", "code": "route"},
         "max_model_calls": {"planner": 7},
     }
     assert any("models.allowed" in warning for warning in settings.warnings)
@@ -75,6 +75,30 @@ def test_supervisor_rejects_unavailable_approval_modes(repo, isolated_home, mode
     isolated_home.mkdir()
     (isolated_home / "config.toml").write_text(f'[supervisor]\napprove_plan = "{mode}"\n')
     with pytest.raises(config.ConfigError, match=message):
+        config.load(repo)
+
+
+def test_supervisor_fallback_defaults_and_overrides(repo, isolated_home):
+    assert config.load(repo).section("supervisor")["fallback"] == {"read": "route", "code": "route"}
+    isolated_home.mkdir()
+    (isolated_home / "config.toml").write_text('[supervisor.fallback]\ncode = "park"\n')
+    (repo / ".agent-harness").mkdir()
+    (repo / ".agent-harness/config.toml").write_text('[supervisor.fallback]\nread = "park"\ncode = "route"\n')
+    settings = config.load(repo)
+    assert settings.section("supervisor")["fallback"] == {"read": "route", "code": "park"}
+    assert any("supervisor.fallback" in warning for warning in settings.warnings)
+
+
+@pytest.mark.parametrize("snippet", [
+    '[supervisor]\nfallback = "park"\n',
+    '[supervisor.fallback]\ncode = "switch"\n',
+    '[supervisor.fallback]\nread = "other"\n',
+    '[supervisor.fallback]\ncode = 123\n',
+])
+def test_supervisor_rejects_invalid_fallback(repo, isolated_home, snippet):
+    isolated_home.mkdir()
+    (isolated_home / "config.toml").write_text(snippet)
+    with pytest.raises(config.ConfigError, match=r"supervisor\.fallback"):
         config.load(repo)
 
 

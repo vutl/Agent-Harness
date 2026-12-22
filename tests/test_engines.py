@@ -75,6 +75,16 @@ def test_run_cli_kills_the_whole_process_group_on_timeout(tmp_path):
     assert code == -1 and "TIMEOUT after 2s" in err
 
 
+def test_run_cli_times_out_when_child_closes_pipes():
+    import time
+
+    started = time.monotonic()
+    _, err, code = engines.run_cli(["sh", "-c", "exec >&- 2>&-; sleep 8"], "", timeout=1)
+    assert time.monotonic() - started < 5
+    assert code == -1
+    assert "TIMEOUT" in err
+
+
 def test_run_cli_returns_output_and_code():
     out, err, code = engines.run_cli(["sh", "-c", "cat; echo oops >&2; exit 3"], "hello", timeout=10)
     assert (out, err.strip(), code) == ("hello", "oops", 3)
@@ -316,3 +326,218 @@ def test_claude_rate_limit_carries_provider_reset(settings, monkeypatch, tmp_pat
     with pytest.raises(engines.QuotaExhausted) as stop:
         engines.run_role(settings, "reviewer_claude", "prompt", log_dir=tmp_path)
     assert stop.value.cause == "rate_limit" and stop.value.reset_at == now + 28 * 60
+
+
+def test_call_result_usage(settings, monkeypatch, tmp_path):
+    codex_accounts(monkeypatch, "a")
+    codex_events = "\n".join([
+        '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":0}}',
+    ]) + "\ntokens used\n100\n"
+    codex_footer_only = "done\ntokens used\n1,234\n"
+    claude_partial = '{"type":"result","is_error":false,"result":"ok","usage":{"input_tokens":15,"output_tokens":5}}'
+    claude_plain = "ok plain"
+
+    def run_cli_codex(command, prompt, **kwargs):
+        out_file = Path(command[command.index("-o") + 1])
+        out_file.write_text("done")
+        return (codex_events if "events" in prompt else codex_footer_only), "", 0
+
+    monkeypatch.setattr(engines, "run_cli", run_cli_codex)
+    r_events = engines.run_role(settings, "reviewer", "events", log_dir=tmp_path)
+    assert r_events.usage == {"input": 60, "output": 0, "cached": 40, "total": 100}
+    r_footer = engines.run_role(settings, "reviewer", "footer", log_dir=tmp_path)
+    assert r_footer.usage == {"input": None, "output": None, "cached": None, "total": 1234}
+
+    monkeypatch.setattr(engines, "run_cli", lambda cmd, prompt, **kw: (
+        claude_partial if "json" in prompt else claude_plain, "", 0))
+    r_claude_partial = engines.run_role(settings, "reviewer_claude", "json", log_dir=tmp_path)
+    assert r_claude_partial.usage == {"input": 15, "output": 5, "cached": None, "total": None}
+    r_claude_plain = engines.run_role(settings, "reviewer_claude", "plain", log_dir=tmp_path)
+    assert r_claude_plain.usage == {"input": None, "output": None, "cached": None, "total": None}
+
+
+def test_usage_accumulated_across_metered_retry_and_fallback(settings, monkeypatch, tmp_path):
+    codex_accounts(monkeypatch, "a", "b")
+    turn1_codex = '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":10,"output_tokens":5}}\n'
+    claude_limited = (
+        '{"type":"result","is_error":true,"result":"usage limit, reset after 5m",'
+        '"usage":{"input_tokens":20,"cache_read_input_tokens":0,"output_tokens":2}}'
+    )
+    settings.data["roles"].update({
+        "primary": {"engine": "codex", "model": "gpt-6-astra", "fallback": "mid"},
+        "mid": {"engine": "claude", "model": "sonnet", "fallback": "final_api"},
+        "final_api": {"engine": "api", "model": "gemini-test", "provider": "gemini"},
+    })
+
+    def run_cli(command, prompt, *, env=None, **kwargs):
+        if env:
+            if env["CODEX_HOME"].endswith("/a"):
+                # Metered rate-limited failure on account a
+                return turn1_codex + "usage limit, reset after 10m", "", 1
+            # Unmetered rate-limited failure on account b (all None -> ignored)
+            return "", "usage limit, reset after 10m", 1
+        return claude_limited, "", 1
+
+    monkeypatch.setattr(engines, "run_cli", run_cli)
+
+    api_responses = iter([
+        (200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"functionCall": {"name": "read", "args": {"path": "missing.py"}}}
+        ]}}], "usageMetadata": {"promptTokenCount": 30, "cachedContentTokenCount": 5, "candidatesTokenCount": 4}}),
+        (200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "final ok"}]}}],
+               "usageMetadata": {"promptTokenCount": 40, "cachedContentTokenCount": 10, "candidatesTokenCount": 6,
+                                 "totalTokenCount": 46}}),
+    ])
+
+    def api_provider(settings, name):
+        return providers.GeminiProvider(
+            "gemini", base_url="https://example.invalid",
+            transport=lambda *a: (*next(api_responses), {}),
+            ledger=engines.ledger(settings),
+        )
+
+    monkeypatch.setattr(engines, "api_provider", api_provider)
+    result = engines.run_role(settings, "primary", "go", cwd=settings.root, log_dir=tmp_path)
+    assert result.ok and result.text == "final ok"
+    # Codex a: (40, 5, 10, None) + Codex b (ignored all-None) + Claude (20, 2, 0, None)
+    # + API turn1 (25, 4, 5, None) + API turn2 (30, 6, 10, 46); any None makes total None.
+    assert result.usage == {"input": 115, "output": 17, "cached": 25, "total": None}
+    # Ledger still records individual attempts without double counting.
+    rows = engines.ledger(settings).rows()
+    assert len(rows) == 5
+
+    # Also test API multi-turn ProviderError before fallback preserves partial turn usage.
+    settings.data["roles"].update({
+        "api_first": {"engine": "api", "model": "gemini-test", "provider": "gemini", "fallback": "codex_ok"},
+        "codex_ok": {"engine": "codex", "model": "gpt-6-astra"},
+    })
+    engines._state_file(settings).unlink(missing_ok=True)
+    err_responses = iter([
+        (200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"functionCall": {"name": "read", "args": {"path": "missing.py"}}}
+        ]}}], "usageMetadata": {"promptTokenCount": 25, "cachedContentTokenCount": 5,
+                                "candidatesTokenCount": 3, "totalTokenCount": 28}}),
+        (500, {"error": "boom"}),
+    ])
+    monkeypatch.setattr(engines, "api_provider", lambda s, n: providers.GeminiProvider(
+        "gemini", base_url="https://example.invalid", retries=0,
+        transport=lambda *a: (*next(err_responses), {}), ledger=engines.ledger(s),
+    ))
+    codex_line = '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}'
+    monkeypatch.setattr(engines, "run_cli", lambda cmd, p, **kw: (
+        Path(cmd[cmd.index("-o") + 1]).write_text("ok"),
+        f"{codex_line}\ntokens used\n12\n",
+    )[1:] + ("", 0))
+    res2 = engines.run_role(settings, "api_first", "go", cwd=settings.root, log_dir=tmp_path)
+    assert res2.ok and res2.usage == {"input": 30, "output": 5, "cached": 5, "total": 40}
+
+
+def test_child_pgid_through_role_fallback(settings, monkeypatch, tmp_path):
+    codex_accounts(monkeypatch, "a")
+    settings.data["roles"]["primary"] = {"engine": "codex", "model": "gpt-6-astra", "fallback": "reviewer_claude"}
+    pgids = []
+
+    def fake_run_cli(command, prompt, *, on_child=None, env=None, **kwargs):
+        assert on_child is not None
+        if env:
+            on_child(1111)
+            return "", "usage limit, reset after 10m", 1
+        on_child(2222)
+        return '{"type":"result","is_error":false,"result":"ok"}', "", 0
+
+    monkeypatch.setattr(engines, "run_cli", fake_run_cli)
+    result = engines.run_role(settings, "primary", "hi", log_dir=tmp_path, on_child=pgids.append)
+    assert result.ok and pgids == [1111, 2222]
+
+
+def test_run_cli_caps_kill_process_group():
+    import time
+
+    # Output cap kills grandchild holding pipe open and returns -2 + CAPPED:
+    started = time.time()
+    out, err, code = engines.run_cli(
+        ["sh", "-c", "sleep 30 & printf '1234567890'; sleep 1"],
+        "",
+        timeout=10,
+        max_output_chars=5,
+    )
+    assert time.time() - started < 5
+    assert code == -2
+    assert err.startswith("CAPPED:")
+    assert len(out) <= 5
+
+    # stop_when callback trigger kills grandchild and returns -2 + CAPPED:
+    seen = []
+    started = time.time()
+    out, err, code = engines.run_cli(
+        ["sh", "-c", "sleep 30 & printf 'line1\\nstop\\n'; sleep 5"],
+        "",
+        timeout=10,
+        stop_when=lambda line: (seen.append(line), line == "stop")[1],
+    )
+    assert time.time() - started < 5
+    assert code == -2 and err.startswith("CAPPED:")
+    assert seen == ["line1", "stop"]
+
+    # stop_when exception kills grandchild and returns -2 + CAPPED:
+    started = time.time()
+    out, err, code = engines.run_cli(
+        ["sh", "-c", "sleep 30 & printf 'boom\\n'; sleep 5"],
+        "",
+        timeout=10,
+        stop_when=lambda line: (_ for _ in ()).throw(RuntimeError("bad line")),
+    )
+    assert time.time() - started < 5
+    assert code == -2 and "CAPPED:" in err and "bad line" in err
+
+    # Final partial line at EOF still triggers stop_when:
+    eof_seen = []
+    out, err, code = engines.run_cli(
+        ["sh", "-c", "printf 'partial'"],
+        "",
+        timeout=10,
+        stop_when=lambda line: (eof_seen.append(line), line == "partial")[1],
+    )
+    assert eof_seen == ["partial"]
+    assert code == -2 and err.startswith("CAPPED:")
+
+
+def test_codex_token_cap_uses_reported_events(settings, monkeypatch, tmp_path):
+    import sys
+
+    codex_accounts(monkeypatch, "a")
+    script = (
+        "import sys; "
+        "print('{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":60,\"output_tokens\":10}}', flush=True); "
+        "print('{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}', flush=True); "
+        "import time; time.sleep(10)"
+    )
+    monkeypatch.setattr(engines, "codex_command", lambda *a, **k: [sys.executable, "-c", script])
+    seen_pgids = []
+    result = engines.run_codex(
+        settings, "reviewer", "hi", cwd=settings.root, log_dir=tmp_path,
+        on_child=seen_pgids.append, max_tokens=100,
+    )
+    assert len(seen_pgids) == 1 and seen_pgids[0] > 0
+    assert result.ok is False
+    assert result.usage == {"input": 100, "output": 20, "cached": None, "total": None}
+    assert "CAPPED:" in result.log_path.read_text()
+
+
+def test_api_call_usage_across_turns(settings, monkeypatch, tmp_path):
+    settings.data["roles"]["api_role"] = {"engine": "api", "model": "claude-test", "provider": "anthropic"}
+    replies = iter([
+        (200, {"content": [{"type": "tool_use", "id": "t1", "name": "read", "input": {"path": "app.py"}}],
+               "stop_reason": "tool_use", "model": "claude-test",
+               "usage": {"input_tokens": 10, "cache_read_input_tokens": 100, "output_tokens": 5}}),
+        (200, {"content": [{"type": "text", "text": "done"}],
+               "stop_reason": "end_turn", "model": "claude-test",
+               "usage": {"input_tokens": 20, "cache_read_input_tokens": 200, "output_tokens": 15}}),
+    ])
+    monkeypatch.setattr(engines, "api_provider", lambda s, n: providers.AnthropicProvider(
+        "anthropic", base_url="https://example.invalid",
+        transport=lambda *a: (*next(replies), {}), ledger=engines.ledger(s),
+    ))
+    result = engines.run_role(settings, "api_role", "read app.py", cwd=settings.root, log_dir=tmp_path)
+    assert result.ok and result.text == "done"
+    assert result.usage == {"input": 30, "output": 20, "cached": 300, "total": None}
