@@ -599,6 +599,50 @@ def test_link_entries_are_normalised():
         "data", "a/b", "x"]
 
 
+@pytest.mark.parametrize("diff_merges", ["off", "combined", "dense-combined", "first-parent"])
+def test_history_problems_ignores_log_diff_merges_config(repo, settings, diff_merges):
+    git(repo, "config", "log.diffMerges", diff_merges)
+    base = git(repo, "rev-parse", "HEAD")
+
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "side.py").write_text("S = 1\n")
+    git(repo, "add", "side.py")
+    git(repo, "commit", "-q", "-m", "side")
+    side = git(repo, "rev-parse", "HEAD")
+
+    git(repo, "checkout", "-q", "main")
+    (repo / "legit.py").write_text("OK = 1\n")
+    git(repo, "add", "legit.py")
+    git(repo, "commit", "-q", "-m", "main")
+
+    git(repo, "merge", "-q", "--no-ff", "--no-commit", side)
+    (repo / "config").mkdir()
+    (repo / "config" / ".env.local").write_text("SECRET=1\n")
+    git(repo, "add", "-f", "config/.env.local")
+    git(repo, "commit", "-q", "-m", "evil merge")
+
+    git(repo, "rm", "-q", "config/.env.local")
+    git(repo, "commit", "-q", "-m", "delete secret")
+    head = git(repo, "rev-parse", "HEAD")
+
+    problems = gitops.history_problems(settings, repo, base, head)
+    assert any("config/.env.local" in problem for problem in problems)
+
+
+def test_history_problems_rejects_combined_diff_lines(repo, settings, monkeypatch):
+    base = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(
+        gitops, "git_process",
+        lambda *args, cwd, check=False: SimpleNamespace(
+            returncode=0,
+            stdout="::000000 000000 100644 0000000 0000000 deadbee AA\0config/.env.local\0",
+            stderr="",
+        ),
+    )
+    with pytest.raises(gitops.GitError, match="combined diff"):
+        gitops.history_problems(settings, repo, base, base)
+
+
 def test_clean_keeps_link_entries_written_with_dots_and_slashes(repo, settings, tmp_path):
     """R3: ``./data`` and ``extra/`` used to build ``-e /./data`` and ``-e /extra/`` and the link was removed."""
     target = tmp_path / "outside"

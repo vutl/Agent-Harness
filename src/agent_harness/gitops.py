@@ -425,8 +425,8 @@ def history_problems(settings: Settings, cwd: Path, base: str, head: str) -> lis
     bring in, so every added or modified entry of every commit is checked: symlinks, gitlinks and
     the full protected set (``protected_violations``). Merge commits are compared with each parent.
     """
-    raw = git_process("log", "-z", "-m", "--raw", "--no-renames", "--no-ext-diff", IGNORE_SUBMODULES,
-                      "--format=", f"{base}..{head}", cwd=cwd, check=True).stdout
+    raw = git_process("log", "-z", "--diff-merges=separate", "--raw", "--no-renames", "--no-ext-diff",
+                      IGNORE_SUBMODULES, "--format=", f"{base}..{head}", cwd=cwd, check=True).stdout
     fields = raw.split("\0")
     problems: list[str] = []
     paths: list[str] = []
@@ -436,6 +436,8 @@ def history_problems(settings: Settings, cwd: Path, base: str, head: str) -> lis
         index += 1
         if not meta.startswith(":"):
             continue
+        if meta.startswith("::"):
+            raise GitError(f"unexpected combined diff entry in git log output: {meta!r}")
         old_mode, new_mode, _old, _new, status = meta[1:].split()
         path = fields[index]
         index += 1
