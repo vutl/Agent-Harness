@@ -153,9 +153,29 @@ def test_red_team_fixes_keep_ordinary_commands(command, root):
 
 @pytest.mark.parametrize("path", [".Git/config", ".GIT/hooks/pre-commit", "sub/.git/config", ".GIT",
                                   "sub/../.GIT/config", ".AGENT-HARNESS/config.toml", ".GITHUB/WORKFLOWS/ci.yml",
-                                  ".ENVRC", ".Claude/settings.json"])
+                                  ".ENVRC", ".Claude/settings.json", ".mcp.json", ".MCP.json", ".Mcp.JSON"])
 def test_protected_paths_ignore_case(path, root):
     assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", "write", {"path": path}), root) == "ask"
+
+
+def test_which_calls_need_a_terminal(root):
+    """Only a person at a terminal may approve a shell command or a write to a protected path or secret."""
+    def needs(name, **arguments):
+        return t.needs_terminal(ToolCall("1", name, arguments), root)
+    assert needs("bash", command="touch x")
+    for path in (".mcp.json", ".MCP.JSON", ".claude/settings.json", ".github/workflows/ci.yml", ".git/hooks/x",
+                 ".agent-harness/config.toml", ".envrc", ".env", "keys/server.pem"):
+        assert needs("write", path=path, content="x") and needs("edit", path=path, old_string="a", new_string="b"), path
+    assert not needs("write", path="src/new.py", content="x") and not needs("edit", path="README.md")
+    assert not needs("read", path=".env") and not needs("memory_write", name="x")   # reading and notes: unchanged
+
+
+def test_call_hash_binds_the_tool_and_the_arguments():
+    first = ToolCall("1", "bash", {"command": "ls", "timeout": 5})
+    assert t.call_hash(first) == t.call_hash(ToolCall("other-id", "bash", {"timeout": 5, "command": "ls"}))
+    assert t.call_hash(first) != t.call_hash(ToolCall("1", "bash", {"command": "ls -a", "timeout": 5}))
+    assert t.call_hash(first) != t.call_hash(ToolCall("1", "write", {"command": "ls", "timeout": 5}))
+    assert len(t.call_hash(first)) == 64
 
 
 @pytest.mark.parametrize("path", ["gcp-service-account.json", "terraform.tfstate", "token.json", "kubeconfig",

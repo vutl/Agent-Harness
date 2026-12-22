@@ -19,5 +19,5 @@ $ARGUMENTS
    request. Tell the user to run `ah do` in their own terminal instead (it asks them to `ah approve <id>`
    there); you cannot approve it for them.
 4. Do not wait in a loop. When the user asks, or when you return to it, check it with `harness_run`.
-   Read the report and the diff (`git -C <worktree> diff <base>...HEAD`) before suggesting
+   Read the report and the diff (`git -C <worktree> diff --no-ext-diff --no-textconv <base>...HEAD`) before suggesting
    `/ah:ship`.

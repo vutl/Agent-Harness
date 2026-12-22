@@ -55,12 +55,12 @@ def guard(settings: Settings, worktree: Path, base: str) -> None:
 
 
 def push(settings: Settings, worktree: Path, branch: str) -> None:
-    remote = settings.section("git").get("remote", "origin")
-    gitops.git("push", "-q", "-u", remote, branch, cwd=worktree)
+    remote = gitops.configured_remote(settings)
+    gitops.git("push", "-q", "-u", remote, gitops.check_ref(branch, "branch"), cwd=worktree)
 
 
 def open_pr(settings: Settings, worktree: Path, branch: str, title: str, body_file: Path) -> str:
-    base_branch = settings.section("git").get("base", "main")
+    base_branch = gitops.configured_base(settings)
 
     def usable_url(value: Any) -> bool:
         if not isinstance(value, str) or any(char.isspace() for char in value):
@@ -128,11 +128,41 @@ def failed_log(worktree: Path, branch: str, limit_chars: int = 12000) -> str:
     return log[-limit_chars:]
 
 
+DIFF_LIMIT = 150_000  # characters of diff a reviewer's prompt carries
+CI_DIFF_LIMIT = 60_000  # characters of the branch's own diff a CI fixer's prompt carries
+
+
+def clip_diff(diff: str, limit: int = DIFF_LIMIT) -> str:
+    """``diff`` cut to ``limit`` characters, with a note that says so. A Claude worker has no shell, so the note does
+    not send it to run git: what is not shown is not available to it."""
+    if len(diff) <= limit:
+        return diff
+    return diff[:limit] + f"\n… (diff truncated after {limit} characters; the rest is not shown to you)"
+
+
+def ci_diff(worktree: Path, bases: list[str]) -> str:
+    """The branch's changes against the first of ``bases`` that resolves, computed by the harness (the CI fixer
+    cannot run git)."""
+    for base in bases:
+        try:
+            diff = gitops.diff_text(worktree, base, "HEAD")
+        except gitops.GitError:
+            continue
+        return clip_diff(diff, CI_DIFF_LIMIT) if diff.strip() else "(no changes against the base)"
+    return "(the branch's diff could not be computed)"
+
+
+def fix_ci_prompt(settings: Settings, worktree: Path, *, branch: str, checks: str, log: str,
+                  bases: list[str]) -> str:
+    """The CI fixer's task: the failing log excerpt and the branch's diff, which the harness gathered. The harness
+    also runs the tests; the worker is not told to run anything."""
+    return prompt("fix_ci", settings, branch=branch, checks=checks, log=log, diff=ci_diff(worktree, bases),
+                  tests=tests_command(settings) or "no test command configured")
+
+
 def review_pr(settings: Settings, pr: str, *, cwd: Path, log_dir: Path, post: bool = False) -> dict[str, Any]:
     info = json.loads(gh("pr", "view", pr, "--json", "title,body", cwd=cwd).stdout)
-    diff = gh("pr", "diff", pr, cwd=cwd).stdout
-    if len(diff) > 150_000:
-        diff = diff[:150_000] + "\n… (diff truncated; inspect the rest with git)"
+    diff = clip_diff(gh("pr", "diff", pr, cwd=cwd).stdout)
     call, verdict = review_with_retry(
         lambda text: run_role(settings, "reviewer", text, cwd=cwd, schema=VERDICT_SCHEMA, log_dir=log_dir,
                               wait_for_quota=False),
@@ -185,11 +215,17 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
             raise ShipError("agent/shell configuration appeared or changed in the worktree since the run started ("
                             + ", ".join(changed[:10]) + "); not running the CI fixer; work kept")
         round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
-        result = run_role(settings, executor, prompt(
-            "fix_ci", settings, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),
-            tests=tests_command(settings) or "no test command configured"),
+        result = run_role(settings, executor, fix_ci_prompt(
+            settings, worktree, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),
+            bases=[base]),
             cwd=worktree, log_dir=run.dir, add_dirs=[], timeout=5400, wait_for_quota=False)
         run.save(f"fix_ci.r{round_number + 1}.md", result.text)
+        # After every fixer, the last one included, and before anything is committed or pushed: config the fixer
+        # left (in any letter case) would run on the host the next time anything starts in this worktree.
+        if changed := gitops.agent_config_changes(worktree, config_before):
+            raise ShipError("agent/shell configuration appeared or changed in the worktree since the run started ("
+                            + ", ".join(changed[:10]) + "); not committing or pushing this CI fix and not running "
+                            "the CI fixer again; work kept")
         stage_and_commit(settings, worktree, f"harness {run.id}: fix CI round {round_number + 1}", run)
         if not result.ok:
             raise ShipError(f"CI executor failed in round {round_number + 1}; inspect {result.log_path}; work kept")

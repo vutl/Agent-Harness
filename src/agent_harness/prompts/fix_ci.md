@@ -8,5 +8,10 @@ Failed checks:
 Failure log (tail):
 {log}
 
-Run the tests ({tests}) before finishing. Do not run `git add -A` or commit: the
-harness stages and commits your changes. Final message: the cause and the fix.
+The branch's changes so far (the harness computed this diff; you cannot run commands, and
+files you edit are the only thing you change):
+{diff}
+
+Read and edit files in the working directory. Do not try to run commands: the harness runs
+the tests ({tests}) itself after you finish, and stages and commits your changes. Final
+message: the cause and the fix.

@@ -33,6 +33,9 @@ def host_tests_opt_in(request, monkeypatch):
     use the real rules throughout."""
     if request.node.get_closest_marker("host_gate") is None:
         monkeypatch.setattr(hostexec, "opt_in", lambda settings: True)
+        # The opt-in is also bound to one command (``opt_in_command_refusal``); the stand-in covers whatever command a
+        # mechanics test uses. The binding itself is tested in test_host_gate.py with the real rules.
+        monkeypatch.setattr(hostexec, "opt_in_command_refusal", lambda settings, command, *, record=True: "")
 
 
 @pytest.fixture

@@ -22,6 +22,8 @@ command line (``core.shell_policy``). When several entries match, the strictest 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -92,10 +94,12 @@ class Context:
     policy: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_POLICY))
     approve: Approver | None = None          # None: "ask" decisions are refused (unattended runs)
     bash_timeout: int = 120
-    # Always-on runs: an "ask" call raises ApprovalNeeded instead of being refused. The answer
-    # comes back as call ids in ``approved`` / ``denied`` when the session resumes.
+    # Always-on runs: an "ask" call raises ApprovalNeeded instead of being refused. The answer comes back when the
+    # session resumes: ``approved`` holds (call id, ``call_hash``) pairs, so an approval covers exactly the call
+    # that was shown (the same id with other arguments asks again) and is used up by the call it covers;
+    # ``denied`` holds call ids.
     defer: bool = False
-    approved: set[str] = field(default_factory=set)
+    approved: set[tuple[str, str]] = field(default_factory=set)
     denied: set[str] = field(default_factory=set)
     memory: Any = None                        # core.memory.Memory for the memory tools
     edited: bool = False                      # the session changed files: test runners need an answer
@@ -119,6 +123,27 @@ class Context:
 def subject(call: ToolCall) -> str:
     args = call.arguments
     return str(args.get("command") or args.get("path") or args.get("pattern") or "")
+
+
+def call_hash(call: ToolCall) -> str:
+    """sha256 of the tool name and the canonical JSON of its arguments: what an approval is bound to."""
+    canonical = json.dumps({"tool": call.name, "arguments": call.arguments}, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def needs_terminal(call: ToolCall, root: Path | None) -> bool:
+    """True when only a person at a terminal may approve ``call``: every shell command, and an ``edit`` or ``write``
+    of a protected path (git hooks and config, the harness's and the agents' own config, CI workflows, ``.mcp.json``,
+    a ``.git`` component) or of a secret-looking file. Whatever cannot be judged counts as protected."""
+    if call.name == "bash":
+        return True
+    if call.name in ("edit", "write"):
+        try:
+            return shell_policy.file_decision(call.name, str(call.arguments.get("path") or ""), root)[0] != "allow"
+        except (OSError, ValueError):
+            return True
+    return False
 
 
 def decide(policy: dict[str, str], call: ToolCall, root: Path | None = None, *, edited: bool = False,
@@ -328,10 +353,13 @@ def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, 
         return f"denied by policy: {call.name} {subject(call)}{because}", True
     if call.id in ctx.denied:
         return f"the user declined: {call.name} {subject(call)} (choose another way or ask why)", True
-    if decision == "ask" and call.id not in ctx.approved:
-        if ctx.defer:
+    if decision == "ask":
+        key = (call.id, call_hash(call))
+        if key in ctx.approved:
+            ctx.approved.discard(key)          # one approval, one call
+        elif ctx.defer:
             raise ApprovalNeeded(call, subject(call), reason)
-        if not (ctx.approve and ctx.approve(call, subject(call) + because)):
+        elif not (ctx.approve and ctx.approve(call, subject(call) + because)):
             return f"not approved: {call.name} {subject(call)} (ask the user or choose another way)", True
     _spec, handler = available[call.name]
     if call.name in ("edit", "write") or (call.name == "bash" and decision != "allow"):

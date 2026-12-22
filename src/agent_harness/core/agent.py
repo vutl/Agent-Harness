@@ -56,8 +56,9 @@ class Agent:
         """Continue the conversation in ``messages`` (mutated in place) until the model stops calling tools.
 
         A deferred run (``ctx.defer``) stops with ``stop="approval"`` at the first ``ask`` call: the
-        caller saves ``messages`` and calls ``run`` again with the answer in ``ctx.approved`` or
-        ``ctx.denied``; the unanswered calls of that turn then run before the next model turn."""
+        caller saves ``messages`` and calls ``run`` again with the answer in ``ctx.approved`` (a pair of the call id
+        and ``tools.call_hash``: it covers that exact call, once) or ``ctx.denied`` (call ids); the unanswered calls
+        of that turn then run before the next model turn."""
         usage, turns, text = Usage(), 0, ""
         specs = describe(self.tools)
         try:

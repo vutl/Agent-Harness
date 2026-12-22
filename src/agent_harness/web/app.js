@@ -119,6 +119,7 @@ function renderApprovals(approvals) {
       el("h2", { text: approval.title }),
       el("div", { class: "meta", text: `${kind} · ${approval.session} · ${ago(approval.created)}` }),
       approval.summary ? el("pre", { text: approval.summary }) : null,
+      approval.agent_note ? el("pre", { class: "note", text: "agent's note (untrusted): " + approval.agent_note }) : null,
       terminalOnly ? el("div", { class: "meta", text: `Approve from a terminal: ah approve ${approval.id}` }) : null,
       el("div", { class: "row" },
         approval.action !== "tool" && !terminalOnly ? el("button", { type: "button", text: "View diff", onclick: () => showApprovalDiff(approval) }) : null,

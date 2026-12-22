@@ -65,7 +65,8 @@ CREDENTIAL_STORES = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".c
                      ".password-store", "library/keychains", ".codex", ".claude", ".9router")
 # Paths inside the working directory that change what runs later or what is permitted. Compared
 # case-insensitively (macOS and Windows file systems are); a ".git" component at any depth counts.
-PROTECTED_WRITE = (".agent-harness", ".claude", ".codex", ".github/workflows", ".envrc", ".vscode/tasks.json")
+PROTECTED_WRITE = (".agent-harness", ".claude", ".codex", ".github/workflows", ".envrc", ".mcp.json",
+                   ".vscode/tasks.json")
 # Test runners execute code from the repository. Before the session edits anything that is the user's
 # code; after an edit it is code the agent wrote, so the allow rule turns into ask (``tests_after_edit``).
 TEST_RUNNERS = ("python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test")
@@ -345,6 +346,23 @@ def bash_decision(policy: dict[str, str], command: str, root: Path | None, *,
     return decision, "; ".join(dict.fromkeys(reasons))
 
 
+def protected_path_in_command(command: str, root: Path | None) -> str:
+    """Why an argument of any simple command of ``command`` names a path a write must be asked about (a secret-looking
+    file, a credential store, git hooks and config, the harness's and the agents' own config, CI workflows), or
+    ``""`` when none does. Only arguments are looked at: this is a check for an auto-approval, not a sandbox."""
+    if root is None:
+        return ""
+    for argv in parse(command).commands:
+        for value in _argument_values(argv):
+            try:
+                decision, reason = file_decision("edit", value, root)
+            except (OSError, ValueError):
+                return f"cannot resolve the path argument {value[:60]!r}"
+            if decision != "allow":
+                return reason
+    return ""
+
+
 def file_decision(tool: str, value: str, root: Path | None) -> tuple[str, str]:
     """Protected paths for the file tools: secrets are asked about; edits to files that change what runs
     or what is permitted (git hooks and config, the harness's own config) are asked about."""
@@ -361,7 +379,7 @@ def file_decision(tool: str, value: str, root: Path | None) -> tuple[str, str]:
         folded = inner.casefold()
         if ".git" in folded.split("/"):
             return "ask", f"protected path {inner}"
-        for protected in PROTECTED_WRITE:
+        for protected in (entry.casefold() for entry in PROTECTED_WRITE):
             if folded == protected or folded.startswith(protected + "/"):
                 return "ask", f"protected path {inner}"
     return "allow", ""

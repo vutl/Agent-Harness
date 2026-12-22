@@ -37,7 +37,7 @@ from .core.providers import Message, ProviderError, ToolCall, resolve_key
 from .core.tools import Context, tool_set
 from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
 from .pipeline import Run, load_run, pipeline, research
-from .ship import ShipError, gh_ready, review_pr, ship
+from .ship import ShipError, clip_diff, gh_ready, review_pr, ship
 
 TEMPLATES = PACKAGE_DIR / "templates"
 
@@ -347,6 +347,36 @@ def _chat_target(args: argparse.Namespace, settings: Settings) -> tuple[str, str
     return provider, model
 
 
+def yes_refusal(call: ToolCall, root: Path) -> str:
+    """Why ``ah chat --yes`` does not answer for ``call`` ("" when it does).
+
+    ``--yes`` accepts the ordinary "ask" calls. It never accepts a write to a protected path (git hooks and config,
+    agent and shell config, CI workflows, secret-looking files), an interpreter, script runner or test runner: those
+    run, or change what runs, on this machine with this user's privileges, and are answered one by one."""
+    from .core import shell_policy
+    from .core.tools import needs_terminal, subject
+
+    if call.name in ("edit", "write"):
+        return "writes a protected path" if needs_terminal(call, root) else ""
+    if call.name == "bash":
+        command = subject(call)
+        if runner := shell_policy.runner_in_command(command):
+            return f"{runner} runs code on this machine"
+        if reason := shell_policy.protected_path_in_command(command, root):
+            return f"it touches a protected path ({reason})"
+    return ""
+
+
+def always_rule(call: ToolCall) -> str:
+    """The policy rule that ``a`` (always) adds: this tool with exactly this subject. Policy patterns are globs, so
+    ``* ? [`` in the subject are escaped (``[*]``): a ``rm *`` the user allowed once does not become ``rm`` of
+    anything. The subject is the call's own, never the approver's text with its reason appended."""
+    from .core.tools import subject
+
+    escaped = "".join(f"[{char}]" if char in "*?[" else char for char in subject(call))
+    return f"{call.name}({escaped})"
+
+
 def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
     import uuid
 
@@ -358,15 +388,23 @@ def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
     interactive = args.prompt is None and sys.stdin.isatty()
 
     def approve(call: ToolCall, subject: str) -> bool:
-        if args.yes:
+        refusal = yes_refusal(call, root)
+        if args.yes and not refusal:
             return True
         if not sys.stdin.isatty():
-            return False
-        shown = hostexec.printable(subject)[:200]  # no ANSI escapes or control characters in the prompt
-        answer = input(f"  allow {call.name}: {shown}? [y/N/a=always this] ").strip().lower()
-        if answer == "a":
-            rules[f"{call.name}({subject})"] = "allow"
-        return answer in ("y", "yes", "a")
+            return False  # unattended: what --yes does not cover is not approved
+        # What will run, whole: the tool and the full command (or path and text), no ANSI escapes or control
+        # characters, nothing cut. Then the question.
+        reason = hostexec.approver_reason(call, subject)
+        print("\n" + hostexec.tool_call_text(call.name, call.arguments, reason=reason), flush=True)
+        if args.yes:
+            print(f"  --yes does not cover this call: {refusal}", flush=True)
+        # A write to a protected path, an interpreter or a test runner is answered every time: no "always".
+        options = "[y/N]" if refusal else "[y/N/a=always exactly this]"
+        answer = input(f"  allow this call? {options} ").strip().lower()
+        if answer == "a" and not refusal:
+            rules[always_rule(call)] = "allow"
+        return answer in ("y", "yes") or (answer == "a" and not refusal)
 
     def on_event(kind: str, *event: object) -> None:
         if kind == "reply" and event[0].text:
@@ -595,14 +633,18 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
     else:
         from .pipeline import VERDICT_SCHEMA, prompt, review_with_retry
 
-        base = args.base or settings.section("git").get("base", "main")
-        no_drivers = ("--no-ext-diff", "--no-textconv")  # a repository's diff/textconv programs never run here
-        diff = (gitops.git("diff", *no_drivers, f"{base}...HEAD", cwd=root) + "\n"
-                + gitops.git("diff", *no_drivers, "HEAD", cwd=root))
+        try:
+            base = gitops.check_ref(args.base, "--base") if args.base else gitops.configured_base(settings)
+            diff = (gitops.diff_text(root, base, "HEAD", three_dot=True) + "\n"
+                    + gitops.git_process("diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                                         gitops.IGNORE_SUBMODULES, "HEAD", cwd=root, errors="replace").stdout)
+        except gitops.GitError as exc:
+            print(f"ah review: {exc}", file=sys.stderr)
+            return 1
         call, verdict = review_with_retry(
             lambda text: run_role(settings, "reviewer", text, cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir,
                                   wait_for_quota=False),
-            prompt("pr_review", settings, title=f"working tree vs {base}", body="", diff=diff[:150_000]),
+            prompt("pr_review", settings, title=f"working tree vs {base}", body="", diff=clip_diff(diff)),
             on_invalid=lambda text: run.save("review.invalid.txt", text))
         run.save("review.raw.txt", call.text)
     from .pipeline import approved
@@ -767,13 +809,15 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
     approve = args.func_name == "approve"
     human = False
     if approve and human_only(approval):
-        # Running the repository's test command or a chat session's shell command on the host: only a person at
-        # a terminal can allow it.
+        # Running the repository's test command or a chat session's shell command on the host, or a write to a
+        # protected path: only a person at a terminal can allow it.
         if os.environ.get("AGENT_HARNESS_SURFACE") == "mcp" or not hostexec.tty_available():
-            sys.exit(f"approval {args.id} runs code on this machine unsandboxed (the repository's test command or "
-                     "a shell command); approve it yourself from an interactive terminal "
-                     "(`ah approve` needs a tty), not from a script, an agent or MCP")
-        summary = hostexec.printable(approval["detail"].get("summary") or approval["title"], multiline=True)
+            sys.exit(f"approval {args.id} runs code on this machine unsandboxed or changes what runs later (the "
+                     "repository's test command, a shell command or a write to a protected path); approve it "
+                     "yourself from an interactive terminal (`ah approve` needs a tty), not from a script, an "
+                     "agent or MCP")
+        # What will run, from the stored call itself (the tool and the whole command), not the model's words.
+        summary = hostexec.describe_approval(approval)
         print(summary)
         hostexec.write_tty(summary)  # also on the terminal itself: redirecting stdout cannot hide the command
         if hostexec.read_tty_line(f"Type 'approve {args.id}' to allow it: ") != f"approve {args.id}":
@@ -795,8 +839,10 @@ def cmd_notifications(args: argparse.Namespace, settings: Settings) -> int:
         print("Waiting for you:")
         for approval in pending:
             print(f"  [{approval['id']}] {hostexec.printable(approval['title'])} ({_ago(approval['created'])})")
-            summary = hostexec.printable(approval["detail"].get("summary", ""), multiline=True)
-            for line in summary.strip().splitlines()[:8]:
+            structured = hostexec.structured_tool_approval(approval)
+            summary = hostexec.describe_approval(approval, title_fallback=False)
+            # A tool call is shown whole (a command cut at some line is not what will run).
+            for line in summary.strip().splitlines()[: None if structured else 8]:
                 print(f"      {line}")
             print(f"      ah approve {approval['id']}   ·   ah deny {approval['id']}")
         print()
@@ -900,7 +946,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--provider", help="a [providers.<name>] entry")
     p.add_argument("--model")
     p.add_argument("--tools", choices=("read", "edit"), help="read-only or editing tools (default edit)")
-    p.add_argument("--yes", action="store_true", help="approve every 'ask' action (use with care)")
+    p.add_argument("--yes", action="store_true",
+                   help="approve the ordinary 'ask' actions; writes to protected paths, interpreters, script runners "
+                        "and test runners are still asked (or refused when unattended). Use with care")
     p.add_argument("--max-turns", type=int, default=40)
     p.set_defaults(func=cmd_chat)
 

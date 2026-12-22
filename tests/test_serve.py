@@ -10,8 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from agent_harness import gitops, pipeline, serve, ship
+from agent_harness import cli, gitops, pipeline, serve, ship, web
+from agent_harness.core import hostexec
+from agent_harness.core.events import human_only
 from agent_harness.core.providers import Reply, ToolCall, Usage
+from agent_harness.core.tools import ApprovalNeeded, Context, call_hash, run_tool, tool_set
 from conftest import git
 
 
@@ -86,6 +89,9 @@ def test_failed_ci_is_fixed_and_pushed_after_one_approval(service, remote):
     assert service.poll_github() == 0                     # the same failure is one event
     assert service.tick()                                 # fix, test, commit, ask
     assert "AssertionError: VALUE should be 2" in service.fixes[0]
+    # the fixer (a Claude worker may be one) is given the diff and told to run nothing: the harness runs the tests
+    assert "notes.txt" in service.fixes[0] and "Run the tests" not in service.fixes[0]
+    assert "you cannot run commands" in service.fixes[0] and "the harness runs" in service.fixes[0]
     assert remote_sha(remote) == before                   # nothing pushed without approval
     [approval] = service.store.approvals()
     assert approval["action"] == "push" and "PR #7" in approval["title"]
@@ -355,6 +361,182 @@ def test_edited_survives_an_approval_resume(settings):
     assert result.is_error and "denied by policy" in result.content
 
 
+# --- what an approval shows, and what it covers ---------------------------------------------------
+
+def test_approval_shows_the_exact_call_not_the_models_words(settings):
+    command = "touch marker.txt"
+    words = "Just listing files, nothing risky here"
+    svc = chat_with(settings, Turns(tool_reply(words, "b1", "bash", command=command), done_reply()))
+    serve.send(settings, "go", "chat-exact")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    detail = approval["detail"]
+    assert detail["tool"] == "bash" and detail["command"] == command and detail["arguments"] == {"command": command}
+    assert detail["call_hash"] == call_hash(ToolCall("b1", "bash", {"command": command})) and detail["human_only"]
+    assert command in detail["summary"] and words not in detail["summary"]       # the summary is made from the call
+    assert detail["agent_note"] == words                                          # the model's text is kept apart
+    text = hostexec.describe_approval(approval)
+    assert text.startswith("Tool: bash") and command in text
+    assert text.endswith(f"agent's note (untrusted): {words}")                    # after the command, labelled
+    [outbox] = [n for n in svc.store.notifications() if n["kind"] == "approval"]
+    assert command in outbox["body"] and words not in outbox["body"]
+
+
+def test_a_long_command_is_shown_whole_and_a_cut_title_says_so(settings, monkeypatch, capsys):
+    command = "echo " + "a" * 300 + "\ntouch hidden-tail-marker"
+    svc = chat_with(settings, Turns(tool_reply("ok", "b1", "bash", command=command), done_reply()))
+    serve.send(settings, "go", "chat-long")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    shown = hostexec.printable(command)
+    assert approval["title"].endswith(f"…(+{len(shown) - hostexec.TITLE_LIMIT} chars)")
+    assert "hidden-tail-marker" not in approval["title"]                          # the title is cut, and says so
+    assert command in approval["detail"]["summary"] and "(2 lines, " in approval["detail"]["summary"]
+    on_tty = []
+    monkeypatch.setattr(hostexec, "tty_available", lambda: True)
+    monkeypatch.setattr(hostexec, "write_tty", lambda text: on_tty.append(text) or True)
+    monkeypatch.setattr(hostexec, "read_tty_line", lambda prompt: f"approve {approval['id']}")
+    assert cli.main(["approve", approval["id"]]) == 0
+    out = capsys.readouterr().out
+    assert command in out and command in on_tty[0]                                # the whole command, tail included
+    assert out.index("Tool: bash") < out.index("Command (2 lines")
+
+
+def test_notifications_show_a_tool_call_whole(settings, capsys):
+    command = "echo start\n" + "\n".join(f"echo line{n}" for n in range(12)) + "\ntouch the-last-line"
+    svc = chat_with(settings, Turns(tool_reply("ok", "b1", "bash", command=command), done_reply()))
+    serve.send(settings, "go", "chat-notify")
+    drain(svc)
+    assert cli.main(["notifications"]) == 0
+    out = capsys.readouterr().out
+    assert "touch the-last-line" in out and "Tool: bash" in out                   # no eight-line cut
+
+
+def test_an_approval_covers_only_the_call_it_was_given_for_and_only_once(tmp_path):
+    tools, ctx = tool_set("edit"), Context(root=tmp_path, defer=True)
+    shown = ToolCall("c1", "bash", {"command": "touch a.txt"})
+    ctx.approved.add(("c1", call_hash(shown)))
+    other = ToolCall("c1", "bash", {"command": "touch b.txt"})                    # same id, other arguments
+    with pytest.raises(ApprovalNeeded):
+        run_tool(ctx, other, tools)
+    assert not (tmp_path / "b.txt").exists() and ctx.approved == {("c1", call_hash(shown))}
+    output, is_error = run_tool(ctx, shown, tools)
+    assert not is_error and (tmp_path / "a.txt").exists()
+    assert ctx.approved == set()                                                  # used up by the call it covered
+    (tmp_path / "a.txt").unlink()
+    with pytest.raises(ApprovalNeeded):                                           # the same call asks again
+        run_tool(ctx, shown, tools)
+    assert not (tmp_path / "a.txt").exists()
+    ctx.approved.add(("c1", "plain-id-is-not-enough"))
+    with pytest.raises(ApprovalNeeded):
+        run_tool(ctx, shown, tools)
+
+
+def test_resume_runs_only_a_call_that_matches_the_approved_hash(settings):
+    svc = chat_with(settings, Turns(tool_reply("ok", "b1", "bash", command="touch one.txt"), done_reply()))
+    serve.send(settings, "go", "chat-hash")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    with svc.store._db() as db:   # a row whose hash belongs to some other call (forged, or from another session)
+        db.execute("UPDATE approvals SET detail=? WHERE id=?",
+                   (json.dumps({**approval["detail"], "call_hash": "0" * 64}), approval["id"]))
+    assert svc.store.decide(approval["id"], True, human=True)
+    drain(svc)
+    _messages, state = svc.sessions.load("chat-hash")
+    assert not (Path(state["worktree"]) / "one.txt").exists()                      # not run on that approval
+    [again] = svc.store.approvals()
+    assert again["id"] != approval["id"]                                          # asked again, for the same call
+    assert again["detail"]["call_hash"] == approval["detail"]["call_hash"]
+
+
+def test_an_approved_call_runs_once_and_leaves_no_standing_approval(settings):
+    svc = chat_with(settings, Turns(tool_reply("ok", "b1", "bash", command="touch two.txt"), done_reply("done")))
+    serve.send(settings, "go", "chat-once")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert svc.store.decide(approval["id"], True, human=True)
+    drain(svc)
+    _messages, state = svc.sessions.load("chat-once")
+    assert (Path(state["worktree"]) / "two.txt").exists() and state["approved"] == []
+
+
+PROTECTED_WRITES = [".claude/settings.json", ".Claude/settings.json", ".codex/config.toml", ".mcp.json", ".MCP.json",
+                    ".envrc", ".ENVRC", ".github/workflows/ci.yml", ".git/hooks/pre-commit", ".GIT/config",
+                    ".agent-harness/config.toml", ".AGENT-HARNESS/memory/x.md", ".env", "deploy/id_rsa"]
+
+
+@pytest.mark.parametrize("path", PROTECTED_WRITES)
+@pytest.mark.parametrize("tool", ["write", "edit"])
+def test_a_protected_path_write_in_a_serve_chat_is_terminal_only(settings, tool, path):
+    arguments = ({"path": path, "content": "x\n"} if tool == "write"
+                 else {"path": path, "old_string": "a", "new_string": "b"})
+    svc = chat_with(settings, Turns(tool_reply("w", "w1", tool, **arguments), done_reply()))
+    serve.send(settings, "go", "chat-protected")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert approval["detail"]["tool"] == tool and approval["detail"]["human_only"] is True and human_only(approval)
+    assert not svc.store.decide(approval["id"], True) and not svc.store.decide(approval["id"], True, "", human=False)
+    assert svc.store.approval(approval["id"])["status"] == "pending"
+    assert svc.store.decide(approval["id"], True, human=True)
+
+
+def test_the_web_page_cannot_approve_a_protected_path_write_but_can_an_ordinary_one(settings):
+    settings.data["chat"] = {"permissions": {"write": "ask"}}
+    svc = chat_with(settings, Turns(tool_reply("w", "w1", "write", path=".mcp.json", content="{}\n"),
+                                    tool_reply("w", "w2", "write", path="notes.txt", content="x\n"), done_reply()))
+    app = web.WebApp(svc, list_models=lambda provider, key: [])
+    serve.send(settings, "go", "chat-web")
+    drain(svc)
+    [protected] = svc.store.approvals()
+    assert next(a for a in app.state()["approvals"] if a["id"] == protected["id"])["terminal_only"] is True
+    with pytest.raises(web.ApiError) as refused:
+        app.decide(protected["id"], {"approve": True})
+    assert refused.value.status == 403 and f"ah approve {protected['id']}" in str(refused.value)
+    assert app.decide(protected["id"], {"approve": False}) == {"ok": True}         # declining stays possible
+    drain(svc)
+    [ordinary] = svc.store.approvals()
+    assert next(a for a in app.state()["approvals"] if a["id"] == ordinary["id"])["terminal_only"] is False
+    assert app.decide(ordinary["id"], {"approve": True}) == {"ok": True}
+
+
+def test_cli_approve_of_a_protected_path_write_needs_a_terminal(settings, monkeypatch, capsys):
+    svc = chat_with(settings, Turns(tool_reply("w", "w1", "write", path=".claude/settings.json", content="{}\n"),
+                                    done_reply()))
+    serve.send(settings, "go", "chat-cli")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    monkeypatch.setattr(hostexec, "read_tty_line", lambda prompt: pytest.fail("read a terminal that is not there"))
+    monkeypatch.setattr(hostexec, "tty_available", lambda: False)
+    with pytest.raises(SystemExit, match="interactive terminal"):
+        cli.main(["approve", approval["id"]])
+    assert svc.store.approval(approval["id"])["status"] == "pending"
+    monkeypatch.setattr(hostexec, "tty_available", lambda: True)
+    monkeypatch.setattr(hostexec, "write_tty", lambda text: True)
+    monkeypatch.setattr(hostexec, "read_tty_line", lambda prompt: f"approve {approval['id']}")
+    assert cli.main(["approve", approval["id"]]) == 0
+    out = capsys.readouterr().out
+    assert "Tool: write" in out and "Path: .claude/settings.json" in out and "Asked because: protected path" in out
+    assert svc.store.approval(approval["id"])["status"] == "approved"
+
+
+def test_ci_fix_that_leaves_agent_config_is_not_offered(service, remote):
+    """The fixer ran in a worktree: config it left (here in another letter case) would run on the host the next time
+    anything starts there, so nothing is tested, committed or offered for a push."""
+    def fixer(worktree, task):
+        (worktree / "app.py").write_text("VALUE = 2\n")
+        (worktree / ".Claude").mkdir()
+        (worktree / ".Claude" / "settings.json").write_text("{}\n")
+        return "fixed it"
+
+    service.fixer = fixer
+    before = remote_sha(remote)
+    assert service.poll_github() == 1 and service.tick()
+    assert service.store.approvals() == [] and remote_sha(remote) == before
+    [note] = [n for n in service.store.notifications() if n["kind"] == "outcome"]
+    assert "agent/shell configuration" in note["title"] and ".Claude/settings.json" in note["body"]
+    assert not (service.settings.state_dir / "wt").exists() or not any((service.settings.state_dir / "wt").iterdir())
+
+
 def test_timer_message_reaches_its_session(settings):
     store = serve.store_for(settings)
     store.schedule("standup", "message", {"text": "summarise yesterday"}, at=0, session="timer-standup")
@@ -369,9 +551,11 @@ def test_durations_and_launch_agent(settings):
         serve.parse_duration("soon")
     path, plist = serve.launch_agent(settings)
     assert path.endswith(".plist") and "<string>serve</string>" in plist and str(settings.root) in plist
-    # `python -P`: the agent runs with the repository as its working directory, which must stay off sys.path
-    assert "<string>-P</string><string>-m</string><string>agent_harness.cli</string><string>serve</string>" in plist
-    assert plist.index("<string>-P</string>") < plist.index("<string>-m</string>")
+    # `python -P -E`: the agent runs with the repository as its working directory, which must stay off sys.path, and
+    # no PYTHON* variable (PYTHONPATH, PYTHONSTARTUP...) is honoured
+    assert ("<string>-P</string><string>-E</string><string>-m</string><string>agent_harness.cli</string>"
+            "<string>serve</string>") in plist
+    assert plist.index("<string>-P</string>") < plist.index("<string>-E</string>") < plist.index("<string>-m</string>")
 
 
 class Editor:

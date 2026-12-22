@@ -62,7 +62,7 @@ you already know matter, how to test.
 
 ## Rules
 
-- Read the run's report, plan and diff (`git -C <worktree> diff <base>...HEAD`)
+- Read the run's report, plan and diff (`git -C <worktree> diff --no-ext-diff --no-textconv <base>...HEAD`)
   before shipping or merging. Nothing merges itself unless the project's
   `[git] merge = "auto"` in the user's own config says so (a repository's config cannot set it).
 - Ask the user before `ah ship` or `ah merge` unless they already told you to

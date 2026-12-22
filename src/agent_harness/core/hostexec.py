@@ -8,7 +8,10 @@ the user's privileges and no sandbox. It therefore needs one of two things:
   **only inside a foreground ``ah do`` run** (``foreground_run``, entered by ``pipeline.pipeline``: the one
   context that may also ask for a run approval) **with a person at the terminal** (``tty_available``).
   Orchestrate, goal resume, ``ah serve``, MCP jobs, background processes, threads and every other caller are
-  ``blocked`` with the opt-in set or not, or
+  ``blocked`` with the opt-in set or not. The opt-in is **bound to the command**: with a user-layer
+  ``[projects."<project id>".tests] command`` the effective ``[tests] command`` must equal it; without one, the
+  hash of the command is recorded in the state directory (``host-tests-optin.json``) the first time the opt-in is
+  used and a changed command is refused (the run then asks for its per-run approval, below). Or
 - a **per-run approval** that a foreground ``ah do`` asks for before any model call and the user gives with
   ``ah approve <id>`` from a terminal (never from the web page). The approval is bound to the run, the base
   commit and the exact command. It is held in a ``ContextVar`` set by ``ah do`` only: threads, subprocesses,
@@ -21,9 +24,12 @@ store too. A real sandbox (S3) is the fix; see docs/DESIGN.md.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import sys
@@ -128,9 +134,73 @@ def opt_in(settings: Any) -> bool:
     return isinstance(tests, dict) and tests.get("unsandboxed") is True
 
 
-def opt_in_honoured(settings: Any) -> bool:
-    """The opt-in counts only in a foreground ``ah do`` run; anywhere else it is set and still refused."""
-    return opt_in(settings) and foreground()
+OPT_IN_RECORD = "host-tests-optin.json"
+
+
+def _expand(settings: Any, template: str) -> str:
+    """A test command template with ``{root}`` filled in, as ``pipeline.tests_command`` does."""
+    try:
+        return template.format(root=shlex.quote(str(settings.root)))
+    except (KeyError, IndexError, ValueError):
+        return template
+
+
+def opt_in_pin(settings: Any) -> str | None:
+    """The command the user's opt-in is bound to: ``[projects."<id>".tests] command`` of the **user layer**
+    (``None`` when the user set none). A repository cannot set it (``config`` keeps it apart from the merged
+    ``command``, which a repository can set)."""
+    projects = settings.data.get("projects")
+    project = projects.get(project_id(settings)) if isinstance(projects, dict) else None
+    tests = project.get("tests") if isinstance(project, dict) else None
+    pinned = tests.get("user_command") if isinstance(tests, dict) else None
+    return pinned if isinstance(pinned, str) and pinned.strip() else None
+
+
+def opt_in_command_refusal(settings: Any, command: str, *, record: bool = True) -> str:
+    """Why the opt-in does not cover ``command`` ("" when it does).
+
+    The opt-in is for one command, not for whatever the repository's config says today:
+
+    - with a user-layer ``[projects."<id>".tests] command``, the effective command must equal it;
+    - without one, the hash of the command is recorded in the state directory the first time the opt-in is used
+      (``record=True``) and a different command is refused from then on: the run asks for its per-run approval
+      instead, until the user sets the command in their config or deletes the record."""
+    pinned = opt_in_pin(settings)
+    if pinned is not None:
+        if _expand(settings, pinned) != command:
+            return ("the test command is not the one named by your user-layer "
+                    '[projects."<id>".tests] command')
+        return ""
+    digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
+    path = settings.state_dir / OPT_IN_RECORD
+    try:
+        recorded = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    except (OSError, ValueError):
+        return f"the record of the command the opt-in was first used with ({path}) is unreadable"
+    if recorded is not None:
+        if not (isinstance(recorded, dict) and recorded.get("project") == project_id(settings)
+                and isinstance(recorded.get("command_sha256"), str)):
+            return f"the record of the command the opt-in was first used with ({path}) is malformed"
+        if recorded["command_sha256"] != digest:
+            return (f"the test command changed since the opt-in was first used (record: {path}; set "
+                    '[projects."<id>".tests] command in your user config, or delete the record, to use a new one)')
+        return ""
+    if record:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+            temporary.write_text(json.dumps({"project": project_id(settings), "command_sha256": digest}),
+                                 encoding="utf-8")
+            os.replace(temporary, path)
+        except OSError as error:
+            return f"cannot record the command the opt-in is first used with ({path}): {error}"
+    return ""
+
+
+def opt_in_honoured(settings: Any, command: str = "") -> bool:
+    """The opt-in counts only in a foreground ``ah do`` run, and only for the command it is bound to
+    (``opt_in_command_refusal``); anywhere else it is set and still refused."""
+    return opt_in(settings) and foreground() and not opt_in_command_refusal(settings, command)
 
 
 def _store(settings: Any) -> EventStore:
@@ -162,13 +232,16 @@ def _grant_valid(settings: Any, grant: HostGrant, command: str, cwd: Path) -> st
             or any(detail.get(key) != value for key, value in expected.items()):
         return "the approval does not cover this command"
     pinned = _pinned_base(settings, grant.run_id)
-    if pinned is not None and pinned != grant.base:
+    if pinned is None:
+        # Fail closed: without the run's own record there is nothing to compare the approved base with.
+        return "the run's pinned base cannot be read from its run.json; the approval cannot be checked against it"
+    if pinned != grant.base:
         return f"the run's base moved from {grant.base[:12]} to {pinned[:12]}; the approval was for the first"
     return ""
 
 
 def _pinned_base(settings: Any, run_id: str) -> str | None:
-    """The base commit the run recorded in its ``run.json`` (``None`` while it has not recorded one)."""
+    """The base commit the run recorded in its ``run.json`` (``None`` when the file or the value cannot be read)."""
     try:
         meta = json.loads((settings.state_dir / "runs" / run_id / "run.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -181,7 +254,7 @@ def permission(settings: Any, command: str, cwd: Path) -> Permission:
     """May ``command`` run on the host in ``cwd`` now?"""
     if not command:
         return Permission(True, "not_needed")
-    if opt_in_honoured(settings):
+    if opt_in_honoured(settings, command):
         return Permission(True, "opt_in")
     grant = current_grant()
     why = "there is no approval for this run"
@@ -189,8 +262,11 @@ def permission(settings: Any, command: str, cwd: Path) -> Permission:
         why = _grant_valid(settings, grant, command, cwd)
         if not why:
             return Permission(True, "approved")
-    refused = (" (the user-layer opt-in is set, but only a foreground `ah do` honours it)"
-               if opt_in(settings) else "")
+    refused = ""
+    if opt_in(settings):
+        refused = (" (the user-layer opt-in is set, but only a foreground `ah do` honours it)" if not foreground()
+                   else f" (the user-layer opt-in does not apply: "
+                        f"{opt_in_command_refusal(settings, command, record=False)})")
     return Permission(False, "blocked", f"{POLICY_LINE}; {why}{refused}. Only a foreground `ah do` asks; "
                                         "orchestrate, goal resume, serve, MCP jobs and background work never run "
                                         "host tests until the sandbox (S3) exists")
@@ -250,11 +326,115 @@ def printable(text: Any, *, multiline: bool = False) -> str:
     return "".join(out)
 
 
+TITLE_LIMIT = 120
+PREVIEW_LIMIT = 400
+NOTE_LIMIT = 600
+
+
+def _preview(text: Any, limit: int = PREVIEW_LIMIT) -> str:
+    text = str(text)
+    shown = printable(text[:limit], multiline=True)
+    return shown + (f"\n…(+{len(text) - limit} chars)" if len(text) > limit else "")
+
+
+def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", digest: str = "") -> str:
+    """What a tool call will do, from the call itself (never from the model's words), for an approval prompt: the
+    tool, and for ``bash`` the whole command (every line, with its line count), for ``edit``/``write`` the path and
+    a short preview of the text, otherwise the arguments. Made safe to show by ``printable``."""
+    lines = [f"Tool: {printable(tool)}"]
+    if tool == "bash":
+        command = str(arguments.get("command", ""))
+        count = command.count("\n") + 1
+        lines += [f"Command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):",
+                  printable(command, multiline=True)]
+    elif tool in ("edit", "write"):
+        lines.append(f"Path: {printable(arguments.get('path', ''))}")
+        if tool == "write":
+            content = str(arguments.get("content", ""))
+            lines += [f"Content ({len(content)} characters), start:", _preview(content)]
+        else:
+            lines += ["Replace:", _preview(arguments.get("old_string", ""), 200), "With:",
+                      _preview(arguments.get("new_string", ""), 200)]
+            if arguments.get("replace_all"):
+                lines.append("(every occurrence)")
+    else:
+        dumped = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+        lines.append("Arguments: " + printable(dumped))
+    if reason:
+        lines.append(f"Asked because: {printable(reason)}")
+    if digest:
+        lines.append(f"Call: sha256 {digest[:16]}")
+    return "\n".join(lines)
+
+
+def approver_reason(call: Any, shown: str) -> str:
+    """The policy reason ``tools.run_tool`` appends, in parentheses, to the subject it hands an interactive approver
+    (``ah chat``); "" when there is none."""
+    from .tools import subject
+
+    return shown[len(subject(call)):].strip().removeprefix("(").removesuffix(")")
+
+
+def tool_approval_title(call: Any) -> str:
+    """``tool: subject`` for the approval list; a subject over ``TITLE_LIMIT`` characters is cut with the number of
+    characters left out, so a title never looks complete when it is not."""
+    from .tools import subject
+
+    text = printable(subject(call))
+    if len(text) > TITLE_LIMIT:
+        text = f"{text[:TITLE_LIMIT]}…(+{len(text) - TITLE_LIMIT} chars)"
+    return f"{call.name}: {text}"
+
+
+def tool_approval_detail(call: Any, root: Path | None, reason: str = "", agent_note: str = "") -> dict[str, Any]:
+    """The record stored with a serve chat's tool approval: the full tool name and arguments, ``call_hash`` (what the
+    approval is bound to), whether only a terminal may answer it, and a summary made from the call. The model's own
+    text, if any, is kept apart as ``agent_note`` and shown only as an untrusted note."""
+    from .tools import call_hash, needs_terminal
+
+    arguments = dict(call.arguments)
+    digest = call_hash(call)
+    detail: dict[str, Any] = {
+        "call_id": call.id, "tool": call.name, "arguments": arguments, "call_hash": digest, "reason": reason,
+        "human_only": needs_terminal(call, root),
+        "summary": tool_call_text(call.name, arguments, reason=reason, digest=digest)}
+    if call.name == "bash":
+        detail["command"] = str(arguments.get("command", ""))
+    elif call.name in ("edit", "write"):
+        detail["path"] = str(arguments.get("path", ""))
+        detail["preview"] = str(arguments.get("content" if call.name == "write" else "new_string", ""))[:PREVIEW_LIMIT]
+    if agent_note.strip():
+        detail["agent_note"] = agent_note.strip()[:NOTE_LIMIT]
+    return detail
+
+
+def structured_tool_approval(approval: dict[str, Any]) -> bool:
+    detail = approval.get("detail")
+    return (approval.get("action") == "tool" and isinstance(detail, dict) and bool(detail.get("tool"))
+            and isinstance(detail.get("arguments"), dict))
+
+
+def describe_approval(approval: dict[str, Any], *, title_fallback: bool = True) -> str:
+    """The text a person reads before answering an approval: for a tool call, the tool and the whole command (or
+    path and text) rebuilt from the stored call, then the model's note labelled untrusted; for anything else the
+    stored summary. Multi-line, nothing cut, control characters and escapes removed."""
+    detail = approval.get("detail") or {}
+    if not structured_tool_approval(approval):
+        return printable(detail.get("summary") or (approval.get("title", "") if title_fallback else ""),
+                         multiline=True)
+    text = tool_call_text(detail["tool"], detail["arguments"], reason=str(detail.get("reason") or ""),
+                          digest=str(detail.get("call_hash") or ""))
+    if detail.get("agent_note"):
+        text += "\nagent's note (untrusted): " + printable(detail["agent_note"], multiline=True)
+    return text
+
+
 def _number(value: Any, default: float, minimum: float) -> float:
     try:
-        return max(minimum, float(value))
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return max(minimum, number) if math.isfinite(number) else default
 
 
 def approval_summary(settings: Any, run_id: str, base: str, command: str) -> str:
@@ -288,10 +468,12 @@ def request_run_approval(settings: Any, run: Any, command: str, base: str, *,
         # could otherwise sit behind the approval prompt: it never asks, it never runs the repository's tests.
         raise HostTestsRefused("MCP jobs never run host tests (nobody is at the terminal); run `ah do` yourself "
                                "in a terminal, or wait for the sandbox (S3)")
-    if opt_in_honoured(settings):
+    if opt_in_honoured(settings, command):
         run.meta(host_tests="user_opt_in")
         return None
     clock, sleep, say = clock or time.monotonic, sleep or time.sleep, say or run.log  # looked up now: tests swap time
+    if opt_in(settings) and foreground() and (why := opt_in_command_refusal(settings, command, record=False)):
+        say(f"the user-layer opt-in does not apply: {why}; asking for approval")
     tests = settings.section("tests")
     timeout = min(_number(tests.get("approval_timeout", DEFAULT_TIMEOUT), DEFAULT_TIMEOUT, 0.0), MAX_TIMEOUT)
     poll = _number(tests.get("approval_poll", DEFAULT_POLL), DEFAULT_POLL, MIN_POLL)

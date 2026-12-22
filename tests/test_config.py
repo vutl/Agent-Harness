@@ -502,6 +502,33 @@ def test_repo_limits_can_only_be_lowered(repo, isolated_home):
         assert refused.section("tests")["timeout"] == 1800 and warned(refused, "tests.timeout")
 
 
+@pytest.mark.parametrize("bad", ["nan", "-nan", "inf", "-inf"])
+def test_repo_non_finite_numbers_are_ignored_for_every_limit_and_timeout(repo, isolated_home, bad):
+    project = (f"[tests]\ntimeout = {bad}\n[safety]\nmax_file_mb = {bad}\n[git]\nfix_ci_rounds = {bad}\n"
+               f"[pipeline]\nmax_rounds = {bad}\nplan_rounds = {bad}\n"
+               f'[projects.x.tests]\ntimeout = {bad}\n')
+    settings = layers(repo, isolated_home, project=project)
+    assert settings.section("tests")["timeout"] == 1800 and settings.section("safety")["max_file_mb"] == 5
+    assert settings.section("git")["fix_ci_rounds"] == 2
+    assert (settings.section("pipeline")["max_rounds"], settings.section("pipeline")["plan_rounds"]) == (2, 2)
+    assert "timeout" not in settings.section("projects").get("x", {}).get("tests", {})
+    for path in ("tests.timeout", "safety.max_file_mb", "git.fix_ci_rounds", "pipeline.max_rounds",
+                 "pipeline.plan_rounds", "projects.x.tests.timeout"):
+        assert warned(settings, f"ignored repository {path}", "finite"), path
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("key", ["[tests]\ntimeout", "[tests]\napproval_timeout", "[safety]\nmax_file_mb",
+                                 '[projects."p".tests]\ntimeout'])
+def test_user_layer_non_finite_numbers_are_a_config_error(repo, isolated_home, key, bad):
+    with pytest.raises(config.ConfigError, match="finite"):
+        layers(repo, isolated_home, user=f"{key} = {bad}\n")
+
+
+def test_package_defaults_are_finite():
+    assert list(config._non_finite_paths(config._load(config.PACKAGE_DIR / "defaults.toml"))) == []
+
+
 def test_repo_protect_can_only_add(repo, isolated_home):
     builtin = config.load(repo).protect()
     settings = layers(repo, isolated_home, user='[safety]\nprotect_extra = ["mine"]\n',

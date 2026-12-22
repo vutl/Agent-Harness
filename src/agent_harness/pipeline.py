@@ -22,7 +22,16 @@ from typing import Any
 from . import gitops
 from .config import PACKAGE_DIR, Settings
 from .core import hostexec
-from .engines import BudgetExhausted, QuotaExhausted, combine_usage, empty_usage, quota_tokens, run_role
+from .engines import (
+    BudgetExhausted,
+    QuotaExhausted,
+    WorkerBlocked,
+    codex_roles_refusal,
+    combine_usage,
+    empty_usage,
+    quota_tokens,
+    run_role,
+)
 
 PROMPTS = PACKAGE_DIR / "prompts"
 VERDICT_SCHEMA = PACKAGE_DIR / "schemas" / "verdict.json"
@@ -616,6 +625,11 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         run.log(f"BLOCKED — {reason}")
         return conclude("blocked")
 
+    # Before any model call: a Codex worker with the user's own Codex config loaded does not start in a tree with a
+    # project .codex/ (hooks, MCP servers).
+    if refusal := codex_roles_refusal(settings, worktree, [executor, "reviewer"]):
+        return config_blocked(refusal)
+
     # The host-test policy is checked before the baseline or any model call: without a user opt-in or this
     # run's approval, nothing is spent on a run that could not be tested.
     gate = hostexec.permission(settings, command, worktree)
@@ -822,8 +836,9 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
             outcome = execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
                               tests_override=tests_override, base_ref=base)
         return run, outcome.status
-    except (BudgetExhausted, QuotaExhausted, gitops.WorktreeCollision) as exc:
-        status = {BudgetExhausted: "budget", QuotaExhausted: "quota", gitops.WorktreeCollision: "collision"}
+    except (BudgetExhausted, QuotaExhausted, WorkerBlocked, gitops.WorktreeCollision) as exc:
+        status = {BudgetExhausted: "budget", QuotaExhausted: "quota", WorkerBlocked: "blocked",
+                  gitops.WorktreeCollision: "collision"}
         terminal = next(value for kind, value in status.items() if isinstance(exc, kind))
         run.meta(status=terminal, reason=str(exc))
         run.log(f"stopped: {exc}")

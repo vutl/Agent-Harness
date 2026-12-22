@@ -142,6 +142,108 @@ def test_api_role_is_refused_test_runners_before_any_edit(repo, isolated_home, m
     assert f"! not approved: bash {command}" in result.log_path.read_text()
 
 
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("edit", {"path": ".git/hooks/pre-commit", "old_string": "a", "new_string": "b"}),
+    ("write", {"path": ".github/workflows/ci.yml", "content": "x"}),
+    ("write", {"path": ".envrc", "content": "x"}),
+    ("write", {"path": ".agent-harness/config.toml", "content": "x"}),
+    ("write", {"path": "server.pem", "content": "x"}),
+    ("bash", {"command": "pytest -q"}), ("bash", {"command": "python -m pytest"}),
+    ("bash", {"command": "python3 build.py"}), ("bash", {"command": "node x.js"}), ("bash", {"command": "npm test"}),
+    ("bash", {"command": "make deploy"}), ("bash", {"command": "env FOO=1 python x.py"}),
+    ("bash", {"command": "cp app.py .git/hooks/pre-commit"}), ("bash", {"command": "cat .env"}),
+])
+def test_chat_yes_does_not_cover_protected_writes_interpreters_or_test_runners(tmp_path, tool, arguments):
+    assert cli.yes_refusal(call(tool, **arguments), tmp_path)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("edit", {"path": "src/app.py", "old_string": "a", "new_string": "b"}),
+    ("write", {"path": "notes.txt", "content": "x"}),
+    ("bash", {"command": "mkdir out"}), ("bash", {"command": "git commit -m x"}), ("bash", {"command": "rm old.txt"}),
+])
+def test_chat_yes_still_covers_ordinary_asks(tmp_path, tool, arguments):
+    assert cli.yes_refusal(call(tool, **arguments), tmp_path) == ""
+
+
+def test_chat_always_rule_is_an_exact_match_with_glob_characters_escaped():
+    import fnmatch
+
+    rule = cli.always_rule(call("bash", command="rm *"))
+    assert rule == "bash(rm [*])"
+    policy = {**t.DEFAULT_POLICY, "bash": "ask", rule: "allow"}
+    pattern = rule[len("bash("):-1]
+    assert fnmatch.fnmatchcase("rm *", pattern) and not fnmatch.fnmatchcase("rm foo", pattern)
+    assert not fnmatch.fnmatchcase("rm -rf /", pattern)
+    assert t.decide(policy, call("bash", command="rm foo")) == "ask"
+    for text in ("a?b", "x[0-9]y", "p*q?r[s]", "plain text", "paren) and (more"):
+        exact = cli.always_rule(call("edit", path=text))[len("edit("):-1]
+        assert fnmatch.fnmatchcase(text, exact), text
+        assert not fnmatch.fnmatchcase(text + "z", exact), text
+        assert not fnmatch.fnmatchcase("zz" + text, exact), text
+    # the call's own subject, not the approver's text with the reason appended
+    assert cli.always_rule(call("bash", command="mkdir d1")) == "bash(mkdir d1)"
+
+
+def chat_calls(monkeypatch, isolated_home, *calls):
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "config.toml").write_text('[chat]\nprovider = "openai"\nmodel = "m"\n')
+    scripted = ScriptedProvider(*[reply("", one) for one in calls], reply("done"))
+    monkeypatch.setattr(cli, "api_provider", lambda s, name: scripted)
+
+
+def test_chat_yes_unattended_approves_ordinary_asks_and_refuses_the_rest(repo, isolated_home, monkeypatch, capsys):
+    chat_calls(monkeypatch, isolated_home,
+               call("bash", command="mkdir newdir"),
+               call("write", path=".git/hooks/pre-commit", content="#!/bin/sh\ntouch hooked\n"),
+               call("bash", command="python3 -c 'open(\"ran\", \"w\")'"),
+               call("bash", command="pytest -q"),
+               call("bash", command="cp app.py .git/hooks/pre-push"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert cli.main(["chat", "--yes", "go"]) == 0
+    out = capsys.readouterr().out
+    assert (repo / "newdir").is_dir()                                       # an ordinary ask: approved
+    assert not (repo / ".git" / "hooks" / "pre-commit").exists()            # protected write: not approved
+    assert not (repo / ".git" / "hooks" / "pre-push").exists() and not (repo / "ran").exists()
+    assert out.count("✗ not approved") == 4
+
+
+def test_chat_yes_at_a_terminal_still_asks_and_never_offers_always_for_those(repo, isolated_home, monkeypatch,
+                                                                              capsys):
+    chat_calls(monkeypatch, isolated_home,
+               call("write", path=".git/hooks/pre-commit", content="x"),
+               call("write", path=".git/hooks/pre-commit", content="x"),
+               call("bash", command="mkdir newdir"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    prompts = []
+    answers = iter(["a", "y"])  # "a" is not on offer for a protected write (so it is no answer); "y" allows one call
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or next(answers))
+    assert cli.main(["chat", "--yes", "go"]) == 0
+    out = capsys.readouterr().out
+    assert len(prompts) == 2 and all("a=always" not in prompt for prompt in prompts)  # asked again: no rule was made
+    assert "--yes does not cover this call" in out and out.count("✗ not approved") == 1
+    assert (repo / ".git" / "hooks" / "pre-commit").read_text() == "x"      # only the second, answered "y", ran
+    assert (repo / "newdir").is_dir()                                       # --yes covered the ordinary one
+
+
+def test_chat_always_remembers_exactly_that_command_and_shows_the_whole_command(repo, isolated_home, monkeypatch,
+                                                                                capsys):
+    long_command = "echo " + "x" * 500 + "END"
+    chat_calls(monkeypatch, isolated_home,
+               call("bash", command="mkdir d1"), call("bash", command="mkdir d1"),
+               call("bash", command="mkdir d2"), call("bash", command=long_command))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    prompts = []
+    answers = iter(["a", "n", "n"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or next(answers))
+    assert cli.main(["chat", "go"]) == 0
+    out = capsys.readouterr().out
+    assert (repo / "d1").is_dir() and not (repo / "d2").exists()
+    assert len(prompts) == 3  # mkdir d1 (a), mkdir d1 again: remembered, mkdir d2 (n), the long echo (n)
+    assert "a=always exactly this" in prompts[0]
+    assert "x" * 500 + "END" in out and "508 characters" in out  # the whole command, not cut at 200
+
+
 def test_chat_one_shot(repo, isolated_home, monkeypatch, capsys):
     isolated_home.mkdir(parents=True, exist_ok=True)
     (isolated_home / "config.toml").write_text('[chat]\nprovider = "openai"\nmodel = "m"\n')

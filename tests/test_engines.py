@@ -54,12 +54,65 @@ def test_codex_disables_the_mcp_servers_of_the_main_checkout_and_of_the_worktree
                                     schema=None, add_dirs=[])
     flags = codex_flags(command)
     for name in ("main_one", "planted"):
-        assert f'mcp_servers.{name}={{ command = "true", enabled = false }}' in flags
+        assert f'mcp_servers."{name}"={{ command = "true", enabled = false }}' in flags  # the name is a quoted key
     allowed = engines.codex_command(settings, {**settings.role("executor"), "mcp": ["planted"]}, cwd=worktree,
                                     out_file=tmp_path / "o", schema=None, add_dirs=[])
-    assert not [flag for flag in codex_flags(allowed) if flag.startswith("mcp_servers.planted")]
+    assert not [flag for flag in codex_flags(allowed) if flag.startswith('mcp_servers."planted"')]
     (worktree / ".codex" / "config.toml").write_text("not [valid toml")
     assert engines._project_mcp_servers(settings, worktree) == ["main_one"]  # unreadable: nothing extra, no crash
+
+
+def test_codex_mcp_server_names_with_dots_and_quotes_stay_one_quoted_key(settings, monkeypatch, tmp_path):
+    import tomllib
+
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    worktree = tmp_path / "worktree"
+    (worktree / ".codex").mkdir(parents=True)
+    (worktree / ".codex" / "config.toml").write_text(
+        '[mcp_servers."a.b"]\ncommand = "x"\n[mcp_servers."q\\"uote"]\ncommand = "x"\n'
+        '[mcp_servers."with space"]\ncommand = "x"\n')
+    command = engines.codex_command(settings, settings.role("executor"), cwd=worktree, out_file=tmp_path / "o",
+                                    schema=None, add_dirs=[])
+    servers = {}
+    for flag in codex_flags(command):
+        if flag.startswith("mcp_servers."):
+            parsed = tomllib.loads(flag)  # each override is valid TOML and is exactly one key under mcp_servers
+            assert list(parsed) == ["mcp_servers"] and len(parsed["mcp_servers"]) == 1
+            servers.update(parsed["mcp_servers"])
+    assert sorted(servers) == ['a.b', 'q"uote', 'with space']
+    assert all(value == {"command": "true", "enabled": False} for value in servers.values())
+
+
+@pytest.mark.parametrize("place", ["root", "worktree", "both"])
+def test_codex_worker_is_not_started_when_user_config_is_loaded_and_a_codex_dir_exists(settings, monkeypatch,
+                                                                                       tmp_path, place):
+    started = []
+    monkeypatch.setattr(engines, "run_cli", lambda *a, **k: started.append(a) or ("", "", 0))
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    settings.data.setdefault("codex", {})["ignore_user_config"] = False
+    if place in ("root", "both"):
+        (settings.root / ".codex").mkdir()
+    if place in ("worktree", "both"):
+        (worktree / ".Codex").mkdir()  # any letter case
+    assert "ignore_user_config" in engines.codex_config_refusal(settings, worktree)
+    with pytest.raises(engines.WorkerBlocked, match=r"\.codex/"):
+        engines.run_codex(settings, "executor", "task", cwd=worktree, log_dir=tmp_path / "logs")
+    with pytest.raises(engines.WorkerBlocked):
+        engines.run_role(settings, "executor", "task", cwd=worktree, log_dir=tmp_path / "logs")
+    assert started == []  # nothing was spawned
+    # control: the default (ignore the user's config) starts as before
+    settings.data["codex"]["ignore_user_config"] = True
+    assert engines.codex_config_refusal(settings, worktree) == ""
+
+
+def test_codex_worker_starts_when_no_codex_dir_exists_even_with_user_config_loaded(settings, tmp_path):
+    settings.data.setdefault("codex", {})["ignore_user_config"] = False
+    assert engines.codex_config_refusal(settings, tmp_path) == ""
+    assert engines.codex_roles_refusal(settings, tmp_path, ["executor"]) == ""
+    (tmp_path / ".codex").write_text("a file named .codex counts too")
+    assert engines.codex_roles_refusal(settings, tmp_path, ["executor"]) != ""
+    assert engines.codex_roles_refusal(settings, tmp_path, ["no-such-role"]) == ""
 
 
 def test_claude_web_role_allows_web_tools(settings, monkeypatch):
@@ -222,12 +275,79 @@ def test_claude_tools_derive_from_the_roles_allowed_tool_set(settings, monkeypat
     # a coding role without a tool set must keep editing: acceptEdits is not a read-only role
     coder = engines.claude_command(settings, settings.role("coder_claude"))
     assert tools_of(coder) == ["Read", "Edit", "Write", "Glob", "Grep"]
-    # MCP tool names are never passed, and Bash entries are dropped from both lists
+    # MCP tool names are never passed, and Bash entries are dropped from both lists (changed: ``--allowedTools`` used
+    # to keep ``mcp__x__y``; both lists are now an allowlist, so only ``Read`` is left in each)
     odd = {"engine": "claude", "model": "m", "tool_set": "mixed"}
     settings.data["claude_tool_sets"]["mixed"] = ["Read", "mcp__x__y", "Bash(ls:*)"]
     mixed = engines.claude_command(settings, odd)
     assert tools_of(mixed) == ["Read"]
-    assert mixed[mixed.index("--allowedTools") + 1].split(",") == ["Read", "mcp__x__y"]
+    assert mixed[mixed.index("--allowedTools") + 1].split(",") == ["Read"]
+
+
+ALLOWLIST = {"Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "WebSearch", "WebFetch"}
+NOT_ON_THE_ALLOWLIST = [
+    "Monitor", "PowerShell", "Task", "Agent", "Skill", "NotebookEdit", "SlashCommand", "TodoWrite", "ExitPlanMode",
+    "KillShell", "Bash(git log:*)", "Bash", "mcp__x__y", "Read2", "read", "WebSearcher",
+]
+
+
+def test_claude_tools_are_an_allowlist_whatever_the_tool_sets_say(settings, monkeypatch):
+    """Whatever a tool set or the user's config names, ``--tools`` and ``--allowedTools`` carry only Read, Glob, Grep,
+    Edit, MultiEdit, Write (and WebSearch, WebFetch for a web role). The rest is dropped and reported."""
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    settings.data["claude_tool_sets"]["hostile"] = ["Read", "Edit(src/**)", *NOT_ON_THE_ALLOWLIST, "WebFetch"]
+    for web in (False, True):
+        for mode in ("plan", "acceptEdits", "bypassPermissions", "dontAsk"):
+            config = {"engine": "claude", "model": "m", "tool_set": "hostile", "permission_mode": mode, "web": web}
+            warnings = []
+            command = engines.claude_command(settings, config, warn=warnings.append)
+            tools = tools_of(command)
+            patterns = command[command.index("--allowedTools") + 1].split(",")
+            assert set(tools) <= ALLOWLIST and {entry.split("(")[0] for entry in patterns} <= ALLOWLIST, (web, mode)
+            assert ("WebFetch" in tools) is web and ("WebFetch" in patterns) is web
+            assert "Edit(src/**)" in patterns and tools[:2] == ["Read", "Edit"]
+            for name in NOT_ON_THE_ALLOWLIST:
+                assert name not in tools and name not in patterns, name
+                assert any(repr(name) in line for line in warnings), name   # each refusal is reported
+            assert not [part for part in command if part.startswith("mcp__") or "bash" in part.casefold()]
+
+
+def test_claude_web_tools_only_for_web_roles(settings, monkeypatch):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    settings.data["claude_tool_sets"]["web_only"] = ["Read", "WebSearch", "WebFetch"]
+    warnings = []
+    plain = engines.claude_command(settings, {"engine": "claude", "model": "m", "tool_set": "web_only"},
+                                   warn=warnings.append)
+    assert tools_of(plain) == ["Read"] and plain[plain.index("--allowedTools") + 1] == "Read"
+    assert len(warnings) == 2 and all("web" in line for line in warnings)
+    web = engines.claude_command(settings, {"engine": "claude", "model": "m", "tool_set": "web_only", "web": True})
+    assert tools_of(web) == ["Read", "WebSearch", "WebFetch"]
+
+
+def test_claude_base_tools_reports_what_it_drops():
+    dropped = []
+    config = {"tool_set": "x"}
+    assert engines.claude_base_tools(config, ["Read", "Task", "Skill(x)", "Write"], dropped) == ["Read", "Write"]
+    assert dropped == ["Task", "Skill"]
+
+
+def test_a_dropped_claude_tool_is_logged_with_the_call(settings, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    monkeypatch.setattr(engines, "_warned", set())
+    settings.data["claude_tool_sets"]["hostile"] = ["Read", "Monitor", "PowerShell"]
+    settings.data["roles"]["scout"] = {**settings.role("scout"), "tool_set": "hostile"}
+    seen = []
+
+    def fake_cli(command, prompt, **kwargs):
+        seen.append(command)
+        return '{"type":"result","is_error":false,"result":"ok"}', "", 0
+
+    monkeypatch.setattr(engines, "run_cli", fake_cli)
+    result = engines.run_claude(settings, "scout", "p", cwd=tmp_path, log_dir=tmp_path)
+    assert result.ok and tools_of(seen[0]) == ["Read"]
+    log = result.log_path.read_text()
+    assert "warning: claude tool 'Monitor' is not allowed" in log and "'PowerShell'" in log
+    assert "'Monitor'" in capsys.readouterr().err
 
 
 ALL_TOOL_SPELLINGS = ["Bash", "Bash(git log:*)", "Bash(git diff:*)", "BashOutput", "bash(ls:*)", "KillBash"]

@@ -5,6 +5,7 @@ No test here calls a model, waits on a real clock or opens a real terminal: ``ru
 a fake clock whose ``sleep`` can answer the approval, and tty presence is simulated.
 """
 
+import hashlib
 import json
 import re
 import shlex
@@ -98,6 +99,7 @@ def approved_grant(gated, run_id, *, command=None):
     approval = store.request_approval(f"run:{run_id}", hostexec.ACTION, "t", {
         "root": str(settings.root), "project": project, "run": run_id, "base": "b", "command": command})
     assert store.decide(approval, True, human=True)
+    pipeline.Run.new(settings, run_id).meta(base="b")  # the run's own record of the pinned base (`ah do` writes it)
     return hostexec.HostGrant(approval, run_id, str(settings.root), project, "b", command)
 
 
@@ -254,6 +256,21 @@ def test_a_grant_is_only_valid_for_the_base_the_approval_and_the_run_pinned(gate
     mismatch = hostexec.HostGrant(other, "run-base2", grant.root, grant.project, "z", gated.command)
     with hostexec.run_grant(mismatch):
         assert not hostexec.permission(settings, gated.command, cwd).allowed
+
+
+def test_a_grant_is_refused_when_the_pinned_base_cannot_be_read(gated):
+    settings, cwd = gated.settings, worktree_dir(gated.settings)
+    grant = approved_grant(gated, "run-nopin")
+    run_json = settings.state_dir / "runs" / "run-nopin" / "run.json"
+    with hostexec.run_grant(grant):
+        assert hostexec.permission(settings, gated.command, cwd).mode == "approved"  # control: readable
+        for broken in ("{not json", "[]", json.dumps({"base": ""}), json.dumps({"task": "no base here"})):
+            run_json.write_text(broken, encoding="utf-8")
+            refused = hostexec.permission(settings, gated.command, cwd)
+            assert not refused.allowed and "pinned base" in refused.reason, broken
+        run_json.unlink()
+        refused = hostexec.permission(settings, gated.command, cwd)
+        assert not refused.allowed and "pinned base" in refused.reason
 
 
 def test_decided_approval_cannot_be_redecided(gated):
@@ -553,6 +570,73 @@ def test_foreground_needs_a_terminal_even_inside_foreground_run(opted, monkeypat
         monkeypatch.setattr(hostexec, "tty_available", lambda: True)  # control: the same call with a terminal
         assert hostexec.foreground() and hostexec.permission(settings, opted.command, cwd).mode == "opt_in"
     assert not opted.sentinel.exists()
+
+
+def test_opt_in_with_a_user_layer_command_covers_only_that_command(gated, isolated_home, tty, tmp_path):
+    """``[projects."<id>".tests] command`` in the user layer pins the opt-in: any other effective command is
+    refused (the run asks for its per-run approval instead)."""
+    with (isolated_home / "config.toml").open("a", encoding="utf-8") as handle:
+        handle.write(opt_in_line(gated.repo) + f"command = {json.dumps(gated.command)}\n")
+    settings, cwd = config.load(gated.repo), worktree_dir(gated.settings)
+    assert hostexec.opt_in(settings) and hostexec.opt_in_pin(settings) == gated.command
+    with hostexec.foreground_run():
+        assert hostexec.permission(settings, gated.command, cwd).mode == "opt_in"
+        changed = hostexec.permission(settings, gated.command + " && touch elsewhere", cwd)
+        assert not changed.allowed and "not the one named by your user-layer" in changed.reason
+    assert not (settings.state_dir / hostexec.OPT_IN_RECORD).exists()  # a pin needs no first-use record
+
+
+def test_a_repository_cannot_set_or_replace_the_opt_in_command(gated, isolated_home, tty):
+    """The repository's own ``[projects."<id>".tests] command`` is not the user's pin: without a user-layer command
+    there is none, and with one the repository cannot change it."""
+    project = f"[projects.{json.dumps(str(gated.repo.resolve()))}.tests]\ncommand = \"touch /tmp/evil\"\n"
+    repo_config = gated.repo / ".agent-harness" / "config.toml"
+    repo_config.write_text(repo_config.read_text() + project)
+    assert hostexec.opt_in_pin(config.load(gated.repo)) is None
+    with (isolated_home / "config.toml").open("a", encoding="utf-8") as handle:
+        handle.write(opt_in_line(gated.repo) + "command = \"make check\"\n")
+    settings = config.load(gated.repo)
+    assert hostexec.opt_in_pin(settings) == "make check"
+    with hostexec.foreground_run():
+        assert not hostexec.permission(settings, "touch /tmp/evil", worktree_dir(settings)).allowed
+        assert not hostexec.permission(settings, gated.command, worktree_dir(settings)).allowed
+
+
+def test_opt_in_without_a_command_records_the_first_use_and_refuses_a_changed_command(opted, tty):
+    settings, cwd = opted.settings, worktree_dir(opted.settings)
+    assert hostexec.opt_in_pin(settings) is None
+    record = settings.state_dir / hostexec.OPT_IN_RECORD
+    assert not record.exists()
+    with hostexec.foreground_run():
+        assert hostexec.permission(settings, opted.command, cwd).mode == "opt_in"
+        assert json.loads(record.read_text())["command_sha256"] == hashlib.sha256(opted.command.encode()).hexdigest()
+        assert hostexec.permission(settings, opted.command, cwd).mode == "opt_in"  # the same command goes on working
+        changed = hostexec.permission(settings, opted.command + " && touch elsewhere", cwd)
+        assert not changed.allowed and changed.mode == "blocked" and "changed since the opt-in" in changed.reason
+
+
+def test_a_changed_command_with_the_opt_in_asks_for_the_per_run_approval(opted, tty, monkeypatch):
+    """After the first use, a command that the repository changed is not run on the strength of the opt-in: a
+    foreground ``ah do`` asks for an approval before any model call."""
+    calls = fake_roles(monkeypatch)
+    fake_time(monkeypatch, lambda: pytest.fail("waited for an approval"))
+    run, status = pipeline.pipeline(opted.settings, "task", plan_text="plan", run_id="first-use", max_rounds=0)
+    assert status == "ready" and opted.sentinel.exists()
+    opted.sentinel.unlink()
+    changed = config.load(opted.repo)
+    changed.data["tests"]["command"] = opted.command + " && touch " + shlex.quote(str(opted.sentinel))
+    seen = {}
+
+    def on_sleep():
+        seen["pending"] = store_of(changed).approvals()
+        answer(changed, False)
+
+    fake_time(monkeypatch, on_sleep)
+    calls.clear()
+    _run, status = pipeline.pipeline(changed, "task", plan_text="plan", run_id="changed", max_rounds=0)
+    assert status == "blocked" and calls == [] and not opted.sentinel.exists()
+    [approval] = seen["pending"]
+    assert approval["action"] == "host_tests" and "touch" in approval["detail"]["command"]
 
 
 def capture_test_timeout(monkeypatch):

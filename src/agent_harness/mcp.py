@@ -129,7 +129,8 @@ def _start(settings: Settings, kind: str, argv: list[str], *, task: str | None =
         inputs = settings.state_dir / "tasks"
         task_file, plan_file = inputs / f"{run_id}.md", inputs / f"{run_id}.plan.md"
         created = []
-        command = [sys.executable, "-P", "-m", "agent_harness.cli", *argv, "--run-id", run_id]  # -P: see jobs.start
+        # -P -E: see jobs.start
+        command = [sys.executable, "-P", "-E", "-m", "agent_harness.cli", *argv, "--run-id", run_id]
         try:
             jobs.check_name(settings, run_id)
             for path in (task_file, plan_file):

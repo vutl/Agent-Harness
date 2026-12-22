@@ -122,6 +122,58 @@ def test_local_review_rejects_failed_call(settings, monkeypatch):
     assert cli.cmd_review(Namespace(run_id="local-review", pr=None, base="main", post=False), settings) == 1
 
 
+def test_no_skill_pre_approves_git_or_another_command_that_can_run_code():
+    """``git -C . -c alias.x='!sh ...' x`` runs a shell with no prompt if ``Bash(git -C:*)`` is auto-allowed."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    skills = [*(root / "skills").glob("*/SKILL.md"), root / "src" / "agent_harness" / "templates" / "SKILL.md"]
+    assert len(skills) >= 6
+    interpreters = {"git", "sh", "bash", "zsh", "python", "python3", "node", "env", "xargs", "find", "make", "uv",
+                    "npx", "npm", "perl", "ruby"}
+    for skill in skills:
+        text = skill.read_text(encoding="utf-8")
+        for entry in re.findall(r"^allowed-tools:\s*(.*)$", text.split("---")[1], flags=re.M):
+            commands = {command.rsplit("/", 1)[-1] for command in re.findall(r"Bash\(([^\s:)]+)", entry)}
+            assert not commands & interpreters, (skill, entry)
+        for line in text.splitlines():
+            if "git -C" in line and "diff" in line:  # a documented diff read must not run repository-named programs
+                assert "--no-ext-diff" in line and "--no-textconv" in line, (skill, line)
+    assert "git" not in (root / "skills" / "ship" / "SKILL.md").read_text(encoding="utf-8").split("---")[1]
+
+
+@pytest.mark.parametrize("where", ["config", "flag"])
+def test_local_review_refuses_a_base_that_looks_like_an_option(repo, settings, monkeypatch, capsys, where):
+    from argparse import Namespace
+
+    from agent_harness import engines
+
+    calls = []
+    monkeypatch.setattr(cli, "run_role", lambda *a, **k: calls.append(a) or engines.CallResult(
+        True, '{"verdict":"approve","issues":[]}', "reviewer", "f", "t", 0, None))
+    if where == "config":
+        settings.data["git"]["base"] = "--output=x"
+    base = "--output=x" if where == "flag" else None
+    assert cli.cmd_review(Namespace(run_id="bad-base", pr=None, base=base, post=False), settings) == 1
+    err = capsys.readouterr().err
+    assert "ah review" in err and "refusing" in err and "--output=x" in err
+    assert calls == [] and not (repo / "x").exists()  # no model call, and git never read it as an option
+
+
+def test_local_review_survives_a_non_utf8_file(repo, settings, monkeypatch):
+    from argparse import Namespace
+
+    from agent_harness import engines
+
+    (repo / "app.py").write_bytes("caf\xe9\n".encode("latin-1"))
+    seen = []
+    monkeypatch.setattr(cli, "run_role", lambda s, role, text, **k: seen.append(text) or engines.CallResult(
+        True, '{"verdict":"approve","issues":[]}', "reviewer", "f", "t", 0, None))
+    assert cli.cmd_review(Namespace(run_id="latin1", pr=None, base="main", post=False), settings) == 0
+    assert "caf" in seen[0] and "\ufffd" in seen[0]
+
+
 def test_status_and_runs_show_test_configuration(settings, monkeypatch, capsys):
     from argparse import Namespace
 

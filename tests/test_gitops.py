@@ -166,6 +166,35 @@ def test_protected_paths(settings, path, expected):
     assert gitops.is_protected(path, settings.protect()) is expected
 
 
+@pytest.mark.parametrize("path", [
+    ".Claude/settings.json", ".CLAUDE", ".Codex/config.toml", ".ENVRC", "pkg/.Envrc", ".MCP.json", "a/.Mcp.JSON",
+    ".Env", "Backend/.ENV", "keys/Server.PEM", "Node_Modules/x/y.js",
+    ".agent-harness/config.toml", ".Agent-Harness/Memory/note.md", ".AGENT-HARNESS/state/runs/x",
+])
+def test_protection_ignores_case_and_covers_all_of_agent_harness(settings, path):
+    """``.claude`` must match ``.Claude/settings.json`` on every platform, and the default protect covers all of
+    ``.agent-harness`` (its config, memory and state), not only ``.agent-harness/state``."""
+    assert gitops.is_protected(path, settings.protect()), path
+    assert gitops.protected_violations(settings, [path]), path
+
+
+@pytest.mark.parametrize("path", [".claude/settings.json", ".Claude/settings.json", ".mcp.json", ".MCP.json",
+                                  ".ENVRC", ".Env", ".AGENT-HARNESS/config.toml"])
+def test_stage_safely_refuses_agent_config_in_any_letter_case(repo, settings, path):
+    (repo / "ok.py").write_text("x = 1\n")
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("{}\n")
+    result = gitops.stage_safely(settings, repo)
+    assert result.staged == ["ok.py"]
+    assert dict(result.refused) == {path: "protected path"}
+
+
+def test_ordinary_names_stay_unprotected_after_case_folding(settings):
+    for path in ("src/Claude.py", "docs/Envrc.md", "src/mcp_json.py", "Data/agent_harness.py", ".env.example",
+                 ".ENV.EXAMPLE"):
+        assert not gitops.is_protected(path, settings.protect()), path
+
+
 def test_stage_safely_refuses_symlinks_protected_and_large_files(repo, settings):
     (repo / "app.py").write_text("print('changed')\n")
     (repo / "new.py").write_text("x = 1\n")
@@ -844,3 +873,55 @@ def test_agent_config_fingerprint_records_a_symlink_by_target_and_does_not_follo
     (worktree / ".envrc").unlink()
     os.symlink(tmp_path / "elsewhere", worktree / ".envrc")
     assert gitops.agent_config_changes(worktree, before) == [".envrc"]
+
+
+# --- non-UTF-8 diffs and option-looking refs ------------------------------------------------------------
+
+def test_diff_text_survives_a_non_utf8_file(repo, settings):
+    worktree, base, _branch = gitops.create_worktree(settings, "latin1")
+    (worktree / "notes.txt").write_bytes("caf\xe9 au lait\n".encode("latin-1"))
+    git(worktree, "add", "notes.txt")
+    git(worktree, "commit", "-q", "-m", "latin-1 file")
+    text = gitops.diff_text(worktree, base, "HEAD")
+    assert "caf" in text and "\ufffd" in text and "au lait" in text
+    assert "notes.txt" in gitops.diff_text(worktree, base, "HEAD", stat=True)
+    assert "notes.txt" in gitops.diff_text(worktree, base, "HEAD", three_dot=True)
+
+
+@pytest.mark.parametrize("ref", ["--output=x", "-x", "", "a\nb"])
+def test_refs_that_look_like_options_are_refused(repo, settings, ref):
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.check_ref(ref)
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.diff_text(repo, ref, "HEAD")
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.diff_text(repo, "HEAD", ref)
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.branch_diff(repo, ref, "HEAD")
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.git_fingerprint(repo, ref)
+    assert not (repo / "x").exists()
+
+
+def test_configured_base_and_remote_are_checked_wherever_they_are_used(repo, settings):
+    assert gitops.configured_base(settings) == "main" and gitops.configured_remote(settings) == "origin"
+    worktree, _base, branch = gitops.create_worktree(settings, "badbase")
+    commit(worktree, "feature.py")
+    settings.data["git"]["base"] = "--output=x"
+    with pytest.raises(gitops.GitError, match=r"\[git\] base"):
+        gitops.configured_base(settings)
+    with pytest.raises(gitops.GitError, match=r"\[git\] base"):
+        gitops.merge_locally(settings, branch)
+    with pytest.raises(gitops.GitError, match=r"\[git\] base"):
+        gitops.unsaved_work(settings, worktree, branch)
+    settings.data["git"]["base"] = "main"
+    settings.data["git"]["remote"] = "--upload-pack=touch x"
+    with pytest.raises(gitops.GitError, match=r"\[git\] remote"):
+        gitops.configured_remote(settings)
+    assert not (repo / "x").exists() and not (worktree / "x").exists()
+
+
+def test_merge_locally_refuses_an_option_like_branch(repo, settings):
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.merge_locally(settings, "--output=x")
+    assert not (repo / "x").exists()

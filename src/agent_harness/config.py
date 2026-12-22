@@ -10,9 +10,11 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import subprocess
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -126,11 +128,17 @@ def _table(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _extract_test_options(layer: dict[str, Any]) -> dict[str, Any]:
+def _extract_test_options(layer: dict[str, Any], *, pin_command: bool = False) -> dict[str, Any]:
+    """Move the test opt-outs of every ``projects.<id>.tests`` out of ``layer``. With ``pin_command`` (the user layer)
+    a command written there is also kept, as ``user_command``: the command the user's opt-in is bound to. The
+    merged ``command`` of a project may come from the repository; ``user_command`` never does (a repository may not
+    set it: it is not in ``_REPO_PROJECT_TESTS_KEYS``)."""
     protected = {}
     for project, config in _table(layer.get("projects")).items():
         tests = _table(_table(config).get("tests"))
         options = {key: tests.pop(key) for key in _TEST_OPT_OUTS if key in tests}
+        if pin_command and isinstance(tests.get("command"), str) and tests["command"].strip():
+            options["user_command"] = tests["command"]
         if options:
             protected[project] = {"tests": options}
     return protected
@@ -175,7 +183,8 @@ _REPO_PROJECT_TESTS_KEYS = ("command", "timeout", "baseline")
 # Role keys a repository may set. `max_turns` is lower-only, `effort` must be a known value and `model` must be on
 # the user's `[models] allowed` list (see `_free_role_key`).
 _ROLE_FREE_KEYS = ("model", "effort", "max_turns")
-# `effort` is interpolated into `-c model_reasoning_effort="..."` (Codex) and Claude's effort option: only these.
+# `effort` is interpolated into `-c model_reasoning_effort="..."` of a Codex command line: only these. (A Claude
+# worker's command line takes no effort value from config.)
 KNOWN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 _DEFAULT_MAX_TURNS = 60  # what an api role runs with when its config sets none (engines.py)
 _ROLE_USER_KEYS = ("engine", "gateway", "provider", "fallback")
@@ -185,6 +194,38 @@ _TOOLS_RANK = {"read": 0, "edit": 1, "assistant": 2}
 
 def _rank(order: dict[str, int], value: Any, default: int) -> int:
     return order.get(value, default) if isinstance(value, str) else default
+
+
+def _is_non_finite(value: Any) -> bool:
+    """``nan`` / ``inf`` / ``-inf`` (TOML spells them so): every comparison with ``nan`` is false, so it would slip
+    past a "can only lower" check, and ``inf`` is a limit that never limits."""
+    return isinstance(value, float) and not math.isfinite(value)
+
+
+def _non_finite_paths(value: Any, path: str = "") -> Iterator[str]:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from _non_finite_paths(child, f"{path}.{key}" if path else str(key))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from _non_finite_paths(child, f"{path}[{index}]")
+    elif _is_non_finite(value):
+        yield path
+
+
+def _drop_non_finite(node: Any, path: str, warnings: list[str]) -> None:
+    """Remove every non-finite number from a repository layer (in place), with a warning for each."""
+    if isinstance(node, dict):
+        for key in list(node):
+            if _is_non_finite(node[key]):
+                warnings.append(f"ignored repository {path + '.' if path else ''}{key} = {node.pop(key)}; "
+                                "expected a finite number")
+            else:
+                _drop_non_finite(node[key], f"{path + '.' if path else ''}{key}", warnings)
+    elif isinstance(node, list):
+        node[:] = [item for item in node if not _is_non_finite(item)]
+        for item in node:
+            _drop_non_finite(item, path, warnings)
 
 
 def _ignore_repo(node: dict[str, Any], key: str, path: str, warnings: list[str], why: str = "") -> None:
@@ -446,7 +487,7 @@ def _sanitize_repo_tables(base: dict[str, Any], repo: dict[str, Any], warnings: 
         if not isinstance(node, dict) or key not in node:
             continue
         ceiling = _table(base.get(table)).get(key)
-        if not _typed(ceiling, _NUMBER) or node[key] < 0:
+        if not _typed(ceiling, _NUMBER) or _is_non_finite(node[key]) or node[key] < 0:
             _ignore_repo(node, key, f"{table}.{key}", warnings, "expected a non-negative number")
         elif node[key] > ceiling:
             warnings.append(f"ignored repository {table}.{key} = {node[key]}; a repository can only lower this "
@@ -486,7 +527,8 @@ def _sanitize_repo_tables(base: dict[str, Any], repo: dict[str, Any], warnings: 
                 own = _table(_table(_table(base.get("projects")).get(name)).get("tests")).get("timeout")
                 ceiling = own if _typed(own, _NUMBER) else _table(base.get("tests")).get("timeout")
                 path = f'projects."{name}".tests.timeout'
-                if not _typed(timeout, _NUMBER) or timeout < 0 or not _typed(ceiling, _NUMBER):
+                if not _typed(timeout, _NUMBER) or _is_non_finite(timeout) or timeout < 0 \
+                        or not _typed(ceiling, _NUMBER):
                     _ignore_repo(entry["tests"], "timeout", path, warnings, "expected a non-negative number")
                 elif timeout > ceiling:
                     warnings.append(f"ignored repository {path} = {timeout}; a repository can only lower this "
@@ -500,6 +542,7 @@ def _sanitize_repo(base: dict[str, Any], repo: dict[str, Any], warnings: list[st
 
     ``allowed`` is the user's ``[models] allowed`` list (None when there is none): the only models a repository
     role may name."""
+    _drop_non_finite(repo, "", warnings)
     _sanitize_repo_tables(base, repo, warnings)
     _narrow_tool_sets(base, repo, warnings)
     tool_sets = merge(_table(base.get("claude_tool_sets")), _table(repo.get("claude_tool_sets")))
@@ -533,6 +576,10 @@ def load(start: Path | None = None) -> Settings:
     repo = repo_layers[0] if repo_layers else {}
     warnings = []
 
+    for layer, label in ((package, "package"), (user, "user")):
+        if bad := list(_non_finite_paths(layer)):  # a limit written nan or inf; there is no safe reading of it
+            raise ConfigError(f"{', '.join(bad[:5])} in the {label} layer must be a finite number (not nan or inf)")
+
     package.pop("supervisor", None)
     supervisor = user.pop("supervisor", {})
     if not isinstance(supervisor, dict):
@@ -560,7 +607,7 @@ def load(start: Path | None = None) -> Settings:
             warnings.append(f"ignored repository {key}; configure it in the user layer")
 
     _extract_test_options(package)
-    user_tests = _extract_test_options(user)
+    user_tests = _extract_test_options(user, pin_command=True)
     repo_tests = _extract_test_options(repo)
     for project, config in repo_tests.items():
         for key in config["tests"]:

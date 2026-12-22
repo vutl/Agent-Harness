@@ -41,6 +41,20 @@ def test_same_second_runs_get_distinct_worktrees(settings, monkeypatch):
     assert (first.dir / "task.md").read_text() == "first"
 
 
+def test_run_is_blocked_before_any_model_call_when_codex_would_load_a_project_codex_dir(settings, monkeypatch):
+    seen = fake_roles(monkeypatch, executor_writes=lambda path: (path / "new").write_text("change"))
+    (settings.root / ".codex").mkdir()
+    settings.data.setdefault("codex", {})["ignore_user_config"] = False
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan")
+    meta = pipeline.load_run(settings, run.id)
+    assert status == "blocked" and meta["status"] == "blocked" and ".codex/" in meta["reason"]
+    assert seen == []  # no model call
+    # control: the default setting runs
+    settings.data["codex"]["ignore_user_config"] = True
+    _run, status = pipeline.pipeline(settings, "task", plan_text="plan")
+    assert status == "ready" and seen == ["executor", "reviewer"]
+
+
 def test_generated_run_retries_occupied_worktree_names(settings, monkeypatch):
     stamp = "20261222-010203"
     monkeypatch.setattr(pipeline.time, "strftime", lambda *args: stamp)

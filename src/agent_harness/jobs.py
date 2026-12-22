@@ -48,8 +48,9 @@ def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: P
     meta_path = directory / f"{job_id}.json"
     log_path = directory / f"{job_id}.log"
     # -P: `-m` would otherwise put the current directory (the repository) first on sys.path, and a planted
-    # agent_harness/ there would run on the host.
-    command = [sys.executable, "-P", "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
+    # agent_harness/ there would run on the host. -E: PYTHONPATH, PYTHONHOME, PYTHONSTARTUP... are ignored (they
+    # would run code before our first line); the user site stays (`pip install --user` installs keep working).
+    command = [sys.executable, "-P", "-E", "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
     env = {**os.environ, "AGENT_HARNESS_SURFACE": "mcp"}
     owned: list[Path] = []
     process = None
