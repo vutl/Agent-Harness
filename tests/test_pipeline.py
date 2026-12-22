@@ -843,3 +843,29 @@ def test_execute_unmeasured_only_when_all_usage_is_unknown(settings, monkeypatch
     total_only = pipeline.execute(settings, run=pipeline.Run.new(settings, "total-only"), task="t", plan="p",
                                   executor="executor", max_rounds=0)
     assert total_only.unmeasured_calls == 0 and total_only.tokens_used == 14
+
+
+def test_execute_records_call_counts_in_the_run_meta_after_every_model_call(settings, monkeypatch):
+    """R8: a caller that only sees an exception can still read what the attempt spent."""
+    usage = {"input": 10, "output": 5, "cached": 20, "total": None}
+    seen = []
+
+    def meta(run):
+        return json.loads((run.dir / "run.json").read_text())
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        seen.append((role, meta(run).get("executor_calls", 0), meta(run).get("reviewer_calls", 0)))
+        if role == "reviewer":
+            raise RuntimeError("reviewer crashed")
+        (cwd / "f.py").write_text("x = 1\n")
+        return engines.CallResult(ok=True, text="done", role=role, model="f", account="t", seconds=0, log_path=None,
+                                  usage=usage)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    run = pipeline.Run.new(settings, "meta-count")
+    with pytest.raises(RuntimeError, match="reviewer crashed"):
+        pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=1)
+    assert seen == [("executor", 0, 0), ("reviewer", 1, 0)]  # the executor call was recorded before the reviewer ran
+    recorded = meta(run)
+    assert (recorded["executor_calls"], recorded["reviewer_calls"], recorded["tokens_used"],
+            recorded["unmeasured_calls"]) == (1, 0, 10 + 5 + 2, 0)

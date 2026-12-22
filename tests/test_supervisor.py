@@ -1031,7 +1031,7 @@ def test_fix_base_rebuild_conflict_goes_to_needs_human_without_a_crash(sup_setti
 
 
 def test_error_in_a_backend_run_closes_the_attempt_and_halts_resumably(sup_settings, monkeypatch, repo):
-    """M4: an unexpected exception from backend.run fails the attempt and node; resume continues with the rest."""
+    """M4/R1: an unexpected exception from backend.run fails the attempt, not the node; resume retries it as N+1."""
     roles = Roles(monkeypatch, write_node_file)
     real_execute = pipeline.execute
     state = {"explode": True}
@@ -1053,13 +1053,15 @@ def test_error_in_a_backend_run_closes_the_attempt_and_halts_resumably(sup_setti
     attempt = store.attempt(goal, "a", 1)
     assert attempt["status"] == "failed" and "worktree vanished" in attempt["outcome"]["error"]
     assert set(attempt["usage"]) >= {"tokens_used", "unmeasured_calls"}  # usage is recorded, even if empty
-    assert store.node(goal, "a")["status"] == "failed" and "RuntimeError" in store.node(goal, "a")["result"]["reason"]
+    assert store.node(goal, "a")["status"] == "pending" and store.node(goal, "a")["attempt"] == 1  # attempts remain
+    assert "RuntimeError" in store.node(goal, "a")["result"]["reason"]
     state["explode"] = False
     now[0] += 10_000
     Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
     states = {item["id"]: item["status"] for item in store.nodes(goal)}
-    assert states == {"a": "failed", "b": "done"} and store.goal(goal)["phase"] == "partial"
-    assert roles.executors and {cwd.name.split(".")[1] for _r, _k, cwd in roles.calls} == {"b"}
+    assert states == {"a": "done", "b": "done"} and store.goal(goal)["phase"] == "ready"
+    assert store.node(goal, "a")["attempt"] == 2 and store.attempt(goal, "a", 1)["status"] == "failed"
+    assert roles.executors and {cwd.name.split(".")[1] for _r, _k, cwd in roles.calls} == {"a", "b"}
 
 
 def test_failed_start_before_any_node_leaves_no_goal_and_no_worktree(sup_settings, monkeypatch, repo):
@@ -1167,3 +1169,260 @@ def test_exhaustion_without_usage_adds_nothing(sup_settings, monkeypatch):
         engines.QuotaExhausted("no account")))
     supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
     assert row["usage"]["tokens_used"] == 0 and row["usage"]["unmeasured_calls"] == 0
+
+
+# --- S1a fix round 2 -----------------------------------------------------------------------------------
+
+def flaky_execute_once(monkeypatch):
+    real = pipeline.execute
+    state = {"fail": True}
+
+    def flaky(settings, **kwargs):
+        if state["fail"]:
+            state["fail"] = False
+            raise gitops.GitError("transient: index.lock exists")
+        return real(settings, **kwargs)
+
+    monkeypatch.setattr(pipeline, "execute", flaky)
+
+
+def test_transient_exception_then_resume_merges_both_nodes(sup_settings, monkeypatch, repo):
+    """R1: the attempt that raised is closed as failed, the node goes back to pending, resume runs attempt 2."""
+    roles = Roles(monkeypatch, write_node_file)
+    flaky_execute_once(monkeypatch)
+    now = [1000.0]
+    store = GraphStore(sup_settings.state_dir / "serve.db", clock=lambda: now[0])
+    graph = graph_of(node("a", ["a"]), node("b", ["b"], deps=["a"]))
+    with pytest.raises(gitops.GitError):
+        Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o1").start(
+            graph, approve=approve_hash(graph, sup_settings))
+    goal = only_goal(store)
+    assert store.goal(goal)["phase"] == g.HALTED
+    assert [(item["id"], item["status"], item["attempt"]) for item in store.nodes(goal)] == [
+        ("a", "pending", 1), ("b", "pending", 0)]
+    assert store.attempt(goal, "a", 1)["status"] == "failed"
+    now[0] += 10_000
+    Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    row = store.goal(goal)
+    assert row["phase"] == "ready" and [item["status"] for item in store.nodes(goal)] == ["done", "done"]
+    assert store.node(goal, "a")["attempt"] == 2 and store.node(goal, "b")["attempt"] == 1
+    assert {cwd.name.split(".")[1] for _role, _kw, cwd in roles.calls} == {"a", "b"}
+
+
+def test_exception_on_the_last_attempt_fails_the_node(repo, isolated_home, monkeypatch):
+    """R1: with no attempt left an exception ends the node ``failed``; resume has nothing to retry."""
+    settings = reload(repo, supervisor="[supervisor]\nmax_attempts = 1\n")
+    Roles(monkeypatch, write_node_file)
+    flaky_execute_once(monkeypatch)
+    now = [1000.0]
+    store = GraphStore(settings.state_dir / "serve.db", clock=lambda: now[0])
+    graph = graph_of(node("a", ["a"]))
+    with pytest.raises(gitops.GitError):
+        Supervisor(settings, store=store, clock=lambda: now[0], owner="o1").start(
+            graph, approve=approve_hash(graph, settings))
+    goal = only_goal(store)
+    assert store.node(goal, "a")["status"] == "failed" and store.goal(goal)["phase"] == g.HALTED
+    now[0] += 10_000
+    Supervisor(settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    assert store.node(goal, "a")["status"] == "failed" and store.goal(goal)["phase"] == "failed"
+
+
+def test_start_failing_after_git_worktree_add_removes_the_worktree_and_branch(sup_settings, monkeypatch, repo):
+    """R2: the link step of ``create_worktree`` fails after ``git worktree add`` succeeded."""
+    sup_settings.data["worktree"] = {"link": ["shared"]}
+    (repo / "shared").mkdir()
+
+    def broken(self, *args, **kwargs):
+        raise OSError("cannot link")
+
+    monkeypatch.setattr(type(repo), "symlink_to", broken)
+    supervisor = Supervisor(sup_settings)
+    with pytest.raises(OSError, match="cannot link"):
+        supervisor.start(TWO, approve=approve_hash(TWO, sup_settings))
+    with supervisor.store._db() as db:
+        assert db.execute("SELECT COUNT(*) FROM goals").fetchone()[0] == 0
+    assert git(repo, "branch", "--list", "harness/*") == ""
+    wt = sup_settings.state_dir / "wt"
+    assert not wt.exists() or list(wt.iterdir()) == []
+    assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+@pytest.mark.parametrize("occupied", ["branch", "directory"])
+def test_start_refused_by_a_name_collision_keeps_what_it_did_not_create(sup_settings, monkeypatch, repo, occupied):
+    """R2: only a branch or directory that this start created is removed; a foreign one behind the collision stays."""
+    monkeypatch.setattr(g, "new_goal_id", lambda *args, **kwargs: "gfixed")
+    wt = sup_settings.state_dir / "wt" / "gfixed"
+    if occupied == "branch":
+        git(repo, "branch", "harness/gfixed")
+    else:
+        wt.mkdir(parents=True)
+        (wt / "precious.txt").write_text("mine")
+    supervisor = Supervisor(sup_settings)
+    with pytest.raises(gitops.WorktreeCollision):
+        supervisor.start(TWO, approve=approve_hash(TWO, sup_settings))
+    with supervisor.store._db() as db:
+        assert db.execute("SELECT COUNT(*) FROM goals").fetchone()[0] == 0
+    if occupied == "branch":
+        assert "harness/gfixed" in git(repo, "branch", "--list", "harness/*")
+    else:
+        assert (wt / "precious.txt").read_text() == "mine"
+
+
+@pytest.mark.parametrize("keep", [True, False])
+@pytest.mark.parametrize("ignore", ["none", "all", "dirty"])
+def test_gitlink_in_a_child_is_refused_whatever_diff_ignoresubmodules_says(sup_settings, repo, ignore, keep):
+    """R6a: a gitlink that stays in the final tree, or only in the history, is never merged."""
+    def populate(cwd):
+        git(cwd, "config", "diff.ignoreSubmodules", ignore)
+        git(cwd, "update-index", "--add", "--cacheinfo", f"160000,{git(cwd, 'rev-parse', 'HEAD')},sub")
+        git(cwd, "commit", "-q", "-m", "r1")
+        if keep:
+            (cwd / "sub").mkdir()  # an empty directory at the gitlink path: ``add -A`` keeps the entry
+        else:
+            git(cwd, "update-index", "--force-remove", "sub")
+            git(cwd, "commit", "-q", "-m", "r2")
+        (cwd / "legit.py").write_text("OK = 1\n")  # committed by the test helper
+
+    supervisor, goal, ctx, node_row, attempt = unsafe_setup(sup_settings, repo, populate)
+    result = integrate.merge_node(ctx, node_row, attempt)
+    assert result.status == "fix_created" and "sub: adds a submodule/gitlink" in result.detail
+    assert supervisor.store.goal(goal)["verified_head"] == attempt["base_sha"] == git(repo, "rev-parse", ctx.branch)
+    assert "sub" not in git(repo, "ls-tree", "-r", "--name-only", ctx.branch).splitlines()
+
+
+def test_git_replace_cannot_hide_a_secret_commit(sup_settings, repo):
+    """R6b: a replace ref (it lives in the object store) must not make the checked history differ from the real one."""
+    def populate(cwd):
+        (cwd / "config").mkdir()
+        (cwd / "config/.env.local").write_text("SECRET=1\n")
+        git(cwd, "add", "-f", "-A")
+        git(cwd, "commit", "-q", "-m", "r1")
+        evil = git(cwd, "rev-parse", "HEAD")
+        clean = git(cwd, "commit-tree", git(cwd, "rev-parse", "HEAD~1^{tree}"), "-p", git(cwd, "rev-parse", "HEAD~1"),
+                    "-m", "r1")
+        git(cwd, "replace", evil, clean)
+        os.remove(cwd / "config/.env.local")
+        (cwd / "legit.py").write_text("OK = 1\n")
+
+    supervisor, goal, ctx, node_row, attempt = unsafe_setup(sup_settings, repo, populate)
+    result = integrate.merge_node(ctx, node_row, attempt)
+    assert result.status == "fix_created" and "config/.env.local" in result.detail
+    assert "config/.env.local" not in git(repo, "--no-replace-objects", "log", "--name-only", "--format=",
+                                          ctx.branch).split()
+    assert supervisor.store.goal(goal)["verified_head"] == attempt["base_sha"]
+
+
+@pytest.mark.parametrize("kind", ["shallow", "grafts"])
+def test_integration_refuses_a_history_it_cannot_verify(sup_settings, repo, kind):
+    """R6c: a shallow repository or a grafts file hides commits from ``base..head``: the node needs a human."""
+    supervisor, goal, ctx, node_row, attempt = unsafe_setup(sup_settings, repo, put("ok.txt"))
+    common = repo / ".git"
+    if kind == "shallow":
+        (common / "shallow").write_text(attempt["base_sha"] + "\n")
+    else:
+        (common / "info").mkdir(exist_ok=True)
+        (common / "info" / "grafts").write_text("")
+    result = integrate.merge_node(ctx, node_row, attempt)
+    assert result.status == "halt" and result.goal_status == "history_unverifiable:a" and kind in result.detail
+    assert supervisor.store.node(goal, "a")["status"] == "needs_human"
+    assert supervisor.store.goal(goal)["verified_head"] == attempt["base_sha"] == git(repo, "rev-parse", ctx.branch)
+    assert supervisor.store.effect(f"merge:{goal}.a") is None  # nothing was started
+
+
+def commit_ignore_rules(repo, text="/data\n__pycache__/\n.venv/\nnode_modules/\n"):
+    (repo / ".gitignore").write_text(text)
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-qm", "ignore rules")
+
+
+@pytest.mark.parametrize("keep", [None, '[".tox"]'])
+def test_ignored_artifacts_of_a_test_run_do_not_survive_in_the_integration_worktree(repo, isolated_home, keep):
+    """R7: ``__pycache__`` is ignored, so ``clean -fd`` left it; ``clean -fdx`` removes it, keeping the kept entries."""
+    command = ("mkdir -p __pycache__ .venv .tox && echo poison > __pycache__/p.pyc && echo ok > .venv/ok "
+               "&& echo ok > .tox/ok")
+    settings = reload(repo, tests=command, supervisor=f"[supervisor]\nkeep_ignored = {keep}\n" if keep else "")
+    commit_ignore_rules(repo, "/data\n__pycache__/\n.venv/\n.tox/\n")
+    settings = config.load(repo)
+    supervisor, goal, ctx, node_row, attempt = unsafe_setup(settings, repo, put("legit_other.py"))
+    result = integrate.merge_node(ctx, node_row, attempt)
+    assert result.status == "merged"
+    assert not (ctx.worktree / "__pycache__").exists()
+    kept = {".tox"} if keep else {".venv"}
+    assert {name for name in (".venv", ".tox") if (ctx.worktree / name).exists()} == kept
+    assert git(ctx.worktree, "status", "--porcelain") == ""
+
+
+def test_recover_and_restore_remove_ignored_artifacts_but_not_links_or_kept_entries(sup_settings, repo, tmp_path):
+    """R7: after a failed or aborted merge the ignored leftovers are gone too; links (``./shared_data/``) stay."""
+    commit_ignore_rules(repo)
+    settings = sup_settings
+    settings.data["worktree"] = {"link": ["./shared_data/"]}
+    (repo / "shared_data").mkdir()
+    (repo / "shared_data" / "keep.txt").write_text("keep")
+    supervisor = Supervisor(settings)
+    goal, fence, worktree, branch = make_goal(supervisor, settings, repo, graph_of(node("a", ["a"])))
+    ctx = supervisor._context(fence)
+    assert (worktree / "shared_data").is_symlink()
+    (worktree / "__pycache__").mkdir()
+    (worktree / "__pycache__" / "p.pyc").write_text("poison")
+    (worktree / "node_modules").mkdir()
+    (worktree / "node_modules" / "m.js").write_text("kept")
+    assert integrate.recover(ctx) is False  # nothing to repair; the artifact is removed anyway
+    assert not (worktree / "__pycache__").exists() and (worktree / "node_modules" / "m.js").exists()
+    (worktree / "__pycache__").mkdir()
+    (worktree / "__pycache__" / "p.pyc").write_text("poison")
+    (worktree / "app.py").write_text("changed\n")
+    assert integrate.recover(ctx) is True  # restore path
+    assert not (worktree / "__pycache__").exists() and (worktree / "node_modules" / "m.js").exists()
+    assert (worktree / "shared_data").is_symlink() and (repo / "shared_data" / "keep.txt").read_text() == "keep"
+
+
+def test_usage_of_calls_made_before_an_exhaustion_exception_is_added_to_the_goal(sup_settings, monkeypatch):
+    """R8: the executor call that finished before the reviewer ran into quota counts, plus the exception's tokens."""
+    usage = {"input": 10, "output": 5, "cached": 20, "total": None}  # 17 quota tokens a call
+
+    def fake(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "reviewer":
+            raise engines.QuotaExhausted("limit", usage=usage)
+        write_node_file(cwd)
+        return engines.CallResult(ok=True, text="done", role=role, model="fake", account="t", seconds=0,
+                                  log_path=None, usage=usage)
+
+    monkeypatch.setattr(pipeline, "run_role", fake)
+    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
+    assert row["status"] == "quota_exhausted"
+    assert row["usage"] == {"executor_calls": 1, "reviewer_calls": 0, "tokens_used": 34, "unmeasured_calls": 0}
+    assert supervisor.store.attempt(goal, "a", 1)["usage"] == row["usage"]
+
+
+def test_usage_of_calls_made_before_another_exception_is_added_to_the_goal(sup_settings, monkeypatch):
+    """R8: a generic error carries no usage; what ``execute`` recorded still counts against the call limits."""
+    usage = {"input": 10, "output": 5, "cached": 20, "total": None}
+    state = {"reviews": 0}
+
+    def fake(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "reviewer":
+            state["reviews"] += 1
+            if state["reviews"] == 1:
+                raise RuntimeError("reviewer crashed")
+            return engines.CallResult(ok=True, text=APPROVE, role=role, model="fake", account="t", seconds=0,
+                                      log_path=None, usage=usage)
+        write_node_file(cwd)
+        return engines.CallResult(ok=True, text="done", role=role, model="fake", account="t", seconds=0,
+                                  log_path=None, usage=usage)
+
+    monkeypatch.setattr(pipeline, "run_role", fake)
+    now = [1000.0]
+    store = GraphStore(sup_settings.state_dir / "serve.db", clock=lambda: now[0])
+    graph = graph_of(node("a", ["a"]))
+    with pytest.raises(RuntimeError, match="reviewer crashed"):
+        Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o1").start(
+            graph, approve=approve_hash(graph, sup_settings))
+    goal = only_goal(store)
+    assert store.goal(goal)["usage"] == {"executor_calls": 1, "reviewer_calls": 0, "tokens_used": 17,
+                                         "unmeasured_calls": 0}
+    now[0] += 10_000
+    Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
+    row = store.goal(goal)
+    assert row["phase"] == "ready"
+    assert row["usage"] == {"executor_calls": 2, "reviewer_calls": 1, "tokens_used": 51, "unmeasured_calls": 0}

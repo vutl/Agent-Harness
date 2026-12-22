@@ -139,12 +139,14 @@ def parse(command: str) -> Parsed:
 
 
 def secret_name(path: Path) -> bool:
-    name = path.name.casefold()  # not lower(): "ſecrets.json" and "kubeconﬁg" only fold to the plain names
-    if name.endswith(SECRET_EXAMPLES):
+    # Both foldings: casefold() sees "ſecrets.json" and "kubeconﬁg" as the plain names, while lower() leaves
+    # ".env.ſample" alone. A name is secret when either folding matches; it is an example only when both
+    # foldings end in an example suffix, so a look-alike suffix never turns a secret into an example.
+    names = {path.name.lower(), path.name.casefold()}
+    if all(name.endswith(SECRET_EXAMPLES) for name in names):
         return False
-    if name == ".env" or name.startswith(".env.") or name.endswith(".env"):
-        return True
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in SECRET_NAMES)
+    return any(name == ".env" or name.startswith(".env.") or name.endswith(".env")
+               or any(fnmatch.fnmatchcase(name, pattern) for pattern in SECRET_NAMES) for name in names)
 
 
 def credential_store(path: Path) -> bool:

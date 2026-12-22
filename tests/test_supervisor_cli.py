@@ -158,6 +158,42 @@ def test_git_errors_print_a_clean_message_and_exit_2(cli_repo, tmp_path, monkeyp
     assert "ah goal: worktree gone" in capsys.readouterr().err
 
 
+def test_git_error_after_the_goal_exists_exits_1_and_names_the_resume_command(cli_repo, tmp_path, monkeypatch, capsys):
+    """R5: the goal is halted, not refused: exit 1 and the next step; exit 2 stays for refusals."""
+    from agent_harness import gitops, pipeline
+    from agent_harness.core.graph import GraphStore
+    from agent_harness.supervisor import Supervisor
+
+    Roles(monkeypatch, write_node_file)
+    real = pipeline.execute
+    state = {"fail": True}
+
+    def flaky(settings, **kwargs):
+        if state["fail"]:
+            state["fail"] = False
+            raise gitops.GitError("transient: index.lock exists")
+        return real(settings, **kwargs)
+
+    monkeypatch.setattr(pipeline, "execute", flaky)
+    path = write_graph(tmp_path, TWO)
+    ah("orchestrate", "--graph", path, "--dry-run")
+    digest = graph_hash(capsys.readouterr().out)
+    assert ah("orchestrate", "--graph", path, "--approve", digest) == 1
+    err = capsys.readouterr().err
+    store = GraphStore(config.load(cli_repo).state_dir / "serve.db")
+    with store._db() as db:
+        goal, phase = db.execute("SELECT id, phase FROM goals").fetchone()
+    assert phase == "halted" and "ah orchestrate: transient: index.lock exists" in err
+    assert f"ah goal resume {goal}" in err and "Traceback" not in err
+    # the same for a GitError raised while resuming that goal; an unknown goal is still a refusal
+    monkeypatch.setattr(Supervisor, "resume", lambda self, goal, announce=None: (_ for _ in ()).throw(
+        gitops.GitError("worktree gone")))
+    assert ah("goal", "resume", goal) == 1
+    assert f"ah goal resume {goal}" in capsys.readouterr().err
+    assert ah("goal", "resume", "gnope") == 2
+    assert "ah goal resume" not in capsys.readouterr().err
+
+
 def test_dry_run_shows_what_the_approver_signs_and_escapes_control_characters(cli_repo, tmp_path, capsys):
     value = graph_of({**node("a", ["a"]), "task": "add the module\x1b[2J\u202e", "done_when": "tests pass"},
                       node("b", ["b"]))

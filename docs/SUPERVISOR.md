@@ -982,8 +982,15 @@ Deviations from the design above:
   "index changed during tests". The commit is made from the snapshot tree with `commit-tree`.
 - **Test artifacts.** The integration worktree counts as dirty on tracked changes only. After every
   integration test run (and the goal baseline and final verify), after an abort and in `recover()`,
-  untracked non-ignored files are removed with `git clean -fd` (never `-x`; every `[worktree] link`
-  entry is excluded and `clean` does not follow symlinks, so link targets are never touched).
+  untracked and ignored files are removed with `git clean -fdx`, so a test artifact such as
+  `__pycache__` cannot survive into a later merge. Kept: every `[worktree] link` entry (normalised:
+  `./data/` is `data`) and every entry of the user-layer list `[supervisor] keep_ignored` (default
+  `[".venv", "node_modules"]`; a repository value is ignored with a warning). `clean` does not follow
+  symlinks, so link targets are never touched. Residual risk: a kept directory can still be poisoned by
+  the tests until they run sandboxed (S3).
+- **History that cannot be checked.** Raw diff and log calls pass `--ignore-submodules=none`, git runs
+  with `GIT_NO_REPLACE_OBJECTS=1`, and a node is `needs_human` (`history_unverifiable:<node>`) when the
+  repository is shallow or has `info/grafts`.
 - **Recovery.** `recover()` aborts any merge, moves a branch ref that is ahead of `verified_head` back
   with a fenced compare-and-swap `update-ref` (only unverified commits are dropped; a branch that is
   not based on `verified_head`, or a detached HEAD, is `needs_human`), resets the integration worktree

@@ -140,13 +140,15 @@ def test_more_secret_names(path, root):
     assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", "read", {"path": path}), root) == "ask"
 
 
-@pytest.mark.parametrize("name", ["ſecrets.json", "kubeconﬁg", "id_rſa", "ſerver.PEM", "ID_RSA", ".ENV", "x.ENV.LOCAL"])
+@pytest.mark.parametrize("name", ["ſecrets.json", "kubeconﬁg", "id_rſa", "ſerver.PEM", "ID_RSA", ".ENV", "x.ENV.LOCAL",
+                                  ".env.ſample", "id_rsa.ſample", ".env.diſt"])
 def test_secret_names_are_matched_after_casefolding(name):
     """Unicode case folding (long s, the fi ligature) must not hide a secret-shaped name."""
     from pathlib import Path
 
     assert sp.secret_name(Path("dir") / name), name
-    for ordinary in ("secret_notes.py", "kubeconfig.example", "id_rsa.sample", "config.py", "ſecret.py"):
+    for ordinary in ("secret_notes.py", "kubeconfig.example", "id_rsa.sample", "config.py", "ſecret.py",
+                     ".env.example"):
         assert not sp.secret_name(Path(ordinary)), ordinary
 
 

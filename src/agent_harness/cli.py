@@ -465,14 +465,17 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
     _print_graph(validated)
     if args.dry_run:
         return 0
+    supervisor = Supervisor(settings)
     try:
-        goal = Supervisor(settings).start(graph, approve=args.approve, spec=args.goal or "")
+        goal = supervisor.start(graph, approve=args.approve, spec=args.goal or "")
     except ApprovalRefused as exc:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
         print(validated.graph_hash)
         return 2
     except (StartRefused, GraphError, gitops.GitError) as exc:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
+        if isinstance(exc, gitops.GitError) and supervisor.resumable(supervisor.last_goal):
+            return _halted(supervisor.last_goal)  # the goal row exists: this is a halt, not a refusal
         return 2
     except LeaseLost as exc:
         print(f"ah orchestrate: {exc}; stopped without further writes", file=sys.stderr)
@@ -504,6 +507,11 @@ def _print_graph(validated: Any) -> None:
     if graph.get("shared_files"):
         print(f"  shared_files: {graph['shared_files']}")
     print("budget " + json.dumps(validated.limits, sort_keys=True))
+
+
+def _halted(goal: str) -> int:
+    print(f"goal {goal} is halted and can continue: ah goal resume {goal}", file=sys.stderr)
+    return 1
 
 
 def _print_goal(settings: Settings, goal: str) -> int:
@@ -539,6 +547,8 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
             "resuming: finished attempts are merged again; attempts still running are discarded and re-run as N+1"))
     except (StartRefused, gitops.GitError) as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
+        if isinstance(exc, gitops.GitError) and supervisor.resumable(args.id):
+            return _halted(args.id)
         return 2
     except LeaseLost as exc:
         print(f"ah goal: {exc}; stopped without further writes", file=sys.stderr)

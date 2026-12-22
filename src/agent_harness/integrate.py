@@ -16,7 +16,11 @@ For each finished coding node, under the integrator lock and the goal fence:
    ``update-ref <new> <expected-old>`` and write ``verified_head``, the ``verified`` receipt and node
    ``done`` in one transaction.
 
-Untracked files that the tests leave behind are removed with ``git clean -fd`` (never ``-x``).
+Whatever the tests leave behind in the integration worktree, untracked or ignored (``__pycache__``, build
+output), is removed with ``git clean -fdx`` after every test run, abort, restore and recovery, so an artifact
+cannot survive into a later merge. Kept: the ``[worktree] link`` entries and ``[supervisor] keep_ignored``
+(default ``.venv``, ``node_modules``); ``clean`` never follows symlinks, so a link target is never touched.
+Residual risk: a kept directory can still be poisoned by the tests until they run sandboxed (S3).
 
 Failure aborts the merge, never rewrites history, and creates at most one ``fix`` node per node.
 Recovery resets the worktree to ``verified_head`` and lets the merge run again: it never adopts an
@@ -95,14 +99,18 @@ def _merging(ctx: Context) -> bool:
 
 def _dirty(ctx: Context) -> list[str]:
     """Tracked changes (staged or not). Untracked files are test artifacts: ``_restore`` cleans them."""
-    links = {path.strip("/") for path in ctx.settings.section("worktree").get("link") or []}
+    links = set(gitops.link_entries(ctx.settings))
     return [path for _status, path in gitops.changed_paths(ctx.worktree, untracked=False)
             if not (path.strip("/") in links and (ctx.worktree / path).is_symlink())]
 
 
 def _clean(ctx: Context) -> None:
-    """Remove untracked, non-ignored files (``git clean -fd``, never ``-x``, keeping the link entries)."""
-    gitops.clean_untracked(ctx.settings, ctx.worktree)
+    """Remove untracked and ignored files (``git clean -fdx``), keeping the link and ``keep_ignored`` entries."""
+    clean_artifacts(ctx.settings, ctx.worktree)
+
+
+def clean_artifacts(settings: Settings, worktree: Path) -> None:
+    gitops.clean_untracked(settings, worktree, keep=budget.keep_ignored(settings))
 
 
 def _restore(ctx: Context, verified: str) -> None:
@@ -112,8 +120,8 @@ def _restore(ctx: Context, verified: str) -> None:
     database commit never happened, or a commit made behind our back) is moved back with a fenced
     compare-and-swap ``update-ref``: only commits that were never verified are dropped, because
     children branch only from ``verified_head``. Anything else (the branch is not based on
-    ``verified``, HEAD is detached) raises ``NeedsHuman``. Untracked files are removed with
-    ``clean -fd`` (never ``-x``).
+    ``verified``, HEAD is detached) raises ``NeedsHuman``. Untracked and ignored files are removed
+    with ``clean -fdx`` (``keep_ignored`` and link entries stay).
     """
     if _git(ctx, "symbolic-ref", "-q", "HEAD", check=False) != ctx.ref:
         raise NeedsHuman(f"integration worktree is not on {ctx.branch}")
@@ -247,6 +255,9 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
         with store.transaction(fence) as tx:
             tx.set_node(node_id, g.DONE, expect=g.MERGING, ended=tx.now)
         return MergeResult("merged", sha=receipt["sha"])
+    unverifiable = gitops.history_unverifiable(ctx.worktree)
+    if unverifiable:
+        return _halt_node(ctx, node, g.NEEDS_HUMAN, f"history_unverifiable:{node_id}", unverifiable)
     if _merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified:
         raise NeedsHuman("integration worktree is not at the verified head; run recovery first")
 
@@ -266,8 +277,11 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     # What the child introduced (against the merge-base, so later merges are not reported as reversed
     # changes) and what the merge staged against HEAD (= verified_head, since nothing is committed yet).
     fork = gitops.merge_base(ctx.worktree, verified, child)
-    changed = _names(gitops.git("diff", "--name-only", "-z", "--no-renames", f"{fork}..{child}", cwd=ctx.worktree))
-    staged = _names(gitops.git("diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD", cwd=ctx.worktree))
+    ignore = gitops.IGNORE_SUBMODULES
+    changed = _names(gitops.git("diff", "--name-only", "-z", "--no-renames", ignore, f"{fork}..{child}",
+                                cwd=ctx.worktree))
+    staged = _names(gitops.git("diff", "--cached", "--name-only", "-z", "--no-renames", ignore, "HEAD",
+                               cwd=ctx.worktree))
     problems = (gitops.history_problems(settings, ctx.worktree, fork, child)
                 + gitops.unsafe_changes(settings, ctx.worktree, fork, child)
                 + gitops.unsafe_staged(settings, ctx.worktree)
@@ -360,6 +374,6 @@ def goal_baseline(settings: Settings, worktree: Path, base_sha: str, log_dir: Pa
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / "baseline.tests.log"
     result = run_tests_outcome(settings, worktree, log)
-    gitops.clean_untracked(settings, worktree)
+    clean_artifacts(settings, worktree)
     failing = sorted(failing_tests(log.read_text(encoding="utf-8"))) if result.outcome == "failed" else []
     return {"base_sha": base_sha, "outcome": result.outcome, "failing": failing}

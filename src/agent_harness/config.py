@@ -167,6 +167,9 @@ def load(start: Path | None = None) -> Settings:
         {"approve_plan": "always", "interactive_reserve": 0.3, "fallback": {"read": "route", "code": "route"}},
         supervisor,
     )
+    keep = supervisor.get("keep_ignored")
+    if keep is not None and (not isinstance(keep, list) or not all(isinstance(item, str) for item in keep)):
+        raise ConfigError("supervisor.keep_ignored must be a list of paths")
     approval = supervisor["approve_plan"]
     if approval in ("risk_based", "preauthorized"):
         raise ConfigError(f"supervisor.approve_plan {approval!r}: not implemented yet")

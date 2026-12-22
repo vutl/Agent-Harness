@@ -594,6 +594,98 @@ def test_clean_untracked_keeps_ignored_and_links(repo, settings, tmp_path):
     assert (target / "keep.txt").read_text() == "keep"
 
 
+def test_link_entries_are_normalised():
+    assert gitops.normalise_entries(["./data", "data/", ".//data//", "a/./b/", "", ".", "/", "x"]) == [
+        "data", "a/b", "x"]
+
+
+def test_clean_keeps_link_entries_written_with_dots_and_slashes(repo, settings, tmp_path):
+    """R3: ``./data`` and ``extra/`` used to build ``-e /./data`` and ``-e /extra/`` and the link was removed."""
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep")
+    settings.data["worktree"] = {"link": ["./extra_link", "other_link//", ".//third_link/"]}
+    for name in ("extra_link", "other_link", "third_link"):
+        (repo / name).symlink_to(target)  # untracked and not ignored: only the link rule protects them
+    (repo / "junk.txt").write_text("x")
+    gitops.clean_untracked(settings, repo)
+    assert all((repo / name).is_symlink() for name in ("extra_link", "other_link", "third_link"))
+    assert not (repo / "junk.txt").exists() and (target / "keep.txt").read_text() == "keep"
+    gitops.clean_untracked(settings, repo, keep=[])  # the same with the ignored files cleaned too
+    assert all((repo / name).is_symlink() for name in ("extra_link", "other_link", "third_link"))
+
+
+def test_clean_with_keep_removes_ignored_files_except_kept_entries_and_links(repo, settings, tmp_path):
+    """R7: ``keep`` switches to ``clean -fdx``; the kept entries and the link entries survive, targets are untouched."""
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep")
+    (repo / ".gitignore").write_text("/data\n__pycache__/\n.venv/\nnode_modules/\n*.log\n")
+    git(repo, "commit", "-aqm", "ignore")
+    settings.data["worktree"] = {"link": ["./data/"]}
+    (repo / "data").symlink_to(target)
+    (repo / "__pycache__").mkdir()
+    (repo / "__pycache__" / "p.pyc").write_text("poison")
+    (repo / "pkg" / "__pycache__").mkdir(parents=True)
+    (repo / "pkg" / "__pycache__" / "q.pyc").write_text("poison")
+    (repo / "run.log").write_text("log")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "bin").write_text("kept")
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "m.js").write_text("kept")
+    (repo / "junk.txt").write_text("x")
+    gitops.clean_untracked(settings, repo, keep=[".venv", "./node_modules/"])
+    assert not (repo / "__pycache__").exists() and not (repo / "pkg" / "__pycache__").exists()
+    assert not (repo / "run.log").exists() and not (repo / "junk.txt").exists()
+    assert (repo / ".venv" / "bin").read_text() == "kept" and (repo / "node_modules" / "m.js").exists()
+    assert (repo / "data").is_symlink() and (target / "keep.txt").read_text() == "keep"
+    assert (repo / "app.py").exists() and (repo / ".git").exists()
+
+
+@pytest.mark.parametrize("ignore", ["none", "all", "dirty", "untracked"])
+def test_gitlinks_are_seen_whatever_diff_ignoresubmodules_says(repo, settings, ignore):
+    """R6a: a repository setting must not hide a gitlink from the raw diff and log calls the checks rely on."""
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "config", "diff.ignoreSubmodules", ignore)
+    git(repo, "checkout", "-q", "-b", "child")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},sub")
+    assert any("sub: stages a submodule/gitlink" in problem for problem in gitops.unsafe_staged(settings, repo))
+    git(repo, "commit", "-qm", "gitlink")
+    assert [entry.path for entry in gitops.branch_diff(repo, base)] == ["sub"]
+    assert any("sub: adds a submodule/gitlink" in p for p in gitops.unsafe_changes(settings, repo, base, "HEAD"))
+    assert any("sub: adds a submodule/gitlink" in p for p in gitops.history_problems(settings, repo, base, "HEAD"))
+    git(repo, "update-index", "--force-remove", "sub")
+    git(repo, "commit", "-qm", "drop it again")  # gone from the final tree, still in the history
+    assert gitops.unsafe_changes(settings, repo, base, "HEAD") == []
+    assert any("sub: adds a submodule/gitlink" in p for p in gitops.history_problems(settings, repo, base, "HEAD"))
+
+
+def test_git_calls_ignore_replace_refs(repo):
+    """R6b: ``git replace`` must not change which commit a check reads."""
+    (repo / "x.txt").write_text("x")
+    git(repo, "add", "x.txt")
+    git(repo, "commit", "-qm", "real")
+    real = git(repo, "rev-parse", "HEAD")
+    fake = git(repo, "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-m", "fake")
+    git(repo, "replace", real, fake)
+    assert git(repo, "log", "-1", "--format=%s", real) == "fake"  # a plain git sees the replacement
+    assert gitops.git("log", "-1", "--format=%s", real, cwd=repo) == "real"
+    assert gitops.git_process("log", "-1", "--format=%s", real, cwd=repo).stdout.strip() == "real"
+
+
+def test_history_unverifiable_for_shallow_and_grafted_repositories(repo):
+    """R6c: parents that are cut or replaced hide commits from ``base..head``: fail closed."""
+    assert gitops.history_unverifiable(repo) == ""
+    common = repo / ".git"
+    (common / "shallow").write_text(git(repo, "rev-parse", "HEAD") + "\n")
+    assert "shallow" in gitops.history_unverifiable(repo)
+    (common / "shallow").unlink()
+    assert gitops.history_unverifiable(repo) == ""
+    (common / "info").mkdir(exist_ok=True)
+    (common / "info" / "grafts").write_text("")
+    assert "grafts" in gitops.history_unverifiable(repo)
+
+
 def test_history_problems_sees_a_path_added_and_deleted_in_the_branch(repo, settings):
     base = git(repo, "rev-parse", "HEAD")
     git(repo, "checkout", "-q", "-b", "child")

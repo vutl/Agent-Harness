@@ -60,6 +60,19 @@ def option(settings: Settings, key: str) -> Any:
     return value if value is not None else OPTIONS[key]
 
 
+KEEP_IGNORED = (".venv", "node_modules")
+
+
+def keep_ignored(settings: Settings) -> list[str]:
+    """Ignored paths that survive the clean of the integration worktree (user layer ``[supervisor] keep_ignored``)."""
+    value = _supervisor(settings).get("keep_ignored")
+    if value is None:
+        return list(KEEP_IGNORED)
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("[supervisor] keep_ignored must be a list of paths")
+    return list(value)  # normalised (and empty entries dropped) where it is used
+
+
 def empty_usage() -> dict[str, int]:
     return {"executor_calls": 0, "reviewer_calls": 0, "tokens_used": 0, "unmeasured_calls": 0}
 

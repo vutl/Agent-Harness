@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 SYMLINK_MODE = "120000"
 GITLINK_MODE = "160000"
+# ``diff.ignoreSubmodules = all`` (or ``submodule.<name>.ignore``) in a repository's config would hide a gitlink
+# from every raw diff below; the explicit option wins over both.
+IGNORE_SUBMODULES = "--ignore-submodules=none"
 
 
 class GitError(RuntimeError):
@@ -42,10 +45,12 @@ class GitFingerprintError(GitError):
 
 
 def git_process(*args: str, cwd: Path, check: bool = False) -> subprocess.CompletedProcess[str]:
+    # GIT_NO_REPLACE_OBJECTS: a ``refs/replace`` ref (it travels with the object store) must not let a checked
+    # commit look different from the one that a merge or a push really brings in.
     return subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *args],
         cwd=cwd, capture_output=True, text=True, check=check,
-        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"},
+        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"},
     )
 
 
@@ -54,6 +59,21 @@ def git(*args: str, cwd: Path, check: bool = True) -> str:
     if check and completed.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {completed.stderr.strip() or completed.stdout.strip()}")
     return completed.stdout if "-z" in args else completed.stdout.strip()
+
+
+def normalise_entries(entries: Any) -> list[str]:
+    """Repo-relative entries without ``./``, duplicate or trailing slashes (``./data//`` → ``data``); no empty ones."""
+    result: list[str] = []
+    for entry in entries or []:
+        parts = [part for part in str(entry).split("/") if part not in ("", ".")]
+        if parts and "/".join(parts) not in result:
+            result.append("/".join(parts))
+    return result
+
+
+def link_entries(settings: Settings) -> list[str]:
+    """The normalised ``[worktree] link`` entries."""
+    return normalise_entries(settings.section("worktree").get("link"))
 
 
 def is_protected(path: str, patterns: list[str]) -> bool:
@@ -86,6 +106,10 @@ def path_occupied(path: Path) -> bool:
 
 def _head_refs(cwd: Path, branch: str, format: str) -> list[str]:
     return git("for-each-ref", f"--format={format}", f"refs/heads/{branch}", cwd=cwd).splitlines()
+
+
+def branch_exists(root: Path, branch: str) -> bool:
+    return git_process("show-ref", "--verify", "--quiet", f"refs/heads/{branch}", cwd=root).returncode == 0
 
 
 def check_worktree_names(settings: Settings, run: str, *, branch: str | None = None) -> None:
@@ -194,7 +218,7 @@ def unsaved_work(settings: Settings, worktree: Path, branch: str | None = None) 
         changes = changed_paths(worktree)
     except subprocess.CalledProcessError as exc:
         raise GitError(f"git status: {(exc.stderr or '').strip()}") from exc
-    links = {path.strip("/") for path in settings.section("worktree").get("link") or []}
+    links = set(link_entries(settings))
     paths = [path for _status, path in changes
              if not (path.strip("/") in links and (worktree / path).is_symlink())]
     reasons = []
@@ -305,7 +329,8 @@ def unsafe_staged(settings: Settings, cwd: Path) -> list[str]:
     """Reasons currently staged index entries must not be committed."""
     protect = settings.protect() + list(settings.section("worktree").get("link") or [])
     max_bytes = int(float(settings.section("safety").get("max_file_mb", 5)) * 1024 * 1024)
-    raw = git_process("diff", "--cached", "--raw", "-z", "--no-renames", "HEAD", cwd=cwd, check=True).stdout
+    raw = git_process("diff", "--cached", "--raw", "-z", "--no-renames", IGNORE_SUBMODULES, "HEAD", cwd=cwd,
+                       check=True).stdout
     fields = raw.split("\0")
     problems: list[str] = []
     for index in range(0, len(fields) - 1, 2):
@@ -350,7 +375,8 @@ class DiffEntry:
 
 
 def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
-    raw = git_process("diff", "--raw", "-z", "--no-renames", f"{base}..{head}", cwd=cwd, check=True).stdout
+    raw = git_process("diff", "--raw", "-z", "--no-renames", IGNORE_SUBMODULES, f"{base}..{head}", cwd=cwd,
+                       check=True).stdout
     fields = raw.split("\0")
     entries = []
     for index in range(0, len(fields) - 1, 2):
@@ -378,6 +404,20 @@ def unsafe_changes(settings: Settings, cwd: Path, base: str, head: str = "HEAD")
     return problems
 
 
+def history_unverifiable(cwd: Path) -> str:
+    """Why the history here cannot be checked commit by commit ('' when it can).
+
+    A shallow repository or a ``grafts`` file changes what ``base..head`` contains: parents are cut or
+    replaced, so a commit that a merge brings in may never be listed. Fail closed.
+    """
+    if git("rev-parse", "--is-shallow-repository", cwd=cwd) == "true":
+        return "the repository is shallow: the history of a child cannot be verified"
+    common = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd))
+    if (common / "info" / "grafts").exists():
+        return "the repository has an info/grafts file: the history of a child cannot be verified"
+    return ""
+
+
 def history_problems(settings: Settings, cwd: Path, base: str, head: str) -> list[str]:
     """Problems in any single commit of ``base..head``, not only in their end-to-end diff.
 
@@ -385,8 +425,8 @@ def history_problems(settings: Settings, cwd: Path, base: str, head: str) -> lis
     bring in, so every added or modified entry of every commit is checked: symlinks, gitlinks and
     the full protected set (``protected_violations``). Merge commits are compared with each parent.
     """
-    raw = git_process("log", "-z", "-m", "--raw", "--no-renames", "--no-ext-diff", "--format=",
-                      f"{base}..{head}", cwd=cwd, check=True).stdout
+    raw = git_process("log", "-z", "-m", "--raw", "--no-renames", "--no-ext-diff", IGNORE_SUBMODULES,
+                      "--format=", f"{base}..{head}", cwd=cwd, check=True).stdout
     fields = raw.split("\0")
     problems: list[str] = []
     paths: list[str] = []
@@ -477,17 +517,22 @@ def merge_tree_commit(cwd: Path, first: str, second: str, message: str) -> str:
     return commit_tree(cwd, tree, [first, second], message)
 
 
-def clean_untracked(settings: Settings, cwd: Path) -> None:
-    """Remove untracked, non-ignored files and directories (``git clean -fd``).
+def _exclude_pattern(entry: str) -> str:
+    """``/<entry>`` as a literal, anchored ``git clean -e`` pattern (glob characters escaped)."""
+    return "/" + "".join("\\" + char if char in "\\*?[" else char for char in entry)
 
-    Never ``-x``: ignored files stay. Every ``[worktree] link`` entry is excluded so the runtime
-    links are kept, and ``clean`` does not follow symlinks, so a link target is never touched.
+
+def clean_untracked(settings: Settings, cwd: Path, *, keep: list[str] | None = None) -> None:
+    """Remove untracked files and directories: ``git clean -fd``, or ``-fdx`` when ``keep`` is given.
+
+    Without ``keep`` ignored files stay. With ``keep`` (a list, possibly empty) ignored files go too, except
+    the ``keep`` entries. Either way every ``[worktree] link`` entry is excluded so the runtime links are
+    kept, and ``clean`` does not follow symlinks, so a link target is never touched. Entries are normalised
+    first (``./data`` and ``data/`` are ``data``).
     """
-    args = ["clean", "-fdq"]
-    for entry in settings.section("worktree").get("link") or []:
-        entry = str(entry).strip("/")
-        if entry:
-            args += ["-e", "/" + entry]
+    args = ["clean", "-ffdxq" if keep is not None else "-fdq"]
+    for entry in normalise_entries([*link_entries(settings), *(keep or [])]):
+        args += ["-e", _exclude_pattern(entry)]
     git(*args, cwd=cwd)
 
 

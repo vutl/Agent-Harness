@@ -122,8 +122,9 @@ ah goal resume <goal>                            # after a crash: reclaims an ex
   must be listed in your `[supervisor] allowed_roles.<kind>` (default: `executor` and `coder` for
   `code`), `inputs` and `verify` must stay empty, and a graph file with a duplicate key is refused.
 - `resume` merges a finished attempt again without new model calls, discards attempts that were still
-  running and re-runs them as attempt N+1 (merged nodes stay). An unexpected error parks the goal in
-  phase `halted`, which `resume` accepts. Decomposing a goal into a graph with a model arrives in a
+  running and re-runs them as attempt N+1 (merged nodes stay). An unexpected error closes the attempt
+  as failed, returns the node to `pending` while attempts remain and parks the goal in phase
+  `halted`, which `resume` accepts (`ah orchestrate` then exits 1 and prints `ah goal resume <id>`). Decomposing a goal into a graph with a model arrives in a
   later slice.
 
 ## Chat and API-key roles

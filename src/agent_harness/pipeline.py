@@ -491,6 +491,13 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             unmeasured_calls=sum(1 for tokens in measured if tokens is None),
         )
 
+    def record_calls() -> None:
+        """Persist the counts after every model call, so a caller that only sees an exception can add them."""
+        measured_now = [quota_tokens(usage) for usage in call_usages]
+        run.meta(executor_calls=executor_calls, reviewer_calls=reviewer_calls,
+                 tokens_used=sum(tokens for tokens in measured_now if tokens is not None),
+                 unmeasured_calls=sum(1 for tokens in measured_now if tokens is None))
+
     def tokens_left() -> int | None:
         if token_cap is None:
             return None
@@ -548,6 +555,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                           timeout=5400, wait_for_quota=False, **call_kwargs())
         call_usages.append(result.usage)
         executor_calls += 1
+        record_calls()
         run.save(f"execute.r{round_number}.md", result.text)
         if result.capped:
             run.log("executor call stopped at the token cap")
@@ -593,6 +601,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False, **call_kwargs())
         call_usages.append(review_call.usage)
         reviewer_calls += 1
+        record_calls()
         run.save(f"review.r{round_number}.raw.txt", review_call.text)
         if review_call.capped:
             run.log("reviewer call stopped at the token cap")
