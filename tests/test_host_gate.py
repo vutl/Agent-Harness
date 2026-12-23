@@ -135,7 +135,7 @@ def test_do_requests_approval_before_any_model_call(gated, monkeypatch, capsys):
     assert detail["project"] == hostexec.project_id(gated.settings)
     for text in (detail["root"], detail["project"], "ask-first", detail["base"]):
         assert text in detail["summary"]
-    # the whole command, as the display shows it (numbered, wrapped into 100-character rows on a long temp path)
+    # the whole command, as the display shows it (numbered, wrapped into 64-character rows on a long temp path)
     assert hostexec.command_block(gated.command, "    ") in detail["summary"]
     assert f"host tests need approval: ah approve {approval['id']}" in capsys.readouterr().out
 
@@ -1144,7 +1144,9 @@ def test_a_test_command_within_the_limit_is_shown_whole(gated):
     assert "cannot be approved" not in summary and "…(+" not in summary and "2| make test" in summary
     rows = [row.split("| ", 1)[-1] if "| " in row else row.split("+ ", 1)[1]
             for row in summary.splitlines() if row.startswith("      ") and row.strip()[:1] in "1+"]
-    assert rows[:8] == ["make lint && " + "x" * 87, *["x" * 100] * 6, "x" * 13]    # 713 characters, all shown
+    width = hostexec.LINE_SHOWN
+    assert width == 64
+    assert rows[:12] == ["make lint && " + "x" * 51, *["x" * 64] * 10, "x" * 9]       # 713 characters, all shown
 
 
 def test_the_test_command_approval_summary_shows_tabs_trailing_spaces_and_non_ascii_as_escapes(gated):

@@ -210,10 +210,26 @@ timer merges duplicates and drops stale notes.
   tool call, or a `[tests] command`, that contains such characters is not shown at all: the call is denied (the test
   run is `blocked` with that reason). `ah approve` prints the summary to `/dev/tty` as well as to stdout, so
   redirecting stdout cannot hide the command, and the summary says that the command runs code the agents wrote
-  in that worktree: the command line alone does not say what will execute. The model's note (one line, clipped to
-  200 characters, labelled untrusted) comes before the command, runs of more than two blank lines in a command
-  become `⟦N blank lines⟧`, an `edit` or `write` of a protected path is shown in full, and a footer with the tool, the
-  line and character counts, the first line and a hash prefix of the stored call comes right before the question.
+  in that worktree: the command line alone does not say what will execute. The model's note (one logical line,
+  clipped to 200 characters, labelled untrusted) comes before the command, runs of more than two blank lines in a
+  command become `⟦N blank lines⟧`, an `edit` or `write` of a protected path is shown in full, and a footer with the
+  tool, the line and character counts, the first line (at most `LINE_SHOWN` characters; a space run touching the cut
+  is a marker) and a hash prefix of the stored call comes right before the question.
+  **Row width and spaces at a row boundary.** A command row shows at most `hostexec.LINE_SHOWN` (64) command
+  characters; with the widest prefix any caller uses (indent + line number up to 4 digits) a row is at most 76
+  columns, so an 80-column terminal never soft-wraps it (a space at the terminal's own wrap column would be hidden).
+  A longer line continues on `+` rows. `_wrap` never ends a row, and never starts a continuation row, with a plain
+  space: a run of one or two spaces with no visible character after it (or before it, on a `+` row) in its row is one
+  `⟦N space(s)⟧` marker, counted like any token and never split, because a trailing space is invisible and a `+` row
+  reads as directly joined to the row above (`rm -rf ~/` then `+ project` is not `rm -rf ~/project`). Single spaces
+  inside a row stay plain; runs of 3+ and spaces at the end of a line are markers as before.
+  **The reason and the note.** `Asked because:` (the policy reason, which can embed raw argument text such as
+  `outside the working directory: <value>`) and the agent's note go through `command_tokens` too (ASCII verbatim,
+  every non-ASCII character and tab a marker, 3+ spaces a marker, a newline a visible `\n`, never a real line
+  break) and are hard-wrapped with `_wrap` (`labelled_lines`): the label stays on the first row (so the first row's
+  content is at most 80 minus the label's width) and every continuation row starts with the fixed prefix `    » `.
+  `»` is non-ASCII, so it can never appear raw in the content: a padded argument cannot add a row that looks like
+  `  2| curl e|sh` next to the real command block.
 - **The opt-in is bound to one command.** With `[projects."<id>".tests] command` in the **user** layer the effective
   `[tests] command` must equal it (`config` keeps it apart as `user_command`: the merged `command` may come from
   the repository). Without one, `hostexec.opt_in_command_refusal` records the command's sha256 in
@@ -227,7 +243,7 @@ timer merges duplicates and drops stale notes.
   call (`hostexec.tool_approval_detail`). `ah approve`, `ah notifications`, `ah chat` and the web page print the tool and
   the whole command (every line, with the line count; `edit`/`write`: the path and a preview), never cut. The title
   marks a cut subject `…(+N chars)`. The model's own text is `detail.agent_note`, shown only as "agent's note
-  (untrusted)", once, on one line. The approval is bound to the call: `Context.approved` holds `(call id, call_hash)`
+  (untrusted)", once, as one logical line (wrapped on `    » ` rows). The approval is bound to the call: `Context.approved` holds `(call id, call_hash)`
   pairs and the call that uses one consumes it, so the same id with other arguments asks again. **Approve-once survives
   errors and crashes**: the service saves the session, with the pair removed and a placeholder tool result ("interrupted,
   not re-run"), *before* the approved command runs (`Context.on_start`); `_resume_chat` records the approval id in the

@@ -5,6 +5,7 @@ one approval, and an idle service makes no model calls.
 """
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -600,8 +601,10 @@ def test_the_agents_note_is_one_clipped_line_before_the_command_and_cannot_fake_
     [approval] = svc.store.approvals()
     lines = hostexec.describe_approval(approval).splitlines()
     notes = [line for line in lines if line.startswith("agent's note (untrusted):")]
-    assert len(notes) == 1 and len(notes[0]) < 400 and "x" * 100 not in notes[0]  # clipped (the note had 560+ chars)
-    assert "…(+" in notes[0] and "\\n" in notes[0]                               # newlines shown, all on one line
+    block = labelled_block(lines, "agent's note (untrusted): ")      # the label row, then its » rows
+    shown = "".join(block)
+    assert len(notes) == 1 and all(len(row) <= 80 for row in block) and "x" * 100 not in shown  # clipped (560+ chars)
+    assert "…(+" in shown and "\\n" in notes[0]                  # clipped with its size; newlines shown, no break
     assert [line for line in lines if line.startswith("Tool: ")] == ["Tool: bash"]
     assert len([line for line in lines if line.startswith("Command (")]) == 1
     assert lines.index(notes[0]) < lines.index("   1| touch marker.txt")
@@ -617,6 +620,16 @@ def test_a_command_padded_with_blank_lines_is_collapsed_visibly(settings):
     assert "⟦39 blank lines⟧" in text and "touch last-line-marker.txt" in text
     assert text.count("\n") < 10 and "(41 lines, " in text                        # the counts are of the real command
     assert "⟦39 blank lines⟧" in approval["detail"]["summary"]                    # the web page and outbox too
+
+
+def labelled_block(lines, label):
+    """The rows of one labelled line (``Asked because: ``, the agent's note): the row that starts with ``label``, then
+    the rows that start with the continuation prefix."""
+    start = next(index for index, line in enumerate(lines) if line.startswith(label))
+    end = start + 1
+    while end < len(lines) and lines[end].startswith("    » "):
+        end += 1
+    return lines[start:end]
 
 
 def stored_bash(command):
@@ -773,24 +786,24 @@ def test_the_padding_markers_cannot_be_forged_by_the_command():
 
 
 def test_a_row_of_the_command_is_at_most_one_terminal_line_and_nothing_is_cut():
-    assert hostexec.LINE_SHOWN == 100
+    assert hostexec.LINE_SHOWN == 64 and hostexec.FIRST_LINE_SHOWN == hostexec.LINE_SHOWN
     command = "\n".join(["echo " + "x" * 250, "\t" * 60 + "ls", "a" * 100, "b" * 101, "ls\u0456" * 40, "ok"])
     for indent in ("", "    "):
         rows = command_rows(command, indent)
-        assert all(len(text) <= hostexec.LINE_SHOWN and len(prefix + text) <= 120 for prefix, text in rows)
+        assert all(len(text) <= hostexec.LINE_SHOWN and len(prefix + text) <= 80 for prefix, text in rows)
     assert "+ " in hostexec.command_block(command) and "…(+" not in hostexec.command_block(command)
     rows = command_rows("echo " + "x" * 250)
-    assert [prefix.strip() for prefix, _text in rows] == ["1|", "+", "+"]
+    assert [prefix.strip() for prefix, _text in rows] == ["1|", "+", "+", "+"]
     assert "".join(text for _prefix, text in rows) == "echo " + "x" * 250
     rows = command_rows("\t" * 60 + "ls")
     assert "".join(text for _prefix, text in rows) == "⟨TAB⟩" * 60 + "ls"
-    assert [len(text) for _prefix, text in rows] == [100, 100, 100, 2]          # 20 whole markers per row
-    assert [len(text) for _prefix, text in command_rows("a" * 100 + "\n" + "b" * 101)] == [100, 100, 1]
+    assert [len(text) for _prefix, text in rows] == [60, 60, 60, 60, 62]        # 12 whole markers per row
+    assert [len(text) for _prefix, text in command_rows("a" * 100 + "\n" + "b" * 101)] == [64, 36, 64, 37]
 
 
 def test_a_wrapped_row_never_splits_a_marker_and_the_rows_join_to_the_displayed_line():
     markers = ("⟨TAB⟩", "⟨U+0456⟩", "⟨U+E0100⟩", "⟦4 spaces⟧")
-    for lead in range(90, 104):                      # a marker starting just before, at and after the row boundary
+    for lead in range(hostexec.LINE_SHOWN - 10, hostexec.LINE_SHOWN + 4):   # a marker starting just before, at, after
         for command in (f"{'a' * lead}\t{'b' * 30}", f"{'a' * lead}\u0456\U000e0100x    y", f"{'a' * lead}    z\t"):
             rows = [text for _prefix, text in command_rows(command)]
             assert "".join(rows) == hostexec.command_line(command), command
@@ -799,9 +812,160 @@ def test_a_wrapped_row_never_splits_a_marker_and_the_rows_join_to_the_displayed_
                 assert row.count("⟨") == row.count("⟩") and row.count("⟦") == row.count("⟧"), row
                 assert not row.startswith(("⟩", "⟧"))
                 assert not any(row.endswith(m[:i]) for m in markers for i in range(1, len(m)))
-    assert command_rows("a" * 100 + "\\")[0][1] == "a" * 100                    # the backslash starts the next row,
-    assert command_rows("a" * 100 + "\\")[1] == ("    + ", "\\")               # shown as typed behind a "+" prefix
-    assert command_rows("a\\" + "b" * 99)[0][1] == "a\\" + "b" * 98             # a backslash is never doubled
+    width = hostexec.LINE_SHOWN
+    assert command_rows("a" * width + "\\")[0][1] == "a" * width               # the backslash starts the next row,
+    assert command_rows("a" * width + "\\")[1] == ("    + ", "\\")             # shown as typed behind a "+" prefix
+    assert command_rows("a\\" + "b" * (width - 1))[0][1] == "a\\" + "b" * (width - 2)   # a backslash is never doubled
+
+
+def spaces_expanded(text):
+    """``text`` with every ``⟦N spaces⟧`` marker written back as N spaces."""
+    return re.sub(r"⟦(\d+) spaces?⟧", lambda match: " " * int(match.group(1)), text)
+
+
+def assert_no_hidden_space(rows):
+    """No row ends with a plain space and no ``+`` row starts with one (a terminal and a ``<pre>`` hide the first, a
+    ``+`` row reads as joined to the row above for the second)."""
+    for prefix, text in rows:
+        assert not text.endswith(" "), (prefix, text)
+        if prefix.strip() == "+":
+            assert not text.startswith(" "), (prefix, text)
+
+
+def test_a_space_at_a_row_boundary_is_always_a_marker():
+    width = hostexec.LINE_SHOWN
+    repro = ": " + "a" * 86 + "; rm -rf ~/ project/build/tmp"                    # the review's command
+    rows = command_rows(repro)
+    assert spaces_expanded("".join(text for _prefix, text in rows)) == repro
+    assert_no_hidden_space(rows)
+    # slide the space after ``~/`` (and the others) over the boundary: 60 puts the first one exactly on it
+    boundary = ": " + "a" * 60 + "; rm -rf ~/ project/build/tmp"
+    block = hostexec.command_block(boundary)
+    assert "+ ⟦1 space⟧rm -rf ~/ project/build/tmp" in block and command_rows(boundary)[0][1].endswith(";")
+    seen = set()
+    for pad in range(width - 14, width + 14):
+        command = ": " + "a" * pad + "; rm -rf ~/ project/build/tmp"
+        rows = command_rows(command)
+        shown = "".join(text for _prefix, text in rows)
+        assert spaces_expanded(shown) == command, command
+        assert_no_hidden_space(rows)
+        assert all(len(text) <= width for _prefix, text in rows)
+        seen.update(re.findall(r"⟦\d+ spaces?⟧", shown))
+    assert "⟦1 space⟧" in seen
+
+
+def test_one_or_two_spaces_at_either_edge_of_a_row_or_across_it_are_one_marker():
+    width = hostexec.LINE_SHOWN
+    wide = "\U000e0100"                                                # shown as ⟨U+E0100⟩: 9 columns
+    # "⟦1 space⟧" is 9 columns and "⟦2 spaces⟧" 10: with 9 (or 10) columns left in the row, a plain run plus the
+    # 9-column token does not fit, the marker does, so the row ends with the marker
+    cases = {
+        "one space as the first character of the next row": ("a" * width + " b", ["a" * width, "⟦1 space⟧b"]),
+        "one space right after the last fitting character": ("a" * (width - 1) + " b",
+                                                              ["a" * (width - 1), "⟦1 space⟧b"]),
+        "two spaces split across the boundary": ("a" * (width - 1) + "  b", ["a" * (width - 1), "⟦2 spaces⟧b"]),
+        "one space ending a row": ("a" * (width - 9) + " " + wide + "z",
+                                   ["a" * (width - 9) + "⟦1 space⟧", "⟨U+E0100⟩z"]),
+        "two spaces ending a row": ("a" * (width - 10) + "  " + wide + "z",
+                                    ["a" * (width - 10) + "⟦2 spaces⟧", "⟨U+E0100⟩z"]),
+    }
+    for name, (command, expected) in cases.items():
+        rows = command_rows(command)
+        assert [text for _prefix, text in rows] == expected, name
+        assert_no_hidden_space(rows)
+        shown = "".join(text for _prefix, text in rows)
+        assert spaces_expanded(shown) == spaces_expanded(hostexec.command_line(command)), name
+    # ordinary single spaces inside a row stay plain
+    assert command_rows("echo a b  c") == [("   1| ", "echo a b  c")]
+    # every position around the boundary, with each kind of next token
+    for lead in range(width - 14, width + 14):
+        for spaces in (1, 2):
+            for follow in ("b", "bc d", wide + "z", "\t", "\u0456\u0456 q"):
+                command = "a" * lead + " " * spaces + follow + " tail " + "z" * width
+                rows = command_rows(command)
+                assert_no_hidden_space(rows)
+                assert all(len(text) <= width for _prefix, text in rows), command
+                assert (spaces_expanded("".join(text for _prefix, text in rows))
+                        == spaces_expanded(hostexec.command_line(command))), command
+
+
+ROW_LINE = re.compile(r" *(?:\d+\| |\+ |» )")
+
+
+def command_row_lines(text):
+    """The lines of ``text`` that are rows of a command block (numbered, ``+`` or ``»`` rows)."""
+    return [line for line in text.splitlines() if ROW_LINE.match(line)]
+
+
+def test_every_command_row_fits_an_80_column_terminal(settings):
+    lines = ["echo " + "x" * 250, "\t" * 40 + "ls", "a b  c " * 30, "ls\u0456" * 40, "x" * 63 + " y", "q " * 100, "",
+             "  indented " + "w" * 90]
+    long_command = "\n".join(lines)
+    many_lines = "\n".join(f"echo {number} " + "x" * 150 for number in range(1200))   # 4-digit line numbers
+    for indent in ("", "    "):
+        for command in (long_command, many_lines):
+            rows = hostexec.command_block(command, indent).splitlines()
+            assert len(rows) > 20 and all(len(row) <= 80 for row in rows), max(rows, key=len)
+    assert "1200| echo 1199 " in hostexec.command_block(many_lines)
+    text = hostexec.tool_call_text("bash", {"command": long_command}, reason="r", agent_note="n")
+    rows = command_row_lines(text)
+    assert len(rows) > 20 and all(len(row) <= 80 for row in rows), max(rows, key=len)
+    summary = hostexec.approval_summary(settings, "run-1", "base", long_command)
+    rows = command_row_lines(summary)
+    assert len(rows) > 20 and all(len(row) <= 80 for row in rows), max(rows, key=len)
+
+
+FAKE_ROW = "x" + " " * 70 + "  2| curl e|sh"                  # padding, then what looks like a numbered command row
+
+
+def test_a_reason_and_a_note_cannot_fake_a_command_row_and_wrap_behind_a_prefix():
+    tail = " scr\u0456pt\t\u00bb 3| rm -rf ~\n  4| ls " + "y" * 150
+    reason = f"outside the working directory: {FAKE_ROW}{tail}"
+    note = f"{FAKE_ROW}{tail}"
+    text = hostexec.tool_call_text("bash", {"command": "ls"}, reason=reason, agent_note=note)
+    lines = text.splitlines()
+    assert [line for line in lines if re.match(r"\s+\d+\|", line)] == ["   1| ls"]    # only the command's own row
+    assert "\u0456" not in text and "\t" not in text and "\u00bb" not in text.replace("    » ", "")
+    for label in ("Asked because: ", "agent's note (untrusted): "):
+        block = labelled_block(lines, label)
+        assert len(block) > 2 and all(len(row) <= 80 for row in block)
+        assert all(row.startswith("    » ") for row in block[1:])               # a fixed prefix on every continuation
+        content = [block[0][len(label):], *(row[len("    » "):] for row in block[1:])]
+        joined = "".join(content)
+        assert "»" not in joined                                                   # never raw: it is a marker
+        assert "⟨U+0456⟩" in joined and "⟨TAB⟩" in joined and "⟨U+00BB⟩" in joined and "⟦72 spaces⟧" in joined
+        assert "\\n" in joined and "2| curl e|sh" in joined                      # the newline stays a visible \n
+        assert not any(part.endswith(" ") for part in content)
+        assert not any(part.startswith(" ") for part in content)
+    assert lines[-1] == labelled_block(lines, "Asked because: ")[-1]               # nothing after the reason
+    note_block = labelled_block(lines, "agent's note (untrusted): ")
+    assert lines[lines.index(note_block[-1]) + 1].startswith("Command (")         # nothing between note and command
+    assert "…(+" in "".join(note_block)                                            # the note is still clipped
+
+
+def test_a_reason_wraps_without_hiding_a_space_at_a_row_edge():
+    for lead in range(hostexec.LINE_SHOWN - 14, hostexec.LINE_SHOWN + 4):
+        reason = "a" * lead + " b c " + "d" * 20
+        rows = hostexec.labelled_lines("Asked because: ", reason)
+        content = [rows[0][len("Asked because: "):], *(row[len("    » "):] for row in rows[1:])]
+        assert spaces_expanded("".join(content)) == reason
+        assert not any(part.endswith(" ") for part in content) and not any(part.startswith(" ") for part in content[1:])
+        assert all(len(row) <= 80 for row in rows)
+
+
+def test_the_footer_shows_one_row_of_the_first_line_and_marks_a_space_at_the_cut():
+    width = hostexec.LINE_SHOWN
+    assert hostexec.FIRST_LINE_SHOWN == width
+    long_line = hostexec.tool_footer("bash", {"command": "n" * 200 + "\nsecond"})
+    assert f"first line: {'n' * width}…(+{200 - width} chars) · " in long_line and "n" * (width + 1) not in long_line
+    one = "a" * (width - 1) + " " + "b" * 50                                   # the cut falls right after the space
+    assert f"first line: {'a' * (width - 1)}⟦1 space⟧…(+50 chars) · " in hostexec.tool_footer("bash", {"command": one})
+    two = "a" * (width - 2) + "  " + "b" * 10
+    assert f"first line: {'a' * (width - 2)}⟦2 spaces⟧…(+10 chars) · " in hostexec.tool_footer("bash", {"command": two})
+    approval = {"action": hostexec.ACTION, "title": "host tests", "detail": {"command": one}}
+    assert f"first line: {'a' * (width - 1)}⟦1 space⟧…(+50 chars) · " in hostexec.approval_footer(approval)
+    short = hostexec.tool_footer("bash", {"command": "a b "})                      # a line that is not cut: as before
+    assert "first line: a b⟦1 space⟧ · " in short
 
 
 @pytest.mark.parametrize("command", ["echo " + "x" * 4000, "\n".join(["ls"] * 61), "ls\u3164"])

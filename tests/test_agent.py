@@ -281,7 +281,8 @@ def test_chat_always_remembers_exactly_that_command_and_shows_the_whole_command(
     rows = [match.group(1) for line in out.splitlines() if (match := re.match(r" +(?:\d+\||\+) (.*)$", line))]
     assert not any("…(+" in row for row in rows)    # no command row says it was cut (the subject line may be clipped)
     first = rows.index("echo " + "x" * (hostexec.LINE_SHOWN - 5))
-    assert "".join(rows[first:first + 6]) == long_command and all(len(row) <= hostexec.LINE_SHOWN for row in rows)
+    count = -(-len(long_command) // hostexec.LINE_SHOWN)                         # 8 rows of up to 64 characters
+    assert "".join(rows[first:first + count]) == long_command and all(len(row) <= hostexec.LINE_SHOWN for row in rows)
 
 
 def test_chat_shows_a_protected_write_in_full_with_the_footer_before_the_question(repo, isolated_home, monkeypatch,

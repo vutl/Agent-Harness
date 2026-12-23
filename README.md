@@ -382,8 +382,15 @@ kept. So it only runs when you allow it:
   call, once: the same call id with other arguments asks again, and an approved call that already started is never
   run a second time, even if the service failed and retried (it is reported to the model as interrupted). Runs of more
   than two blank lines in a command are collapsed as `⟦N blank lines⟧` (a command is shown as typed: only `⟨…⟩` and
-  `⟦…⟧` are added by `ah`, and a legend line says so), and a footer with the line and character
-  counts, the first line and a hash prefix comes right before the question.
+  `⟦…⟧` are added by `ah`, and a legend line says so). Rows are at most 64 characters of the command, so with their
+  prefix they fit an 80-column terminal (which would otherwise wrap, and hide, a space at its own wrap column); a
+  longer line continues on rows marked `+`, and **a space run never ends a row or starts a `+` row as plain spaces**:
+  it is shown as one `⟦N space(s)⟧` marker, so a wrap cannot turn `rm -rf ~/ project` into what reads as
+  `rm -rf ~/project`. The `Asked because:` line and the agent's note are shown the same way (ASCII as typed, every
+  non-ASCII character, tab and run of 3+ spaces a marker, a newline a visible `\n`) and wrapped on rows that start with
+  `    » ` (`»` is never raw content), so neither can pose as a numbered row of the command. A footer with the line and
+  character counts, the first line (at most 64 characters, a space at the cut is a marker) and a hash prefix comes
+  right before the question.
 
 **What the confirmation proves.** The terminal check (`ah approve` needs a tty and a typed `approve <id>`)
 is **same-user trust**, not proof that a human approved. A process running as you can always reach the approval

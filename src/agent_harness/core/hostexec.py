@@ -347,7 +347,6 @@ TITLE_LIMIT = 120
 PREVIEW_LIMIT = 400
 NOTE_LIMIT = 600
 NOTE_SHOWN = 200          # characters of the agent's note an approval shows
-FIRST_LINE_SHOWN = 100    # characters of the first line the footer shows
 MAX_BLANK_RUN = 2         # more blank lines than this in a row are collapsed in an approval
 
 
@@ -375,8 +374,13 @@ def _multiline(text: str) -> str:
     return collapse_blank_lines(printable(text, multiline=True))
 
 
-LINE_SHOWN = 100          # characters of one displayed row (with the prefix an ordinary terminal does not wrap it
-                          # itself, so a row never looks like two); a longer line continues on rows marked ``+``
+LINE_SHOWN = 64           # characters of one displayed row. With the widest prefix any caller uses (indent "    " +
+                          # "  " + a 4-digit line number + "| " = 12 columns) a row is at most 76 columns, so an
+                          # 80-column terminal never wraps it itself (a space at a terminal's own wrap column would be
+                          # hidden); a longer line continues on rows marked ``+``
+FIRST_LINE_SHOWN = LINE_SHOWN   # characters of the first line the footer shows: never more than one row
+TERMINAL_COLUMNS = 80     # no displayed row of a command, a note or a reason is wider than this
+CONTINUATION = "    » "    # the prefix of every continuation row of a labelled line (``»`` is never raw content)
 LEGEND = "⟨…⟩ and ⟦…⟧ are added by ah; everything else is the command exactly"
 _SPACES_OR_CHAR = re.compile(r" +|[^ ]")
 
@@ -392,7 +396,8 @@ def command_tokens(line: str, *, trailing: bool = True) -> list[str]:
     every non-ASCII character of the command is itself a marker: a tab is ``⟨TAB⟩``, any other character (control,
     format, combining mark, variation selector, right-to-left letter, look-alike letter, blank-looking letter, even
     ``⟨`` or ``⟦``) is ``⟨U+034F⟩`` (uppercase hex, 4 to 6 digits), and a run of 3+ spaces or any spaces at the end of
-    the line (``trailing``, unless the line is shown cut) is ``⟦N spaces⟧``."""
+    the line (``trailing``) is ``⟦N spaces⟧``. A run of one or two spaces elsewhere is plain here; ``_wrap`` turns one
+    that would end a row or start a ``+`` row into a marker."""
     tokens: list[str] = []
     for match in _SPACES_OR_CHAR.finditer(line):
         text = match.group()
@@ -413,28 +418,86 @@ def command_line(line: str, *, trailing: bool = True) -> str:
     return "".join(command_tokens(line, trailing=trailing))
 
 
-def _wrap(tokens: list[str]) -> list[str]:
-    """``tokens`` as rows of up to ``LINE_SHOWN`` command characters, never splitting a marker (one longer than a row
-    stays whole on a row of its own). Nothing is cut: a person approves the whole command (bash over
-    ``MAX_COMMAND_CHARS`` is denied before anyone is asked, so the rows are bounded)."""
+def _wrap(tokens: list[str], width: int = LINE_SHOWN, first: int | None = None, *,
+          mark_start: bool = False) -> list[str]:
+    """``tokens`` as rows of up to ``width`` characters (the first row up to ``first`` when given), never splitting a
+    marker (one longer than a row stays whole on a row of its own). Nothing is cut: a person approves the whole
+    command (bash over ``MAX_COMMAND_CHARS`` is denied before anyone is asked, so the rows are bounded).
+
+    A space is invisible at the end of a row (a terminal, a web ``<pre>``) and a ``+``/``»`` row reads as joined to
+    the row above, so **a run of plain spaces never ends a row and never starts a continuation row**: when a run (one
+    or two spaces: longer ones are already markers) has no visible character after it in its row, or none before it,
+    the whole run is one ``⟦N space(s)⟧`` marker, counted like any token and never split. ``mark_start``: a run at
+    the very start of the first row is a marker too (for text that follows a label)."""
     rows: list[str] = []
     row: list[str] = []
     size = 0
-    for token in tokens:
-        if row and size + len(token) > LINE_SHOWN:
-            rows.append("".join(row))
-            row, size = [], 0
-        row.append(token)
-        size += len(token)
+    limit = width if first is None else first
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token != " ":
+            if row and size + len(token) > limit:
+                rows.append("".join(row))
+                row, size, limit = [], 0, width
+            row.append(token)
+            size += len(token)
+            index += 1
+            continue
+        end = index
+        while end < len(tokens) and tokens[end] == " ":
+            end += 1
+        run = end - index
+        following = tokens[end] if end < len(tokens) else None
+        starts_line = not row and not rows and not mark_start       # leading spaces of a line: read after its prefix
+        if following is not None and (row or starts_line) and size + run + len(following) <= limit:
+            row.extend(" " * run)
+            size += run
+        else:
+            marker = _spaces_marker(run)
+            if row and size + len(marker) > limit:
+                rows.append("".join(row))
+                row, size, limit = [], 0, width
+            row.append(marker)
+            size += len(marker)
+        index = end
     rows.append("".join(row))
     return rows
+
+
+def _text_tokens(text: Any) -> list[str]:
+    """One logical line of free text (a policy reason, the agent's note) as the tokens of ``command_tokens``: ASCII
+    verbatim, every non-ASCII character and every tab a marker, 3+ spaces and spaces at its end a marker, and what
+    ``printable`` writes as an ASCII escape (``\\x1b``, ``\\u200b``, a newline as ``\\n``) stays that escape."""
+    parts = str(text).split("\t")
+    tokens: list[str] = []
+    for position, part in enumerate(parts):
+        if position:
+            tokens.append("⟨TAB⟩")
+        tokens.extend(command_tokens(printable(part), trailing=position == len(parts) - 1))
+    return tokens
+
+
+def labelled_lines(label: str, text: Any, tail: str = "") -> list[str]:
+    """``label`` + ``text`` (+ ``tail``, one token such as ``…(+N chars)`` added by ah) hard-wrapped into rows of at
+    most ``TERMINAL_COLUMNS`` columns. The label stays on the first row; every continuation row starts with
+    ``CONTINUATION``. The text goes through ``command_tokens``, so it cannot pose as a row of the command block or as
+    another labelled line: a look-alike is a marker, padding is a marker, and ``»`` (the continuation prefix) can never
+    appear raw in it."""
+    tokens = _text_tokens(text)
+    if tail:
+        tokens.append(tail)
+    budget = min(LINE_SHOWN, TERMINAL_COLUMNS - len(label))
+    rows = _wrap(tokens, LINE_SHOWN, budget, mark_start=True)
+    return [label + rows[0], *(CONTINUATION + row for row in rows[1:])]
 
 
 def command_block(command: str, indent: str = "") -> str:
     """A command made safe to show (``command_tokens``), every line numbered from 1 (``  12| ``), so a line count
     that does not match the footer is visible. Padding is defeated: runs of 3+ spaces and trailing spaces are shown
     as ``⟦N spaces⟧``, a line over ``LINE_SHOWN`` characters continues on rows marked ``+`` in the prefix (never cut,
-    never inside a marker), and a run of more than ``MAX_BLANK_RUN`` empty lines becomes ``⟦N blank lines⟧`` (the
+    never inside a marker; a space run at the end of a row or the start of a ``+`` row is a marker too, so a
+    wrap never hides a space), and a run of more than ``MAX_BLANK_RUN`` empty lines becomes ``⟦N blank lines⟧`` (the
     next line's number still shows how many there were)."""
     lines = [command_tokens(line) for line in command.split("\n")]
     width = max(2, len(str(len(lines))))
@@ -474,23 +537,27 @@ def _preview(text: Any, limit: int = PREVIEW_LIMIT, *, full: bool = False) -> st
 
 
 def note_line(note: Any, limit: int = NOTE_SHOWN) -> str:
-    """The model's own words about a call, on **one line** (newlines shown as ``\\n``), clipped, labelled untrusted."""
+    """The model's own words about a call: **one logical line** (newlines shown as ``\\n``), clipped, labelled
+    untrusted. It is shown like a command (``command_tokens``: look-alikes, tabs and padding are markers) and
+    hard-wrapped into rows of at most ``TERMINAL_COLUMNS`` columns: the label stays on the first row and every
+    continuation row starts with ``CONTINUATION``, so no row of it can pass for a row of the command block."""
     note = str(note).strip()
-    shown = printable(note[:limit])
-    return f"agent's note (untrusted): {shown}" + (f"…(+{len(note) - limit} chars)" if len(note) > limit else "")
+    return "\n".join(labelled_lines("agent's note (untrusted): ", note[:limit],
+                                    f"…(+{len(note) - limit} chars)" if len(note) > limit else ""))
 
 
 def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", digest: str = "",
                    agent_note: str = "", full: bool = False) -> str:
     """What a tool call will do, from the call itself (never from the model's words), for an approval prompt: the
-    tool, then the model's note when there is one (one line, clipped, labelled untrusted: before the command, so
-    it cannot sit below padding), and for ``bash`` the command (every line numbered, with the line count; padding
-    made visible: blank-line runs, space runs and over-long lines are collapsed or cut with their sizes), for
+    tool, then the model's note when there is one (one logical line, clipped, labelled untrusted: before the command,
+    so it cannot sit below padding), and for ``bash`` the command (every line numbered, with the line count; padding
+    made visible: blank-line runs and space runs are collapsed to counts, over-long lines wrap on ``+`` rows), for
     ``edit``/``write`` the path and a short preview of the text (the whole text with ``full``), otherwise the
-    arguments. Made safe to show by ``printable``."""
+    arguments, and the policy reason (``Asked because:``, wrapped like the note). Made safe to show by ``printable``
+    (the note and the reason also by ``command_tokens``)."""
     lines = [f"Tool: {printable(tool)}"]
     if str(agent_note).strip():
-        lines.append(note_line(agent_note))
+        lines.extend(note_line(agent_note).split("\n"))
     if tool == "bash":
         command = str(arguments.get("command", ""))
         count = command.count("\n") + 1
@@ -516,7 +583,7 @@ def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", di
         dumped = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
         lines.append("Arguments: " + printable(dumped))
     if reason:
-        lines.append(f"Asked because: {printable(reason)}")
+        lines += labelled_lines("Asked because: ", reason)      # a reason can embed an argument: never a fake row
     if digest:
         lines.append(f"Call: sha256 {digest[:16]}")
     return "\n".join(lines)
@@ -619,9 +686,10 @@ def _footer(tool: str, text: str, extra: str, digest: str) -> str:
     first = text.split("\n", 1)[0]
     cut = len(first) > FIRST_LINE_SHOWN
     head = first[:FIRST_LINE_SHOWN]
-    # the first line of a command (bash, host tests) is marked like the command rows (tabs, non-ASCII); a line shown
-    # cut has no "trailing" spaces to mark
-    shown = (command_line(head, trailing=not cut) if tool in ("bash", ACTION) else printable(head)) + (
+    # the first line of a command (bash, host tests) is marked like the command rows (tabs, non-ASCII); spaces at its
+    # end are a marker whether the line ends there or is cut there (``…(+N chars)`` follows the cut directly, so a
+    # plain space would read as part of that note)
+    shown = (command_line(head) if tool in ("bash", ACTION) else printable(head)) + (
         f"…(+{len(first) - FIRST_LINE_SHOWN} chars)" if cut else "")
     count = text.count("\n") + 1
     return (f"Check before you answer: tool {printable(tool)}{extra} · {count} line{'s' if count != 1 else ''} · "
