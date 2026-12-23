@@ -401,6 +401,11 @@ negative marker depends on default deny. The shim closes its control descriptors
 exact environment. A Darwin exec event confirms startup. The profile denies `kern.proc` sysctls, including the process
 list. The optional `RLIMIT_NPROC` counts processes per user, across executions.
 
+Hidden roots grant nothing. Inside one, a read that no other rule grants fails with ENOENT instead of EPERM, so a tool
+that searches parent directories for configuration carries on. Writes still fail with EPERM and deny roots override
+hidden roots. The rule leaves out the marker directory: a rule that covered it would deny the negative marker even in
+a permissive profile, and the host check would pass without a sandbox.
+
 Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It reads each process's
 generation before checking the markers and signals through a libproc audit token bound to that generation. An exec or
 PID reuse can invalidate the token and prompt a rescan. Cleanup requires two empty scans within a deadline. A lost
@@ -429,6 +434,11 @@ readable. Tool installations get layout-based read grants from the harness PATH,
 after the user's tools. A tool symlink that lies outside every granted directory is recreated in scratch,
 because the core grants only resolved paths. Credential paths and extra deny roots override read grants. A
 relative deny path that also exists in the writable worktree blocks the run.
+
+Whatever is not granted in the main checkout, or in the home directory when that contains the checkout, looks absent.
+pytest, for one, stops with an error when it may not read a `pyproject.toml` above the worktree. A test that needs an
+ungranted file there therefore reports it as missing, not as forbidden. Configuration above a checkout that lies
+outside the home directory still fails with EPERM.
 
 The user can set `dependency_dir`, `toolchain_roots` and `deny_roots` in `[tests]` or in the project's user
 test table. A dependency bundle can provide a read-only venv, `node_modules`, or both. The user provisions the

@@ -31,7 +31,8 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           uv python install '${{ matrix.python }}'
-          base_python="$(uv python find --managed-python '${{ matrix.python }}')"
+          # --system: setup-uv leaves a venv in the checkout, which the policy rejects as a tool.
+          base_python="$(uv python find --system --managed-python '${{ matrix.python }}')"
           test -x "$base_python" || { echo "Missing managed interpreter at $base_python"; exit 1; }
           dirname "$base_python" >> "$GITHUB_PATH"
           echo "UV_PYTHON_INSTALL_DIR=$(uv python dir)" >> "$GITHUB_ENV"

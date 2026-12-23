@@ -62,6 +62,23 @@ def test_quoting_and_deny_precedence(tmp_path):
             seatbelt.render_profile(replace(policy, deny_roots=(root / f"bad{char}path",)), markers)
 
 
+def test_hidden_roots_grant_nothing_and_leave_the_markers_out(tmp_path):
+    root = tmp_path.resolve()
+    tree, records = root / "tree", root / "records"
+    tree.mkdir()
+    markers = records / "allow", records / "deny"
+    policy = sandbox.ExecPolicy(write_roots=(tree,), deny_roots=(root / "secret",))
+    plain = seatbelt.render_profile(policy, markers).splitlines()
+    hidden = replace(policy, hidden_roots=(root,))
+    lines = seatbelt.render_profile(hidden, markers).splitlines()
+    rule = (f"(deny file-read* (require-all (subpath {json.dumps(str(root))}) "
+            f"(require-not (subpath {json.dumps(str(records))}))) (with errno ENOENT))")
+    assert lines == [*plain[:2], rule, *plain[2:]] and plain[1] == "(deny default)"
+    assert sandbox.policy_hash(hidden) != sandbox.policy_hash(policy)
+    with pytest.raises(FileNotFoundError):
+        sandbox.validate_policy(replace(policy, hidden_roots=(root / "missing",)))
+
+
 def test_profile_invariants(tmp_path):
     root = tmp_path.resolve()
     tree = root / "tree"

@@ -33,6 +33,9 @@ class ExecPolicy:
     read_roots: tuple[Path, ...] = ()
     write_roots: tuple[Path, ...] = ()
     deny_roots: tuple[Path, ...] = ()
+    # Grants nothing. What no other rule grants in here looks missing (ENOENT) instead of forbidden, so
+    # that a tool which searches parent directories for its configuration carries on. May contain other roots.
+    hidden_roots: tuple[Path, ...] = ()
     # Opening the network is a separate permission that no one has yet. An unrestricted rule would
     # also reach Unix sockets (container daemons, credential agents), which is a way out.
     network: Literal["deny"] = "deny"
@@ -42,7 +45,7 @@ class ExecPolicy:
     rlimits: RLimits = field(default_factory=RLimits)
 
     def __post_init__(self):
-        for name in ("read_roots", "write_roots", "deny_roots"):
+        for name in ("read_roots", "write_roots", "deny_roots", "hidden_roots"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
 
@@ -148,6 +151,7 @@ def validate_policy(policy: ExecPolicy) -> ExecPolicy:
     reads = tuple(real_path(path) for path in policy.read_roots)
     writes = tuple(real_path(path, no_symlinks=True) for path in policy.write_roots)
     denies = tuple(real_path(path, missing=True) for path in policy.deny_roots)
+    hidden = tuple(real_path(path) for path in policy.hidden_roots)
     home = Path.home().resolve()
     for path in writes:
         if not path.is_dir():
@@ -172,12 +176,12 @@ def validate_policy(policy: ExecPolicy) -> ExecPolicy:
     for key, value in policy.env.items():
         if not isinstance(key, str) or not isinstance(value, str) or not key or "=" in key or "\0" in key + value:
             raise ValueError("invalid environment entry")
-    return replace(policy, read_roots=reads, write_roots=writes, deny_roots=denies)
+    return replace(policy, read_roots=reads, write_roots=writes, deny_roots=denies, hidden_roots=hidden)
 
 
 def policy_hash(policy: ExecPolicy) -> str:
-    fields = (policy.read_roots, policy.write_roots, policy.deny_roots, policy.network, dict(policy.env),
-              policy.timeout, policy.output_cap, vars(policy.rlimits))
+    fields = (policy.read_roots, policy.write_roots, policy.deny_roots, policy.hidden_roots, policy.network,
+              dict(policy.env), policy.timeout, policy.output_cap, vars(policy.rlimits))
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=os.fspath).encode()).hexdigest()
 
 

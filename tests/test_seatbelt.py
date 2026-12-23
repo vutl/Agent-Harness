@@ -147,6 +147,44 @@ denied(private.read_bytes)
 """, control, private, read_roots=(quoted,), deny_roots=(deny,))
 
 
+def test_hidden_root_looks_absent_and_keeps_the_marker_check(world, monkeypatch):
+    inside, outside, readonly = world.tree / "inside", world.outside / "outside", world.readonly / "read"
+    denied = world.outside / "denied"
+    for path in (inside, outside, readonly, denied):
+        path.write_bytes(b"control")
+        assert path.read_bytes() == b"control"
+    policy = {"hidden_roots": (world.tree.parent,), "deny_roots": (denied,)}
+    source = _DENIAL + """\
+import os
+import sys
+from pathlib import Path
+
+inside, outside, readonly, forbidden = map(Path, sys.argv[1:])
+assert inside.read_bytes() == readonly.read_bytes() == b"control"
+inside.write_bytes(b"changed")
+assert Path.cwd() == inside.parent and os.listdir(readonly.parent) == ["read"]
+for operation in (outside.read_bytes, outside.stat, lambda: os.listdir(outside.parent.parent)):
+    denied(operation, errno.ENOENT)
+assert not outside.is_file()
+denied(forbidden.read_bytes)
+for path in (outside, outside.with_name("new"), readonly, forbidden):
+    denied(lambda: path.write_bytes(b"unexpected"))
+print("hidden probe ran")
+"""
+    arguments = inside, outside, readonly, denied
+    assert world.probe(source, *arguments, **policy) == b"hidden probe ran\n"
+    assert outside.read_bytes() == readonly.read_bytes() == denied.read_bytes() == b"control"
+    assert not outside.with_name("new").exists()
+    render = seatbelt.render_profile
+    monkeypatch.setattr(seatbelt, "render_profile", lambda *args: render(*args).replace(
+        "(deny default)", "(allow default)", 1,
+    ))
+    inside.write_bytes(b"control")
+    result = sandbox.run(world.python(source, *arguments, **policy))
+    assert result.status == "blocked" and "sandbox marker check failed" in result.reason, result
+    assert inside.read_bytes() == b"control"
+
+
 def test_preexisting_external_hard_link_blocks_before_command(world):
     sentinel, external, link = world.tree / "ran", world.outside / "secret", world.tree / "link"
     external.write_bytes(b"private")

@@ -360,6 +360,7 @@ def test_exact_environment_and_pinned_git_grants(box, tmp_path, monkeypatch):
     assert request.argv == ("/bin/sh", "-c", "python3 -m pytest") and request.execution_id == "fixture"
     assert request.cwd == request.worktree == box.tree
     assert request.policy.write_roots == (box.tree, scratch)
+    assert request.policy.hidden_roots == (box.settings.root.resolve(),)
     assert request.record_directory == box.settings.state_dir.resolve() / "sandbox" / "records"
     assert request.record_directory.parent == scratch.parent
     assert scratch.stat().st_mode & 0o777 == 0o700
@@ -450,13 +451,16 @@ def test_quarantine_keeps_scratch_and_unavailable_backend_does_not(box, monkeypa
 
 _DENIED = """\
 import errno
-def denied(action, path):
+def denied(action, path, errors=(errno.EACCES, errno.EPERM)):
     try:
         action()
     except OSError as error:
-        assert error.errno in (errno.EACCES, errno.EPERM), (path, error)
+        assert error.errno in errors, (path, error)
     else:
         raise AssertionError(f"unexpected permission: {path}")
+def absent(path):  # exists on the host, where the caller has just read it
+    denied(path.read_bytes, path, (errno.ENOENT,))
+    denied(path.lstat, path, (errno.ENOENT,))
 """
 
 
@@ -483,8 +487,11 @@ class TestSeatbeltPolicy:
             assert developer and developer.is_file(), (
                 f"Xcode git missing from {path}. Checked {testbox._DEVELOPER_LINK} and {testbox._DEVELOPER_DEFAULTS}"
             )
-            chosen = _probe(box, "import sys; print(sys.executable)").decode().strip()
-            assert Path(chosen).parent in map(Path, path[:path.index(str(developer.parent))]), (chosen, path)
+            chosen = Path(_probe(box, "import sys; print(sys.executable)").decode().strip()).resolve()
+            first = shutil.which("python3", path=os.pathsep.join(path[:path.index(str(developer.parent))]))
+            assert first and chosen == Path(first).resolve(), (chosen, first, path)
+            managed = os.environ.get("UV_PYTHON_INSTALL_DIR")
+            assert managed and chosen.is_relative_to(Path(managed).resolve()), (chosen, managed, path)
             assert b"git version" in _completed(box.run(str(developer), "--version")), developer
         finally:
             assert not testbox._remove_scratch(selected.scratch)
@@ -512,8 +519,7 @@ for filename in sys.argv[3:]:
     path = Path(filename)
     denied(lambda: path.write_bytes(b"unexpected"), path)
 for i in (3, 5, 9, 10):
-    path = Path(sys.argv[i])
-    denied(path.read_bytes, path)
+    absent(Path(sys.argv[i]))
 """, pin.common / "config", pin.git_dir / "index", *targets)
         assert _completed(box.run("git", "log", "-1", "--format=%s")).strip() == b"init"
         _completed(box.run("git", "status", "--short"))
@@ -550,19 +556,48 @@ print("scratch commit")
         outside = [*credentials, approvals, token, opt_in, config_file]
         assert all(path.read_bytes() for path in outside)
         (box.tree / "positive").symlink_to(box.tree / "app.py")
-        aliases = (Path("keys/key"), Path("checkout/app.py"), Path("root") / str(credentials[0]).lstrip("/"))
+        aliases = (Path("keys/key"), Path("root") / str(credentials[0]).lstrip("/"))
+        hidden = [path for path in outside if sandbox.within(path.resolve(), main)]
+        denied = [path for path in outside if path not in hidden]
+        assert token in hidden and config_file in denied and set(credentials) <= set(denied)
         _probe(box, _DENIED + """\
 import sys
 from pathlib import Path
 assert Path("positive").read_bytes() == Path("app.py").read_bytes()
-for filename in sys.argv[1:]:
+split = sys.argv.index("--")
+for filename in sys.argv[1:split]:
     path = Path(filename)
     denied(path.read_bytes, path)
-""", *outside, *aliases)
+for filename in sys.argv[split + 1:]:
+    absent(Path(filename))
+denied(Path("checkout/app.py").read_bytes, "checkout alias", (errno.ENOENT,))
+""", *denied, *aliases, "--", *hidden)
         for path in outside:
             box.configure(toolchain_roots=[str(path.parent)])
             result = box.run("python3", "-c", "raise SystemExit('policy admitted an unsafe grant')")
             assert result.status == "blocked" and "toolchain_roots" in result.reason, (path, result)
+
+    @pytest.mark.parametrize("above", ("checkout", "home"))
+    def test_configuration_above_the_worktree_looks_absent(self, box, tmp_path, monkeypatch, above):
+        parents = [box.settings.root.resolve()]
+        if above == "home":
+            monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+            parents.append(tmp_path.resolve())
+        names = ("pyproject.toml", "pytest.ini", "package.json", ".env", "node_modules/fixture/package.json")
+        outside = [put(parent / name, "[host control") for parent in parents for name in names]
+        put(box.tree / "pyproject.toml", "")
+        assert all(path.read_text() == "[host control" for path in outside)
+        _probe(box, _DENIED + """\
+import sys
+from pathlib import Path
+assert Path("pyproject.toml").is_file() and Path("app.py").read_text()
+for filename in sys.argv[1:]:
+    path = Path(filename)
+    absent(path)
+    assert not path.is_file()
+    denied(lambda: path.write_text("unexpected"), path)
+""", *outside)
+        assert all(path.read_text() == "[host control" for path in outside)
 
     def test_user_denies_override_read_grants(self, box, tmp_path):
         bundle = box.settings.root / "read-only"
@@ -628,7 +663,7 @@ print("child confined")
                 command = ("npm", "test")
             else:
                 put(box.tree / "pyproject.toml", '[project]\nname = "testbox-fixture"\nversion = "0"\n')
-                command = ("uv", "run", "--no-install-project", "python", "child.py")
+                command = ("uv", "run", "python", "child.py")
                 put(box.tree / "child.py", (box.tree / "child.py").read_text() + """
 import sys
 assert Path(sys.prefix).resolve() == Path(os.environ["UV_PROJECT_ENVIRONMENT"]).resolve(), sys.prefix
@@ -636,7 +671,7 @@ assert Path(sys.prefix).resolve() == Path(os.environ["UV_PROJECT_ENVIRONMENT"]).
             result = box.run(*command)
             assert b"child confined" in _completed(result), (installed, result)
             if runner == "uv":
-                miss = box.run("uv", "run", "--no-install-project", "--with",
+                miss = box.run("uv", "run", "--with",
                                "testbox-uncached-fixture==0.0.0", "python", "-V")
                 assert miss.status == "completed" and miss.exit_code != 0, miss
                 assert b"offline" in miss.output.lower() or b"cache" in miss.output.lower(), miss
@@ -652,9 +687,10 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from importlib.util import cache_from_source
 import fixture_module
 assert fixture_module.VALUE == "fixture"
-assert Path(fixture_module.__cached__).is_relative_to(os.environ["PYTHONPYCACHEPREFIX"])
+assert Path(cache_from_source(fixture_module.__file__)).is_relative_to(os.environ["PYTHONPYCACHEPREFIX"])
 # Poison: bytecode of other source with the same size and mtime, beside the unchanged module.
 source = Path("fixture_module.py")
 original, info = source.read_text(), source.stat()
@@ -685,9 +721,10 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from importlib.util import cache_from_source
 import fixture_module
 assert fixture_module.VALUE == "fixture"
-cache = Path(fixture_module.__cached__)
+cache = Path(cache_from_source(fixture_module.__file__))
 assert cache.is_relative_to(os.environ["PYTHONPYCACHEPREFIX"]) and cache.is_file(), cache
 control = subprocess.check_output([
     sys.executable, "-E", "-c", "import fixture_module; print(fixture_module.VALUE)"
@@ -731,7 +768,7 @@ def test_fixture():
     assert os.environ["UV_NO_SYNC"] == "1"
     assert Path("app.py").read_text()
 """)
-        for command in (("pytest", "-q"), ("uv", "run", "--no-install-project", "pytest", "-q")):
+        for command in (("pytest", "-q"), ("uv", "run", "pytest", "-q")):
             assert b"1 passed" in _completed(box.run(*command)), command
         (box.tree / "node_modules").symlink_to(bundle / "node_modules")
         put(box.tree / "fixture.cjs", """\

@@ -457,6 +457,7 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         denies = (*denies, *(pin.git_dir / name for name in ("hooks", "logs", "modules")))
         policy = sandbox.ExecPolicy(
             read_roots=tuple(dict.fromkeys(reads)), write_roots=(tree, scratch), deny_roots=denies,
+            hidden_roots=(home if sandbox.within(checkout, home) else checkout,),
             env=env, timeout=timeout, output_cap=4 * 1024 * 1024,
             rlimits=sandbox.RLimits(open_files=4096, file_size=1024 * 1024 * 1024),
         )

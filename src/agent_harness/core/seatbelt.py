@@ -129,6 +129,12 @@ def _read_grant(path: Path) -> str:
     return _rule("allow", "file-read* file-map-executable", "subpath" if path.is_dir() else "literal", path)
 
 
+def _hide(root: Path, markers: tuple[Path, Path]) -> str:
+    # A rule that covered the markers would deny the negative one even in a permissive profile.
+    return (f"(deny file-read* (require-all (subpath {_quote(root)}) "
+            f"(require-not (subpath {_quote(markers[0].parent)}))) (with errno ENOENT))")
+
+
 def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tuple[Path, ...] = ()) -> str:
     policy = validate_policy(policy)
     roots = (*policy.read_roots, *policy.write_roots, *runtime)
@@ -136,7 +142,9 @@ def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tupl
     ancestors = {str(parent) for path in (*roots, *markers, *builtins) for parent in path.parents}
     metadata = sorted(ancestors | set(_METADATA))
     rules = [
-        "(version 1)", "(deny default)", "(allow process-fork process-exec* sysctl-read)",
+        "(version 1)", "(deny default)",
+        *(_hide(path, markers) for path in policy.hidden_roots),  # before every grant: the last match wins
+        "(allow process-fork process-exec* sysctl-read)",
         # Close both process-info and sysctl routes to outside process details.
         "(deny process-info*)", "(allow process-info* (target self))",
         '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
