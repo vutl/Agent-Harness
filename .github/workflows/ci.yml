@@ -11,6 +11,7 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.13"]
@@ -22,15 +23,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: git config --global user.email ci@example.com && git config --global user.name CI
-      - name: Unit tests
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            uv run --with pytest python -m pytest -q -m 'not seatbelt'
-          else
-            uv run --with pytest python -m pytest -q -rs
-          fi
       - name: Real Seatbelt probes (no skips)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        if: runner.os == 'macOS'
         run: |
           uv run --with pytest python - <<'PY'
           import pytest
@@ -55,6 +49,14 @@ jobs:
                             f"Skipped {self.skipped}.")
                       session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
-          raise SystemExit(pytest.main(["-q", "-m", "seatbelt"], plugins=[RequireProbes()]))
+          raise SystemExit(pytest.main(["-q", "-rf", "-m", "seatbelt", "tests/test_seatbelt.py"], plugins=[RequireProbes()]))
           PY
+      - name: Unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            uv run --with pytest python -m pytest -q -m 'not seatbelt'
+          else
+            uv run --with pytest python -m pytest -q -rs
+          fi
       - run: uv run --with ruff ruff check src tests examples

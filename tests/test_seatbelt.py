@@ -87,6 +87,11 @@ def eventually(predicate, seconds=5):
     return False
 
 
+def test_self_test_passes_unconfined():
+    if not seatbelt.available():
+        pytest.fail(f"self-test: {seatbelt._SELF_TEST_FAILURE!r}")
+
+
 def test_profile_controls_file_access_and_read_only_link_targets(world):
     inside, outside, readonly = world.tree / "inside", world.outside / "outside", world.readonly / "read"
     for path in (inside, outside, readonly):
@@ -199,10 +204,13 @@ def test_measured_tool_starts_in_profile(world, tool):
 
 
 @pytest.mark.parametrize("family", [socket.AF_INET, socket.AF_INET6, socket.AF_UNIX])
-def test_sockets_denied_with_live_listeners(world, family):
+def test_sockets_denied_with_live_listeners(world, family, monkeypatch):
     with socket.socket(family) as listener:
         if family == socket.AF_UNIX:
-            listener.bind(str(world.tree / "socket"))
+            # sun_path holds 104 bytes, fewer than pytest's temporary paths. The profile's own
+            # grants cover the tree, so the denial below is about the socket.
+            monkeypatch.chdir(world.tree)
+            listener.bind("socket")
         else:
             listener.bind(("127.0.0.1" if family == socket.AF_INET else "::1", 0))
         listener.listen()
