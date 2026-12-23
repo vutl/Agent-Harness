@@ -361,10 +361,10 @@ scans `src/` for process spawning (`subprocess.run`/`Popen`/`check_output`..., `
 cannot appear without a row here. The scan is a tripwire for the ordinary spellings, not a proof.
 
 Gate words: **hostexec** (`core/hostexec.py`: per-run approval, or the user-layer opt-in in a foreground
-`ah do` only), **OS sandbox** (a sandbox the operating system enforces, from the vendor CLI), **allowlist** (a
+`ah do` only), **OS sandbox** (a sandbox the operating system enforces), **allowlist** (a
 list of what may run: command policy, tool set or fixed argument vector), **none** (nothing stands between the
-caller and the process except the fixed argument vector or the hardening named in the row). The only OS sandbox in
-the system is the one the Codex CLI applies to its own commands; the harness has none yet (S3).
+caller and the process except the fixed argument vector or the hardening named in the row). Existing callers use
+the vendor CLI's OS sandbox where the table says so. H12 is an unwired core.
 
 | ID | Module | Runs | Gate | Still open |
 | --- | --- | --- | --- | --- |
@@ -379,6 +379,32 @@ the system is the one the Codex CLI applies to its own commands; the harness has
 | H9 | `cli.py` | `<codex or claude> --version` (`ah doctor`), `launchctl load`/`unload` (`ah serve --install`), `webbrowser.open` (`--open`) | none (fixed argument vector; started by the user's own command; binary paths come from the user layer only) | nothing known |
 | H10 | `serve.py` (`launch_agent`) | the macOS LaunchAgent that `ah serve --install` (H9) writes: launchd keeps `python -P -E -m agent_harness.cli serve` running, with the repository as its working directory | none (fixed argument vector built by `launch_agent`; `-P` keeps the repository, the service's cwd, off `sys.path` so a planted `agent_harness/` there cannot run, and `-E` ignores the `PYTHON*` variables; installed only by the user's own command) | the service then runs unattended with the user's privileges and reaches H1, H2, H4, H6 and H7 (never host tests); it is as trusted as the user config that configures it |
 | H11 | `mcp.py` (`_start`) | the argument vector of an MCP job: `python -P -E -m agent_harness.cli do`, `review` or `research` plus a run id and task/plan files the server wrote; the job itself is started through H8 | allowlist (fixed words, a generated run id and files the server created exclusively under the state directory; `-P -E`; one job slot, `[mcp] max_jobs`; `AGENT_HARNESS_SURFACE=mcp`, which also makes `ah approve` refuse) | the client's task text is a prompt for agents, not a command, but agents it drives reach H1 and H2; a job never runs host tests, so a repository with a test command ends `blocked` |
+| H12 | `core/seatbelt.py` (`_launch`) | the isolated Python launcher, `/usr/bin/sandbox-exec`, the fixed shell trampoline and the requested argv. The backend self-test uses the same path | OS sandbox (default-deny Seatbelt profile, cleared bootstrap port, host-verified per-run markers and a release barrier) | private macOS APIs, hard-link scan and process cleanup race limits. No existing caller reaches this entry |
+
+### Sandbox core (S3a-1 slice 1)
+
+**Nothing uses it yet.** A future caller supplies an exact environment, a filesystem policy and a private
+record directory outside its worktree and filesystem roots. Darwin availability requires a passing self-test with
+live controls and an unconfined caller. A missing backend blocks the request. The network, loopback and
+Unix sockets are always denied: there is no setting that opens them. The environment passes through the launcher's
+argument vector, which other local users can list, so it must never hold a secret.
+
+The core writes a durable running record and scans each write root for links to files outside it before launching
+the harness interpreter with `-I -S`, an empty environment, two control pipes and a capture pipe. The launcher applies
+resource limits, clears the task's Mach bootstrap port and execs `sandbox-exec`. The fixed shell trampoline hands off
+to an isolated Python exec shim in the same PID. The shim acknowledges on a control pipe and waits. The host checks
+both file markers with `sandbox_check` before releasing it. The shim closes both descriptors and execs the requested
+argv with the exact environment. A Darwin process exec event confirms command startup. The optional `RLIMIT_NPROC`
+counts processes per user, across executions.
+
+Cleanup enumerates PIDs with libproc, checks the marker pair and rechecks each candidate's start time before sending
+SIGTERM or SIGKILL. It reaps the direct child and requires two empty scans within a deadline. The private Seatbelt API
+and build-dependent profile operations need real macOS probes. A process can fork during a scan, and a concurrent host
+writer can race the hard-link scan. Killing the harness with SIGKILL can leave descendants alive.
+
+Records are atomically replaced and synced. `running` becomes `clean` after verified cleanup or `quarantined` when
+cleanup is doubtful. A stale running owner or an unreadable record also blocks the worktree. An explicit release
+records a person's decision with a note. Slice 3 wires `check` into commit, merge, cleanup, resume and removal.
 
 **Open paths (what the hotfix did not close; B2 is closed by the change that follows it, the rest stays open).**
 

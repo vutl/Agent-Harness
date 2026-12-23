@@ -28,6 +28,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
     "ship.py": ("H7",),
     "jobs.py": ("H8",),
     "cli.py": ("H9",),
+    "core/seatbelt.py": ("H12",),
 }
 GATES = ("hostexec", "OS sandbox", "allowlist", "none")  # what the table's "Gate" column starts each entry with
 

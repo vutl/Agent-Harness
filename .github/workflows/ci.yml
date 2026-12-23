@@ -22,5 +22,39 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: git config --global user.email ci@example.com && git config --global user.name CI
-      - run: uv run --with pytest python -m pytest -q
+      - name: Unit tests
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            uv run --with pytest python -m pytest -q -m 'not seatbelt'
+          else
+            uv run --with pytest python -m pytest -q -rs
+          fi
+      - name: Real Seatbelt probes (no skips)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          uv run --with pytest python - <<'PY'
+          import pytest
+
+          class RequireProbes:
+              calls = 0
+              skipped = []
+
+              def pytest_collectreport(self, report):
+                  if report.skipped:
+                      self.skipped.append(report.nodeid)
+
+              def pytest_runtest_logreport(self, report):
+                  if report.when == "call":
+                      self.calls += 1
+                  if report.skipped:
+                      self.skipped.append(report.nodeid)
+
+              def pytest_sessionfinish(self, session):
+                  if self.calls == 0 or self.skipped:
+                      print(f"Seatbelt requires at least one probe and zero skips. Ran {self.calls}. "
+                            f"Skipped {self.skipped}.")
+                      session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+          raise SystemExit(pytest.main(["-q", "-m", "seatbelt"], plugins=[RequireProbes()]))
+          PY
       - run: uv run --with ruff ruff check src tests examples
