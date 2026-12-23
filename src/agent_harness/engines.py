@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .config import ConfigError, Settings
+from .config import KNOWN_EFFORTS, ConfigError, Settings
 from .core import providers, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
 from .core.tools import DEFAULT_POLICY, Context, tool_set
@@ -83,6 +83,10 @@ class BudgetExhausted(RuntimeError):
                  usage: dict[str, int | None] | None = None):
         super().__init__(f"budget reached: {detail or scope}")
         self.scope, self.period_end, self.fallback, self.usage = scope, period_end, fallback, usage
+
+
+class WorkerBlocked(RuntimeError):
+    """A worker was not started because the policy refuses its environment (nothing was spent, nothing ran)."""
 
 
 def _budget_stop(budgets: list[dict[str, Any]], now: float) -> BudgetExhausted:
@@ -661,16 +665,133 @@ def parse_claude_json(raw: str) -> tuple[str, dict[str, Any], bool]:
 
 # --- codex -------------------------------------------------------------------
 
-def _project_mcp_servers(settings: Settings) -> list[str]:
+def _project_mcp_servers(settings: Settings, cwd: Path | None = None) -> list[str]:
+    """Names of the MCP servers a project ``.codex/config.toml`` declares: the main checkout's and the one in the
+    worker's own working directory (a worktree's copy is the agent's to write, and Codex reads it too)."""
     import tomllib
 
-    if settings.root is None:
-        return []
+    roots = [path for path in (settings.root, cwd) if path is not None]
+    names: set[str] = set()
+    for root in roots:
+        try:
+            with open(Path(root) / ".codex" / "config.toml", "rb") as handle:
+                servers = tomllib.load(handle).get("mcp_servers")
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if isinstance(servers, dict):
+            names.update(str(name) for name in servers)
+    return sorted(names)
+
+
+def _has_codex_dir(directory: Path | None) -> bool:
+    """A ``.codex`` entry (any kind, any letter case) directly in ``directory``."""
+    if directory is None:
+        return False
     try:
-        with open(settings.root / ".codex" / "config.toml", "rb") as handle:
-            return sorted((tomllib.load(handle).get("mcp_servers") or {}).keys())
-    except (OSError, tomllib.TOMLDecodeError):
+        with os.scandir(directory) as entries:
+            return any(entry.name.casefold() == ".codex" for entry in entries)
+    except OSError:
+        return False
+
+
+def codex_config_refusal(settings: Settings, cwd: Path | None) -> str:
+    """Why a Codex worker must not start in ``cwd``, or ``""``.
+
+    ``--ignore-user-config`` (the default) keeps Codex from loading ``$CODEX_HOME/config.toml`` and, probed on
+    codex-cli 0.179.0, from loading any project-local configuration either: Codex prints "Untrusted project-local
+    configuration is disabled" and starts no project MCP server, hook or notify program, even in a worktree of a
+    trusted repository. Without the flag a project ``.codex/`` (config, hooks, MCP servers) is loaded: a project MCP
+    server was started. With ``[codex] ignore_user_config = false`` the user has chosen to run Codex with its own
+    configuration, and a ``.codex/`` in the main checkout or in the worktree (a file the repository, or an agent,
+    wrote) would be run with it: the worker is not started. (The ``-c`` overrides ``codex_command`` adds for
+    project MCP servers and ``notify`` stay as a second layer, in case a Codex version loads more.)"""
+    if settings.section("codex").get("ignore_user_config", True):
+        return ""
+    found = [str(root) for root in (settings.root, cwd) if _has_codex_dir(None if root is None else Path(root))]
+    if not found:
+        return ""
+    return ("refusing to start a Codex worker: [codex] ignore_user_config is false and a .codex/ directory exists in "
+            + " and ".join(dict.fromkeys(found))
+            + "; a project .codex/ can name hooks and MCP servers that would run on this machine. Remove it, or "
+              "set ignore_user_config = true (the default)")
+
+
+PLAIN_MCP_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def codex_mcp_refusal(settings: Settings, cwd: Path | None, allowed: Iterable[str] = ()) -> str:
+    """Why a Codex worker must not start because of a project MCP server's name, or ``""``.
+
+    A server is switched off with ``-c mcp_servers.NAME={...enabled = false}``. Probed on codex-cli 0.179.0 this works
+    only with a **bare** key: ``mcp_servers."NAME"={...}`` (a quoted key) did not stop the server from starting. A bare
+    key can carry only ``[A-Za-z0-9_-]``, so a project server (not named by the role in ``mcp``) whose name has any
+    other character cannot be switched off, and the worker is not started."""
+    kept = set(allowed)
+    odd = [name for name in _project_mcp_servers(settings, cwd)
+           if name not in kept and not PLAIN_MCP_NAME.fullmatch(name)]
+    if not odd:
+        return ""
+    return ("refusing to start a Codex worker: a project .codex/config.toml declares an MCP server whose name has "
+            "characters other than letters, digits, '_' and '-' (" + ", ".join(json.dumps(name) for name in odd)
+            + "), and Codex can only be told to disable such a server with a quoted key, which it does not honour; "
+              "rename the server or remove it")
+
+
+def codex_roles_refusal(settings: Settings, cwd: Path | None, roles: Iterable[str]) -> str:
+    """The config or MCP-name refusal when any of ``roles`` runs on the Codex engine, else ``""``."""
+    for name in roles:
+        try:
+            role = settings.role(name)
+        except ConfigError:
+            continue
+        if role.get("engine", "codex") == "codex":
+            return codex_config_refusal(settings, cwd) or codex_mcp_refusal(settings, cwd, role.get("mcp") or [])
+    return ""
+
+
+def _rev_parse_path(cwd: Path, flag: str) -> Path | None:
+    try:
+        done = subprocess.run(["git", "rev-parse", "--path-format=absolute", flag], cwd=cwd, capture_output=True,
+                              text=True, check=False, env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
+    except (OSError, ValueError):
+        return None
+    out = done.stdout.strip()
+    return Path(out).resolve() if done.returncode == 0 and out else None
+
+
+def _case_insensitive() -> bool:
+    """macOS volumes are case-insensitive by default: ``.GIT`` is the git directory there."""
+    return sys.platform == "darwin"
+
+
+def _path_parts(path: Path) -> tuple[str, ...]:
+    return tuple(part.casefold() for part in path.parts) if _case_insensitive() else path.parts
+
+
+def _safe_add_dirs(settings: Settings, cwd: Path, add_dirs: list[Path]) -> list[Path]:
+    """Drop ``--add-dir`` paths that would give a worker write access to the repository's git directory.
+
+    A worker that can write ``<common>/worktrees/<name>/commondir`` can point the harness's own git calls at
+    a crafted git directory, and ``git add`` then runs that directory's ``filter.*`` config: host code
+    execution. So nothing equal to, containing or inside the common git dir passes, and that includes a linked
+    worktree's own git dir ``<common>/worktrees/<name>``: it is inside the common one and is treated the same.
+    Outside a git repository the main checkout's ``.git`` is still refused. Paths compare case-insensitively
+    on macOS. With nothing to check no git process is started."""
+    if not add_dirs:
         return []
+    guards: list[Path] = []
+    common = _rev_parse_path(cwd, "--git-common-dir")
+    if common is not None:
+        guards.append(common)
+    if settings.root is not None and (settings.root / ".git").exists():
+        guards.append((settings.root / ".git").resolve())
+    guard_parts = [_path_parts(guard) for guard in guards]
+    kept = []
+    for directory in add_dirs:
+        parts = _path_parts(Path(directory).resolve())
+        if not any(parts[:len(guard)] == guard or guard[:len(parts)] == parts for guard in guard_parts):
+            kept.append(directory)
+    return kept
 
 
 def codex_command(settings: Settings, config: dict[str, Any], *, cwd: Path, out_file: Path,
@@ -679,23 +800,31 @@ def codex_command(settings: Settings, config: dict[str, Any], *, cwd: Path, out_
     if config.get("web"):
         command.append("--search")  # a global flag: it must precede `exec`
     sandbox = config.get("sandbox", "read-only")
+    effort = config.get("effort", "medium")
+    if effort not in KNOWN_EFFORTS:  # interpolated into a `-c` TOML value: only known words get through
+        raise ConfigError(f"invalid effort {effort!r}; expected one of {', '.join(KNOWN_EFFORTS)}")
     command += [
         "exec", "-m", config["model"], "-s", sandbox,
-        "-c", f'model_reasoning_effort="{config.get("effort", "medium")}"',
+        "-c", f'model_reasoning_effort="{effort}"',
         "-C", str(cwd), "-o", str(out_file), "--skip-git-repo-check",
         "--json",   # events carry per-turn token usage, including cached input
+        "-c", "notify=[]",   # no notify program: a config (user or project) cannot make a worker run one on the host
     ]
     if sandbox == "read-only":
         command.append("--ephemeral")
     if settings.section("codex").get("ignore_user_config", True):
         command.append("--ignore-user-config")
     allowed = set(config.get("mcp") or [])
-    for server in _project_mcp_servers(settings):
+    if refusal := codex_mcp_refusal(settings, cwd, allowed):
+        raise WorkerBlocked(refusal)
+    for server in _project_mcp_servers(settings, cwd):
         if server not in allowed:
+            # A bare key: Codex ignores `mcp_servers."NAME"=...` (probed, codex-cli 0.179.0). Only names of
+            # [A-Za-z0-9_-] reach here (``codex_mcp_refusal``), so the key can neither be split nor end early.
             command += ["-c", f'mcp_servers.{server}={{ command = "true", enabled = false }}']
     if schema:
         command += ["--output-schema", str(schema)]
-    for directory in add_dirs:
+    for directory in _safe_add_dirs(settings, cwd, add_dirs):
         command += ["--add-dir", str(directory)]
     command.append("-")
     return command
@@ -726,6 +855,8 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
               add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
               max_tokens: int | None = None) -> CallResult:
     config = settings.role(role)
+    if refusal := codex_config_refusal(settings, cwd) or codex_mcp_refusal(settings, cwd, config.get("mcp") or []):
+        raise WorkerBlocked(refusal)
     identity = _call_identity(settings, role, "codex", config["model"], None)
     attempt_usages: list[dict[str, int | None]] = []
     seen_tokens = [0]
@@ -823,29 +954,110 @@ def gateway_env(settings: Settings, name: str) -> dict[str, str]:
     return env
 
 
-def claude_command(settings: Settings, config: dict[str, Any]) -> list[str]:
+_READ_TOOLS = ["Read", "Glob", "Grep"]
+_EDIT_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"]
+_EDITING_MODES = ("acceptEdits", "bypassPermissions")
+
+
+# The only tools a Claude worker may ever name, in ``--tools`` or ``--allowedTools``, whatever a tool set, the user's
+# config or a repository says. The web tools only for a role with ``web = true``. Everything else (``Bash`` and its
+# spellings, ``BashOutput``, ``PowerShell``, ``Monitor``, ``Task``/agents, ``Skill``, ``NotebookEdit``, ``mcp__*``,
+# a tool that does not exist yet) is dropped with a warning: a worker reads and edits files in its worktree, and the
+# harness runs git, the tests and every other command itself.
+CLAUDE_FILE_TOOLS = ("Read", "Glob", "Grep", "Edit", "MultiEdit", "Write")
+CLAUDE_WEB_TOOLS = ("WebSearch", "WebFetch")
+
+
+def _tool_name(entry: str) -> str:
+    return entry.split("(", 1)[0].strip()
+
+
+def claude_tool_allowed(entry: str, config: dict[str, Any]) -> bool:
+    """Is ``entry`` (``Read``, ``Edit(src/**)``...) on the worker allowlist for this role? Exact names only."""
+    name = _tool_name(entry)
+    return name in CLAUDE_FILE_TOOLS or (name in CLAUDE_WEB_TOOLS and bool(config.get("web")))
+
+
+def _drop_warning(entry: str) -> str:
+    return (f"claude tool {entry!r} is not allowed for a worker (only {', '.join(CLAUDE_FILE_TOOLS)}, and "
+            f"{', '.join(CLAUDE_WEB_TOOLS)} for a web role); dropped")
+
+
+def claude_base_tools(config: dict[str, Any], allowed: list[str], dropped: list[str] | None = None) -> list[str]:
+    """Built-in tool names for ``--tools``: the base name of each allowed pattern (``WebSearch`` stays), in order
+    and without duplicates, **only from the worker allowlist** (``CLAUDE_FILE_TOOLS``; ``CLAUDE_WEB_TOOLS`` for a
+    web role). A role with no tool set gets the read-only built-ins ``Read,Glob,Grep`` (plus the web tools when it
+    has web access); only when its permission mode lets it edit (``acceptEdits``, ``bypassPermissions``) does it also
+    get ``Edit,Write``, otherwise ``--restricted`` would silently take a coding role's tools away. The names that
+    were refused are appended to ``dropped`` when given.
+
+    **Never ``Bash``**, whatever the tool set or the user's config (until the sandbox, S3): ``--restricted``
+    confines only the file tools, so even ``Bash(git log:*)`` let a worker run
+    ``git log --format=... --output=<path outside the worktree>`` and write that file. A Claude worker reads and
+    edits files; the harness runs git, the tests and every other command itself."""
+    names = [_tool_name(entry) for entry in allowed]
+    if not config.get("tool_set"):
+        names = (_EDIT_TOOLS if config.get("permission_mode") in _EDITING_MODES else _READ_TOOLS) + names
+    kept = []
+    for name in dict.fromkeys(name for name in names if name):
+        if claude_tool_allowed(name, config):
+            kept.append(name)
+        elif dropped is not None:
+            dropped.append(name)
+    return kept
+
+
+def claude_command(settings: Settings, config: dict[str, Any], *, read_dirs: list[Path] | None = None,
+                   warn: Callable[[str], None] | None = None) -> list[str]:
+    """The ``claude -p`` command line of a role: always the same isolation, whatever the role or login.
+
+    ``read_dirs`` (a plan-mode, read-only role only) are directories the role may read besides its working
+    directory (``--add-dir``): the harness puts an oversized review diff there. The command never names ``Bash``
+    (see ``claude_base_tools``), neither in ``--tools`` nor in ``--allowedTools``.
+
+    A worker is not the coordinator: it inherits none of the user's plugins, MCP servers or personal tools.
+
+    - ``--restricted`` (supersedes ``--setting-sources user``): no user plugins, no project or local hooks (a
+      worktree's ``.claude/settings.json`` hook would otherwise run on the host as soon as the worker starts,
+      even in a directory that was never trusted), and writes outside the working directory or into ``.git``
+      are refused. Managed (organisation) plugins still load; they are outside the harness's control.
+    - ``--strict-mcp-config`` with no ``--mcp-config`` (no role passes one): no MCP servers at all, neither the
+      user's plugin servers (the ``ah`` plugin's can start harness jobs) and claude.ai connectors, nor a
+      repository's ``.mcp.json``.
+    - ``--tools`` names the built-in tools the role may use, because ``--restricted`` would otherwise drop
+      tools the role is allowed (``--allowedTools`` only pre-approves patterns among them)."""
+    tool_sets = settings.section("claude_tool_sets")
+    requested = list(tool_sets.get(config["tool_set"], [])) if config.get("tool_set") else []
+    if config.get("web"):
+        requested += tool_sets.get("web", ["WebSearch", "WebFetch"])
+    # An allowlist, not a blocklist: no shell, no agents, no skills, no MCP, no tool a future CLI adds.
+    allowed = [entry for entry in requested if claude_tool_allowed(entry, config)]
+    if warn is not None:
+        for entry in dict.fromkeys(entry for entry in requested if not claude_tool_allowed(entry, config)):
+            warn(_drop_warning(entry))
     command = [binary(settings, "claude"), "-p", "--model", config["model"],
-               "--permission-mode", config.get("permission_mode", "plan"), "--output-format", "json"]
+               "--permission-mode", config.get("permission_mode", "plan"), "--output-format", "json",
+               "--restricted", "--strict-mcp-config", "--tools", ",".join(claude_base_tools(config, allowed))]
     if settings.section("claude").get("lean", True):
-        # No MCP servers (their tool schemas ride along on every turn), and
-        # per-machine prompt sections move out of the cacheable system prompt.
-        command += ["--strict-mcp-config", "--exclude-dynamic-system-prompt-sections"]
+        # Per-machine prompt sections move out of the cacheable system prompt, and the MCP tool schemas that
+        # would ride along on every turn are already gone (--strict-mcp-config above).
+        command.append("--exclude-dynamic-system-prompt-sections")
         if config.get("gateway"):
             # Gateway roles authenticate with a key, so they can skip hooks,
             # plugins, auto-memory and CLAUDE.md discovery (the prompt names the
             # rule files to read). OAuth roles cannot: --bare never reads OAuth.
             command.append("--bare")
-    tool_sets = settings.section("claude_tool_sets")
-    allowed = list(tool_sets.get(config["tool_set"], [])) if config.get("tool_set") else []
-    if config.get("web"):
-        allowed += tool_sets.get("web", ["WebSearch", "WebFetch"])
     if allowed:
         command += ["--allowedTools", ",".join(dict.fromkeys(allowed))]
+    if read_dirs and config.get("permission_mode", "plan") == "plan":
+        for directory in read_dirs:  # last: the option takes a list, and the prompt arrives on stdin
+            command += ["--add-dir", str(directory)]
     return command
 
 
 def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path,
-               timeout: int = 3600, on_child: Callable[[int], None] | None = None) -> CallResult:
+               timeout: int = 3600, on_child: Callable[[int], None] | None = None,
+               read_dirs: list[Path] | None = None) -> CallResult:
     """Claude has one login: no account failover. A gateway role raises
     QuotaExhausted on any failure so its fallback runs."""
     config = settings.role(role)
@@ -853,7 +1065,12 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
     account = f"gateway:{gateway}" if gateway else "claude"
     identity = _call_identity(settings, role, "claude", config["model"], account)
     _check_budget(settings, identity)
-    command = claude_command(settings, config)
+    tool_warnings: list[str] = []
+    command = claude_command(settings, config, read_dirs=read_dirs, warn=tool_warnings.append)
+    for line in tool_warnings:  # once per process on stderr (the job log); every call's own log carries them too
+        if line not in _warned:
+            _warned.add(line)
+            print(f"warning: {line}", file=sys.stderr, flush=True)
     env = gateway_env(settings, gateway) if gateway else None
     log_path, _ = _reserve_logs(log_dir, role, "claude")
     started = time.time()
@@ -862,7 +1079,8 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
         cli_kwargs["on_child"] = on_child
     raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env, **cli_kwargs)
     finished = time.time()
-    log_path.write_text(f"{err}\n---\n{raw}", encoding="utf-8")
+    log_path.write_text("".join(f"warning: {line}\n" for line in tool_warnings) + f"{err}\n---\n{raw}",
+                        encoding="utf-8")
     text, reported, is_error = parse_claude_json(raw)
     call_usage = _claude_call_usage(reported)
     seconds = round(finished - started, 1)
@@ -962,13 +1180,18 @@ def extract_json(text: str) -> str:
 def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = None, log_dir: Path | None = None,
              schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
              add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
-             max_tokens: int | None = None, _seen: tuple[str, ...] = ()) -> CallResult:
+             max_tokens: int | None = None, read_dirs: list[Path] | None = None,
+             _seen: tuple[str, ...] = ()) -> CallResult:
     """Run ``role``; when its engine is out of quota, its ``fallback`` takes over.
 
     ``max_tokens`` caps a Codex call (also on a fallback hop): the CLI is killed when the raw
     ``input + output`` of the completed turns reaches it, and ``CallResult.capped`` is set. That
     rule is stricter than ``quota_tokens`` (it counts cached input in full), so the stopper never
     fires later than the budget would. Claude and api engines ignore it.
+
+    ``read_dirs`` are directories a read-only role may read besides ``cwd``: a plan-mode Claude role gets them with
+    ``--add-dir``; a Codex role reads the whole disk in its read-only sandbox and needs nothing; the api engine's
+    tools stay inside ``cwd``.
     """
     config = settings.role(role)
     allowed = settings.section("models").get("allowed")
@@ -998,6 +1221,8 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
             claude_kwargs: dict[str, Any] = {}
             if on_child is not None:
                 claude_kwargs["on_child"] = on_child
+            if read_dirs:
+                claude_kwargs["read_dirs"] = read_dirs
             result = run_claude(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, timeout=timeout, **claude_kwargs)
             if schema:
                 result.text = extract_json(result.text)
@@ -1013,7 +1238,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
         if not fallback or (isinstance(exc, BudgetExhausted) and not exc.fallback):
             raise
         hop_usage = getattr(exc, "usage", None)
-        hop_kwargs: dict[str, Any] = {}
+        hop_kwargs: dict[str, Any] = {"read_dirs": read_dirs} if read_dirs else {}
         if max_tokens is not None:
             # What the failed hop already spent counts against the cap: the fallback gets the rest.
             left = max_tokens - ((quota_tokens(hop_usage) or 0) if hop_usage else 0)

@@ -40,6 +40,7 @@ from typing import Any
 
 from . import gitops, ship
 from .config import Settings
+from .core import hostexec
 from .core.agent import CODING_SYSTEM, Agent, Budget
 from .core.events import Event, EventStore
 from .core.memory import Memory
@@ -57,6 +58,25 @@ short answer they can read later. When an action needs their approval the run pa
 with their answer; do not ask for permission in prose. Save durable facts (decisions, preferences,
 gotchas) with memory_write; read notes listed in the memory index with memory_read.
 {memory}"""
+
+
+KEPT_IDS = 200   # approval and call ids a session's saved state remembers (the newest)
+
+INTERRUPTED = ("interrupted: the user approved this call and it started, but the harness stopped before its result "
+               "was recorded. It was NOT run again. Check the current state (read the file, list the directory) "
+               "before deciding whether to try something else.")
+
+
+def id_list(value: Any) -> list[str]:
+    """The strings of a saved list of ids (anything else is dropped)."""
+    return [item for item in value or [] if isinstance(item, str)]
+
+
+def approved_pairs(value: Any) -> set[tuple[str, str]]:
+    """The (call id, call hash) pairs saved in a session's state. Anything else (an old plain call id) is dropped:
+    an approval that is not bound to a call's arguments approves nothing."""
+    return {(item[0], item[1]) for item in value or []
+            if isinstance(item, list | tuple) and len(item) == 2 and all(isinstance(part, str) for part in item)}
 
 
 def store_for(settings: Settings) -> EventStore:
@@ -191,16 +211,17 @@ class Service:
 
         role = self.config.get("fixer", "executor")
         result = run_role(self.settings, role, task, cwd=worktree, log_dir=self.settings.state_dir / "serve-logs",
-                          add_dirs=[self.root / ".git"], timeout=5400, wait_for_quota=False)
+                          add_dirs=[], timeout=5400, wait_for_quota=False)
         return result.text
 
     def on_ci_failed(self, events: list[Event]) -> str:
-        from .pipeline import Run, format_tests, prompt, run_tests, stage_and_commit, test_state, tests_command
+        from .pipeline import Run, format_tests, run_tests, stage_and_commit, tests_state_of
 
         data = events[-1].payload
         pr, head, sha = data["pr"], data["head"], data["sha"]
         session = f"ci-{pr}-{sha[:8]}"
-        remote = self.settings.section("git").get("remote", "origin")
+        remote = gitops.configured_remote(self.settings)
+        gitops.check_ref(head, "PR head branch")
         self._git("fetch", "-q", remote, head, cwd=self.root)
         current = self._git("rev-parse", f"{remote}/{head}", cwd=self.root)
         if current != sha:
@@ -209,12 +230,24 @@ class Service:
         worktree, base, branch = gitops.create_worktree(self.settings, run.id, base_ref=f"{remote}/{head}")
         log = ship.failed_log(worktree, head)
         checks = ", ".join(data.get("failed") or []) or "failed checks"
-        task = prompt("fix_ci", self.settings, branch=head, checks=checks, log=log,
-                      tests=tests_command(self.settings) or "no test command configured")
+        base_name = gitops.configured_base(self.settings)
+        task = ship.fix_ci_prompt(self.settings, worktree, branch=head, checks=checks, log=log,
+                                  bases=[f"{remote}/{base_name}", base_name])
+        config_before = gitops.agent_config_fingerprint(worktree)  # .claude/, .codex/, .mcp.json, .envrc (any case)
         summary = self.fixer(worktree, task)
         run.save("fix.md", summary)
-        passed, tests = run_tests(self.settings, worktree, run.dir / "tests.log")
-        tests_status = test_state(self.settings, passed)
+        # Before the tests, a commit or a push: config the fixer left would run on the host the next time anything
+        # starts in this worktree, so the fix is not offered at all.
+        if changed := gitops.agent_config_changes(worktree, config_before):
+            gitops.remove_worktree(self.settings, worktree, branch, force=True)
+            self.tell("outcome", f"PR #{pr}: the fix added agent/shell configuration; not offered",
+                      "\n".join(changed[:20]), session=session)
+            return "unsafe"
+        # The service never holds a host-test grant (only `ah do` does): without the user-layer opt-in the
+        # tests are blocked and this reports `tests: blocked`.
+        result = run_tests(self.settings, worktree, run.dir / "tests.log")
+        passed, tests = result
+        tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
         stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
@@ -253,7 +286,8 @@ class Service:
     def _push(self, session: str, data: dict[str, Any]) -> str:
         detail = data["detail"]
         worktree, pr, head = Path(detail["worktree"]), detail["pr"], detail["head"]
-        remote = self.settings.section("git").get("remote", "origin")
+        remote = gitops.configured_remote(self.settings)
+        gitops.check_ref(head, "PR head branch")
         if not data.get("approved"):
             gitops.remove_worktree(self.settings, worktree, detail["branch"], force=True)
             self.tell("outcome", f"PR #{pr}: fix discarded", data.get("note", ""), session=session)
@@ -289,8 +323,9 @@ class Service:
             return self.root
         if state.get("worktree") and Path(state["worktree"]).exists():
             return Path(state["worktree"])
-        base = self.settings.section("git").get("base", "main")
-        ref = base if gitops.git_process("rev-parse", "--verify", "-q", base, cwd=self.root).returncode == 0 else "HEAD"
+        base = gitops.configured_base(self.settings)
+        verified = gitops.git_process("rev-parse", "--verify", "-q", "--end-of-options", base, cwd=self.root)
+        ref = base if verified.returncode == 0 else "HEAD"
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", session)[:60]
         name = slug if slug.startswith("chat-") else "chat-" + slug
         worktree, base_sha, branch = gitops.create_worktree(self.settings, name, base_ref=ref)
@@ -302,8 +337,10 @@ class Service:
 
         provider, model = self.provider_factory()
         ctx = Context(root=self.workspace(session, state), policy=policy(self.settings, self.settings.section("chat")),
-                      defer=True, memory=self.memory, approved=set(state.get("approved", [])),
-                      denied=set(state.get("denied", [])))
+                      defer=True, memory=self.memory, approved=approved_pairs(state.get("approved")),
+                      denied=set(id_list(state.get("denied"))), expired=set(id_list(state.get("expired"))),
+                      edited=bool(state.get("edited", False)),
+                      deny_runners=True)   # nobody is at a terminal: no interpreter, script or test runner (until S3)
         index = self.memory.index_text()
         system = ASSISTANT_SYSTEM.format(root=self.root, rules=self.settings.rules_text(),
                                          memory="\n" + index if index else "")
@@ -315,16 +352,40 @@ class Service:
         agent, ctx = self._agent(session, state)
         messages, _used = compact(messages, agent.provider, agent.model, role="serve", session=session,
                                   limit_tokens=int(self.config.get("compact_at_tokens", 60_000)))
+        started = id_list(state.get("started"))
+
+        def snapshot() -> dict[str, Any]:
+            # ``edited`` travels with the session: a later turn (a new run, a resume after an approval) must not
+            # forget that earlier turns changed files, or test runners would look like the user's own code again.
+            return {**{k: v for k, v in state.items() if k != "waiting"},
+                    "approved": sorted(ctx.approved), "denied": sorted(ctx.denied), "expired": sorted(ctx.expired),
+                    "started": started[-KEPT_IDS:], "edited": ctx.edited}
+
+        def on_start(call: Any) -> None:
+            # An approval is used up here, before its command runs, and that is saved: the pair is gone and the call
+            # has a placeholder result ("interrupted, not re-run"). A provider error or a crash after the command ran
+            # (the event is retried) finds the call answered and never runs it again; the real result replaces the
+            # placeholder when the call finishes. If this cannot be saved, the call does not run.
+            started.append(call.id)
+            messages.append(Message("tool", INTERRUPTED, tool_call_id=call.id, tool_name=call.name, is_error=True))
+            self.sessions.save(session, messages, snapshot())
+
+        ctx.on_start = on_start
         # Saved before each tool call, so the web chat shows the work as it happens.
-        agent.on_event = lambda kind, *_args: (self.sessions.save(session, messages, state)
+        agent.on_event = lambda kind, *_args: (self.sessions.save(session, messages, snapshot())
                                                if kind == "tool_call" else None)
         result = agent.run(messages)
-        state = {**{k: v for k, v in state.items() if k != "waiting"},
-                 "approved": sorted(ctx.approved), "denied": sorted(ctx.denied)}
+        state = snapshot()
         if result.stop == "approval":
             call = result.pending.call
-            approval = self.store.request_approval(session, "tool", f"{call.name}: {result.pending.subject[:120]}",
-                                                   {"call_id": call.id, "summary": result.text[:600]})
+            # The approval shows what will run (the tool and its full arguments), never the model's words about it;
+            # those are kept apart as an untrusted note. It is bound to this exact call (id and ``call_hash``).
+            # A bash command, or an edit of a protected path, is terminal-only (``ah approve``: tty and typed
+            # confirmation): the web page and anything else that can reach the store cannot answer it
+            # (``events.human_only``).
+            approval = self.store.request_approval(
+                session, "tool", hostexec.tool_approval_title(call),
+                hostexec.tool_approval_detail(call, ctx.root, result.pending.reason, result.text))
             state["waiting"] = approval
             self.sessions.save(session, messages, state)
             return f"waiting for approval {approval}"
@@ -347,10 +408,28 @@ class Service:
 
     def _resume_chat(self, session: str, data: dict[str, Any]) -> str:
         messages, state = self.sessions.load(session)
-        call_id = data["detail"]["call_id"]
-        bucket = "approved" if data.get("approved") else "denied"
-        state[bucket] = sorted(set(state.get(bucket, [])) | {call_id})
-        state.pop("waiting", None)
+        detail = data["detail"]
+        call_id, digest = detail["call_id"], detail.get("call_hash")
+        approval = str(data.get("approval") or "")
+        answered = id_list(state.get("answered"))
+        if not approval or approval not in answered:
+            if data.get("approved") and isinstance(digest, str) and digest:
+                # The approval covers this call id with exactly these arguments, once (see ``Context.approved``).
+                state["approved"] = sorted(approved_pairs(state.get("approved")) | {(call_id, digest)})
+            elif data.get("approved"):
+                # A row without a ``call_hash`` (an older one) cannot be bound to a call, so it approves nothing:
+                # the model is told the approval expired and may ask again (not that the user declined).
+                state["expired"] = sorted(set(id_list(state.get("expired"))) | {call_id})
+            else:
+                state["denied"] = sorted(set(id_list(state.get("denied"))) | {call_id})
+            # Idempotent per approval id: the answer is applied and saved once, before anything runs. A retry of
+            # this event (the handler failed after the command ran) finds the id here, adds no second approval, and
+            # the call, already started, is reported as interrupted instead of being run again.
+            state["answered"] = ([*answered, approval] if approval else answered)[-KEPT_IDS:]
+            state.pop("waiting", None)
+            self.sessions.save(session, messages, state)
+        elif messages and messages[-1].role == "assistant" and not messages[-1].tool_calls:
+            return f"approval {approval} was already applied and the run it resumed has finished"
         return self._continue(session, messages, state)
 
 
@@ -371,7 +450,7 @@ class Service:
 
     def on_ship(self, events: list[Event]) -> str:
         """Commit a chat session's changes and ask one approval to push them and open a PR."""
-        from .pipeline import Run, format_tests, run_tests, stage_and_commit, test_state
+        from .pipeline import Run, format_tests, run_tests, stage_and_commit, tests_state_of
 
         session = events[-1].session or ""
         title = str(events[-1].payload.get("title") or "").strip()
@@ -392,8 +471,9 @@ class Service:
         if problems:
             self.tell("outcome", f"{session}: not offered for shipping", "\n".join(problems), session=session)
             return "unsafe"
-        passed, tests = run_tests(self.settings, worktree, run.dir / "tests.log")
-        tests_status = test_state(self.settings, passed)
+        result = run_tests(self.settings, worktree, run.dir / "tests.log")  # blocked here without the opt-in
+        passed, tests = result
+        tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
         stat = self._git("diff", "--stat", f"{state['base']}..HEAD", cwd=worktree)
@@ -463,7 +543,8 @@ def launch_agent(settings: Settings) -> tuple[str, str]:
     """(path, plist) of a macOS LaunchAgent that keeps ``ah serve`` running for this repository."""
     root = settings.root or Path.cwd()
     label = "dev.agent-harness.serve." + re.sub(r"[^A-Za-z0-9]+", "-", root.name).strip("-").lower()
-    argv = [sys.executable, "-m", "agent_harness.cli", "serve"]
+    # -P: the agent runs in the repository, which must stay off sys.path. -E: PYTHON* variables are ignored.
+    argv = [sys.executable, "-P", "-E", "-m", "agent_harness.cli", "serve"]
     args = "".join(f"<string>{shlex.quote(a) if ' ' in a else a}</string>" for a in argv)
     log = settings.state_dir / "serve.log"
     path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"

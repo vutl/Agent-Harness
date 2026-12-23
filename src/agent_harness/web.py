@@ -17,7 +17,9 @@ API (JSON):
     POST /api/sessions                    {text, session?}      a message (new session when absent)
     POST /api/sessions/<id>/ship          {title?}              ship the session as a PR (asks approval)
     GET  /api/approvals/<id>/diff         the diff an approval would push
-    POST /api/approvals/<id>              {approve, note?}      answer an approval
+    POST /api/approvals/<id>              {approve, note?}      answer an approval (host tests and shell commands
+                                          and writes to protected paths can only be approved from a terminal:
+                                          ``ah approve <id>``; 403 here)
     GET  /api/setup                       providers (key set or not) and the chat model
     POST /api/setup                       {provider, api_key, model?}  store a key, set the chat model
 """
@@ -36,6 +38,8 @@ from typing import Any
 
 from . import config as config_module
 from . import gitops
+from .core import hostexec
+from .core.events import human_only
 from .core.providers import resolve_key
 from .core.session import to_json
 
@@ -111,8 +115,16 @@ class WebApp:
             sessions.append({"id": session, "title": session, "updated": time.time(), "messages": 0,
                              "waiting": None, "branch": None, "busy": True})
         sessions.sort(key=lambda s: s["updated"], reverse=True)
-        approvals = [{k: a[k] for k in ("id", "session", "action", "title", "created")} |
-                     {"summary": (a.get("detail") or {}).get("summary", "")} for a in store.approvals()]
+        # What the person is asked to approve is shown with control characters and ANSI escapes removed.
+        approvals = [{k: a[k] for k in ("id", "session", "action", "created")} |
+                     {"terminal_only": human_only(a),
+                      "title": hostexec.printable(a["title"]),
+                      # A tool call is rebuilt from the stored call (the tool and the whole command), not from
+                      # anything the model said; its own words, if any, are in the summary once: one line, clipped,
+                      # labelled untrusted, before the command. The page shows ``summary`` and nothing else of it.
+                      "summary": hostexec.describe_approval(a, title_fallback=False),
+                      "command": hostexec.printable((a.get("detail") or {}).get("command", ""))}
+                     for a in store.approvals()]
         return {"repo": str(self.service.root), "project": self.service.settings.project_name,
                 "sessions": sessions[:100], "approvals": approvals,
                 "notifications": store.notifications(limit=30), "usage": self.usage(), "setup": self.setup()}
@@ -185,6 +197,11 @@ class WebApp:
     def decide(self, approval_id: str, body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(body.get("approve"), bool):
             raise ApiError(HTTPStatus.BAD_REQUEST, "approve must be true or false")
+        row = self.service.store.approval(approval_id)
+        if body["approve"] and human_only(row):
+            # Running the repository's test command or a chat session's shell command on the host: whoever can
+            # reach this page (a script, a browser tab) is not a person at the terminal. Declining is harmless.
+            raise ApiError(HTTPStatus.FORBIDDEN, f"approve from a terminal: ah approve {approval_id}")
         if not self.service.store.decide(approval_id, body["approve"], str(body.get("note") or "")[:500]):
             raise ApiError(HTTPStatus.CONFLICT, "already answered or unknown")
         self.service.wake.set()

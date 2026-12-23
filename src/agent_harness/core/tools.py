@@ -10,17 +10,20 @@ command line (``core.shell_policy``). When several entries match, the strictest 
 
 - reading, searching and editing inside the root: allowed, except secret-looking files (ask), credential
   stores (deny) and edits to git hooks/config or the harness's own config (ask);
-- bash: ask, except read-only git, listing and test commands, judged per simple command; shell features
+- bash: ask, except read-only git and listing commands, judged per simple command; shell features
   that could change what runs (substitution, redirection, subshells...) need an answer;
+- test runners (``pytest``, ``npm test``, ``go test``, ``cargo test``...): ask, always. They run the repository's
+  own code (and, after an edit, code the agent wrote) on the host, unsandboxed. A user who wants them allowed
+  writes the rule in ``[permissions]``; even then they ask again once the session has edited files, unless
+  ``tests_after_edit = "allow"``;
 - ``git push``, ``rm -rf`` and package installs: ask.
-
-Test commands (pytest, npm test...) run the repository's own code by design: allow them only in
-repositories you trust, or remove those rules from ``permissions``.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -37,7 +40,20 @@ from .providers import ToolCall, ToolSpec
 MAX_OUTPUT = 20_000
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist",
              "build", ".agent-harness"}
-SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH", re.IGNORECASE)
+# Variables a child process never inherits: anything that looks like a credential, a connection string with a
+# password (DATABASE_URL, *_DSN), a short password name (*_PASS, *_PWD), the Codex account directory, and the
+# SSH agent socket (SSH_AUTH_SOCK: a process that can reach the agent can sign with the user's SSH keys, push
+# and log in as the user without ever seeing a key file, so it is never handed to repository or agent code).
+SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|SSH_AUTH_SOCK|DATABASE_URL|_DSN$|_PASS$|_PWD$"
+                        r"|^CODEX_HOME$", re.IGNORECASE)
+# Harmless variables the broad pattern above would otherwise drop: git identity (GIT_AUTHOR_* matches AUTH) and a
+# tokenizers flag (matches TOKEN) that test suites set.
+SAFE_ENV = re.compile(r"^(GIT_AUTHOR_|GIT_COMMITTER_)|^TOKENIZERS_PARALLELISM$", re.IGNORECASE)
+
+
+def scrub_env(env: dict[str, str]) -> dict[str, str]:
+    """``env`` without secret-looking variables (see ``SECRET_ENV``), keeping the ``SAFE_ENV`` names."""
+    return {key: value for key, value in env.items() if SAFE_ENV.search(key) or not SECRET_ENV.search(key)}
 
 DEFAULT_POLICY = {
     "read": "allow", "glob": "allow", "grep": "allow", "edit": "allow", "write": "allow",
@@ -46,8 +62,11 @@ DEFAULT_POLICY = {
     # Each simple command is matched on its own (see shell_policy): "git status" and "git status ..."
     # are allowed, "git statusx" and "git status; other" are not.
     **{f"bash({prefix}{suffix})": "allow" for prefix in (
-        "git status", "git diff", "git log", "git show", "git branch", "ls", "pwd", "cat", "head", "tail", "wc",
-        "python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test") for suffix in ("", " *")},
+        "git status", "git diff", "git log", "git show", "git branch", "ls", "pwd", "cat", "head", "tail", "wc")
+       for suffix in ("", " *")},
+    # Test runners execute the repository's code (conftest.py, plugins, build scripts) with the user's
+    # privileges: always an answer, before and after the session edits anything.
+    **{f"bash({runner}{suffix})": "ask" for runner in shell_policy.TEST_RUNNERS for suffix in ("", " *")},
     **{f"bash({pattern})": "ask" for pattern in (
         "*git push*", "*rm -rf*", "*pip install*", "*npm install*", "*brew install*", "*curl*|*sh*", "*sudo *")},
 }
@@ -75,13 +94,25 @@ class Context:
     policy: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_POLICY))
     approve: Approver | None = None          # None: "ask" decisions are refused (unattended runs)
     bash_timeout: int = 120
-    # Always-on runs: an "ask" call raises ApprovalNeeded instead of being refused. The answer
-    # comes back as call ids in ``approved`` / ``denied`` when the session resumes.
+    # Always-on runs: an "ask" call raises ApprovalNeeded instead of being refused. The answer comes back when the
+    # session resumes: ``approved`` holds (call id, ``call_hash``) pairs, so an approval covers exactly the call
+    # that was shown (the same id with other arguments asks again) and is used up by the call it covers;
+    # ``denied`` holds call ids.
     defer: bool = False
-    approved: set[str] = field(default_factory=set)
+    approved: set[tuple[str, str]] = field(default_factory=set)
     denied: set[str] = field(default_factory=set)
+    # Call ids whose approval cannot be used (a row that was not bound to the call's arguments): the model is told
+    # the approval expired and may ask again; it is never told the user declined.
+    expired: set[str] = field(default_factory=set)
+    # Called once an approval has been used up, before the approved call runs: the caller saves that fact (the pair
+    # gone, a "started" placeholder as the call's result), so an error or a crash after the command ran cannot make
+    # a retry run it again. If it raises, the call does not run.
+    on_start: Callable[[ToolCall], None] | None = None
     memory: Any = None                        # core.memory.Memory for the memory tools
     edited: bool = False                      # the session changed files: test runners need an answer
+    # Unattended sessions (``ah serve``): interpreters, script runners and test runners are denied, not asked
+    # about, because nobody at a terminal can vouch for the code they would run (until the sandbox, S3).
+    deny_runners: bool = False
 
     def path(self, value: str) -> Path:
         candidate = Path(value).expanduser()
@@ -101,18 +132,48 @@ def subject(call: ToolCall) -> str:
     return str(args.get("command") or args.get("path") or args.get("pattern") or "")
 
 
-def decide(policy: dict[str, str], call: ToolCall, root: Path | None = None, *, edited: bool = False) -> str:
-    return decide_with_reason(policy, call, root, edited=edited)[0]
+def call_hash(call: ToolCall) -> str:
+    """sha256 of the tool name and the canonical JSON of its arguments: what an approval is bound to."""
+    canonical = json.dumps({"tool": call.name, "arguments": call.arguments}, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def needs_terminal(call: ToolCall, root: Path | None) -> bool:
+    """True when only a person at a terminal may approve ``call``: every shell command, and an ``edit`` or ``write``
+    of a protected path (git hooks and config, the harness's and the agents' own config, CI workflows, ``.mcp.json``,
+    a ``.git`` component) or of a secret-looking file. Whatever cannot be judged counts as protected."""
+    if call.name == "bash":
+        return True
+    if call.name in ("edit", "write"):
+        try:
+            return shell_policy.file_decision(call.name, str(call.arguments.get("path") or ""), root)[0] != "allow"
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def decide(policy: dict[str, str], call: ToolCall, root: Path | None = None, *, edited: bool = False,
+           deny_runners: bool = False) -> str:
+    return decide_with_reason(policy, call, root, edited=edited, deny_runners=deny_runners)[0]
 
 
 def decide_with_reason(policy: dict[str, str], call: ToolCall, root: Path | None = None, *,
-                       edited: bool = False) -> tuple[str, str]:
+                       edited: bool = False, deny_runners: bool = False) -> tuple[str, str]:
     """(allow / ask / deny, reason). bash commands are parsed and each simple command is judged on its own
     (core.shell_policy). For other tools, rules with a pattern beat the tool-wide rule and the strictest
     matching rule wins; file tools also ask about secret-looking files and protected paths (git hooks and
     config, the harness's own config) and deny credential stores. Unknown tools are asked about."""
     text = subject(call)
     if call.name == "bash":
+        if shell_policy.unusual_characters(text):    # first: whatever else would apply, this one is never asked
+            return "deny", shell_policy.HIDDEN_COMMAND_REASON
+        if too_long := shell_policy.command_too_long(text):
+            return "deny", too_long
+        if deny_runners and (runner := shell_policy.runner_in_command(text)):
+            return "deny", (f"{runner} runs code on the host and nobody is at a terminal to vouch for it "
+                            "(unattended sessions cannot run interpreters, script runners or tests until the "
+                            "sandbox exists)")
         return shell_policy.bash_decision(policy, text, root, edited=edited)
     prefix = call.name + "("
     specific = [decision for rule, decision in policy.items()
@@ -222,7 +283,7 @@ def tool_write(ctx: Context, path: str, content: str) -> str:
 
 def tool_bash(ctx: Context, command: str, timeout: int | None = None) -> str:
     seconds = min(int(timeout or ctx.bash_timeout), 600)
-    env = {key: value for key, value in os.environ.items() if not SECRET_ENV.search(key)}
+    env = scrub_env(dict(os.environ))
     process = subprocess.Popen(command, shell=True, cwd=ctx.root, env=env, stdout=subprocess.PIPE,  # noqa: S602
                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
                                start_new_session=True)
@@ -296,20 +357,31 @@ def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, 
     """(output, is_error) after the permission check."""
     if call.name not in available:
         return f"unknown tool {call.name!r}", True
-    decision, reason = decide_with_reason(ctx.policy, call, ctx.root, edited=ctx.edited)
+    decision, reason = decide_with_reason(ctx.policy, call, ctx.root, edited=ctx.edited,
+                                          deny_runners=ctx.deny_runners)
     because = f" ({reason})" if reason else ""
     if decision == "deny":
         return f"denied by policy: {call.name} {subject(call)}{because}", True
     if call.id in ctx.denied:
         return f"the user declined: {call.name} {subject(call)} (choose another way or ask why)", True
-    if decision == "ask" and call.id not in ctx.approved:
-        if ctx.defer:
+    if call.id in ctx.expired:
+        return (f"the approval for {call.name} {subject(call)} expired before it could be used (it was not bound to "
+                "this call); it was not run: ask again"), True
+    used_approval = False
+    if decision == "ask":
+        key = (call.id, call_hash(call))
+        if key in ctx.approved:
+            ctx.approved.discard(key)          # one approval, one call
+            used_approval = True
+        elif ctx.defer:
             raise ApprovalNeeded(call, subject(call), reason)
-        if not (ctx.approve and ctx.approve(call, subject(call) + because)):
+        elif not (ctx.approve and ctx.approve(call, subject(call) + because)):
             return f"not approved: {call.name} {subject(call)} (ask the user or choose another way)", True
     _spec, handler = available[call.name]
     if call.name in ("edit", "write") or (call.name == "bash" and decision != "allow"):
         ctx.edited = True             # an approved command may change files too
+    if used_approval and ctx.on_start is not None:
+        ctx.on_start(call)            # saved before the command runs: the approval is gone, the call has started
     try:
         return handler(ctx, **call.arguments), False
     except ToolError as error:

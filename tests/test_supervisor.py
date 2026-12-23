@@ -14,6 +14,12 @@ from conftest import git
 
 APPROVE = json.dumps({"verdict": "approve", "issues": []})
 
+# Orchestrate never runs host tests in production (``blocked`` until the S3 sandbox exists: asserted in
+# ``test_host_gate.py``). These tests exercise the supervisor's own mechanics (baseline, node tests, merge, final
+# verification), so they run with the test command allowed through ``conftest.foreground``, a stand-in for that
+# sandbox.
+pytestmark = pytest.mark.usefixtures("foreground")
+
 
 def write_config(repo, home, *, tests="true", baseline=False, supervisor=""):
     home.mkdir(parents=True, exist_ok=True)

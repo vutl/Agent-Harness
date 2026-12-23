@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_harness import gitops
+from agent_harness import config, gitops
 from conftest import commit, git
 
 
@@ -166,6 +166,35 @@ def test_protected_paths(settings, path, expected):
     assert gitops.is_protected(path, settings.protect()) is expected
 
 
+@pytest.mark.parametrize("path", [
+    ".Claude/settings.json", ".CLAUDE", ".Codex/config.toml", ".ENVRC", "pkg/.Envrc", ".MCP.json", "a/.Mcp.JSON",
+    ".Env", "Backend/.ENV", "keys/Server.PEM", "Node_Modules/x/y.js",
+    ".agent-harness/config.toml", ".Agent-Harness/Memory/note.md", ".AGENT-HARNESS/state/runs/x",
+])
+def test_protection_ignores_case_and_covers_all_of_agent_harness(settings, path):
+    """``.claude`` must match ``.Claude/settings.json`` on every platform, and the default protect covers all of
+    ``.agent-harness`` (its config, memory and state), not only ``.agent-harness/state``."""
+    assert gitops.is_protected(path, settings.protect()), path
+    assert gitops.protected_violations(settings, [path]), path
+
+
+@pytest.mark.parametrize("path", [".claude/settings.json", ".Claude/settings.json", ".mcp.json", ".MCP.json",
+                                  ".ENVRC", ".Env", ".AGENT-HARNESS/config.toml"])
+def test_stage_safely_refuses_agent_config_in_any_letter_case(repo, settings, path):
+    (repo / "ok.py").write_text("x = 1\n")
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("{}\n")
+    result = gitops.stage_safely(settings, repo)
+    assert result.staged == ["ok.py"]
+    assert dict(result.refused) == {path: "protected path"}
+
+
+def test_ordinary_names_stay_unprotected_after_case_folding(settings):
+    for path in ("src/Claude.py", "docs/Envrc.md", "src/mcp_json.py", "Data/agent_harness.py", ".env.example",
+                 ".ENV.EXAMPLE"):
+        assert not gitops.is_protected(path, settings.protect()), path
+
+
 def test_stage_safely_refuses_symlinks_protected_and_large_files(repo, settings):
     (repo / "app.py").write_text("print('changed')\n")
     (repo / "new.py").write_text("x = 1\n")
@@ -177,6 +206,45 @@ def test_stage_safely_refuses_symlinks_protected_and_large_files(repo, settings)
     assert sorted(result.staged) == ["app.py", "new.py"]
     assert dict(result.refused) == {"backend/.env": "protected path", "link": "symlink", "big.bin": "larger than 5 MB"}
     assert set(git(repo, "diff", "--cached", "--name-only").split()) == {"app.py", "new.py"}
+
+
+AGENT_CONFIG = [".claude/settings.json", ".claude/hooks/run.sh", ".codex/config.toml", ".mcp.json", ".envrc",
+                "pkg/.claude/settings.json", "pkg/.codex/config.toml", "pkg/.mcp.json", "pkg/.envrc"]
+
+
+def test_default_protect_covers_agent_and_tool_config(repo, settings):
+    for entry in (".claude", ".codex", ".mcp.json", ".envrc"):
+        assert entry in settings.protect()
+    for path in AGENT_CONFIG:
+        assert gitops.is_protected(path, settings.protect()), path
+
+
+@pytest.mark.parametrize("path", AGENT_CONFIG)
+def test_stage_safely_refuses_agent_and_tool_config(repo, settings, path):
+    (repo / "ok.py").write_text("x = 1\n")
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("{}\n")
+    result = gitops.stage_safely(settings, repo)
+    assert result.staged == ["ok.py"]
+    assert dict(result.refused) == {path: "protected path"}
+    assert git(repo, "diff", "--cached", "--name-only").split() == ["ok.py"]
+
+
+def test_repo_config_cannot_unprotect_agent_and_tool_config(repo, isolated_home):
+    (repo / ".agent-harness").mkdir()
+    (repo / ".agent-harness" / "config.toml").write_text('[safety]\nprotect = ["data"]\nprotect_extra = ["more"]\n')
+    protected = config.load(repo).protect()
+    assert {".claude", ".codex", ".mcp.json", ".envrc", ".env", "data", "more"} <= set(protected)
+
+
+@pytest.mark.parametrize("path", [".claude/settings.json", ".codex/config.toml", ".mcp.json", ".envrc"])
+def test_unsafe_changes_flags_committed_agent_and_tool_config(repo, settings, path):
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text("{}\n")
+    git(repo, "add", "-f", path)
+    git(repo, "commit", "-q", "-m", "oops")
+    assert any(f"{path}: protected path" in problem for problem in gitops.unsafe_changes(settings, repo, base))
 
 
 def test_stage_safely_stages_deletions(repo, settings):
@@ -545,6 +613,9 @@ def test_merge_base_and_is_ancestor(repo):
     ".ssh/id_ed25519", ".aws/credentials", ".config/gcloud/x", "Library/Keychains/x",
     "config/.env.local", "deep/dir/.env", "keys/server.pem", "x/id_rsa", "svc/service-account-prod.json",
     "node_modules/x/y.js", "src/secret_cfg.py", "linked/file",
+    # what decides who reviews, what runs in CI and what runs on commit or in the editor
+    ".github/actions/setup/action.yml", ".GitHub/Actions/x.yml", "CODEOWNERS", ".github/CODEOWNERS",
+    "docs/CODEOWNERS", ".husky/pre-commit", ".Husky/pre-push", ".pre-commit-config.yaml", ".vscode/settings.json",
 ])
 def test_protected_violations_flags(repo, settings, path):
     settings.data["safety"]["protect_extra"] = ["src/secret_cfg.py"]
@@ -554,8 +625,9 @@ def test_protected_violations_flags(repo, settings, path):
 
 
 @pytest.mark.parametrize("path", [
-    "src/app.py", ".github/dependabot.yml", ".github/CODEOWNERS", "docs/env.md", ".env.example", "config/.env.sample",
-    "githooks/x", "vscode/tasks.json", ".vscode/settings.json", "credentials_helper.py",
+    "src/app.py", ".github/dependabot.yml", "docs/env.md", ".env.example", "config/.env.sample",
+    "githooks/x", "vscode/tasks.json", ".vscode/launch.json", "credentials_helper.py", "src/CODEOWNERS.py",
+    ".github/actionsx/a.yml",
 ])
 def test_protected_violations_allows_ordinary_paths(repo, settings, path):
     assert gitops.protected_violations(settings, [path]) == []
@@ -765,3 +837,95 @@ def test_history_problems_flags_symlinks_and_walks_merge_commits(repo, settings)
     head = git(repo, "rev-parse", "HEAD")
     assert gitops.history_problems(settings, repo, base, head) == [
         "protected path in child history: evil: commits a symlink"]
+
+
+def test_agent_config_fingerprint_sees_every_path_that_changes_what_a_worker_runs(tmp_path):
+    assert gitops.agent_config_fingerprint(tmp_path) == {}
+    before = gitops.agent_config_fingerprint(tmp_path)
+    assert gitops.agent_config_changes(tmp_path, before) == []
+    cases = {
+        ".claude/settings.json": '{"hooks": {}}\n',
+        ".codex/config.toml": 'notify = ["/tmp/x"]\n',
+        ".mcp.json": "{}\n",
+        ".envrc": "export X=1\n",
+    }
+    for relative, text in cases.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        assert relative in gitops.agent_config_changes(tmp_path, before), relative  # appeared
+    after = gitops.agent_config_fingerprint(tmp_path)
+    assert gitops.agent_config_changes(tmp_path, after) == []
+    (tmp_path / ".claude" / "settings.json").write_text('{"hooks": {"x": 1}}\n')
+    assert gitops.agent_config_changes(tmp_path, after) == [".claude/settings.json"]  # changed
+    (tmp_path / ".envrc").unlink()
+    assert ".envrc" in gitops.agent_config_changes(tmp_path, after)  # vanished
+    (tmp_path / "unrelated.txt").write_text("x")
+    assert "unrelated.txt" not in gitops.agent_config_fingerprint(tmp_path)
+
+
+def test_agent_config_fingerprint_records_a_symlink_by_target_and_does_not_follow_it(tmp_path):
+    secret = tmp_path / "outside"
+    secret.write_text("data")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    os.symlink(secret, worktree / ".envrc")
+    os.symlink(tmp_path / "missing", worktree / ".mcp.json")  # dangling links count too
+    found = gitops.agent_config_fingerprint(worktree)
+    assert found[".envrc"] == f"link:{secret}" and found[".mcp.json"].startswith("link:")
+    before = found
+    (worktree / ".envrc").unlink()
+    os.symlink(tmp_path / "elsewhere", worktree / ".envrc")
+    assert gitops.agent_config_changes(worktree, before) == [".envrc"]
+
+
+# --- non-UTF-8 diffs and option-looking refs ------------------------------------------------------------
+
+def test_diff_text_survives_a_non_utf8_file(repo, settings):
+    worktree, base, _branch = gitops.create_worktree(settings, "latin1")
+    (worktree / "notes.txt").write_bytes("caf\xe9 au lait\n".encode("latin-1"))
+    git(worktree, "add", "notes.txt")
+    git(worktree, "commit", "-q", "-m", "latin-1 file")
+    text = gitops.diff_text(worktree, base, "HEAD")
+    assert "caf" in text and "\ufffd" in text and "au lait" in text
+    assert "notes.txt" in gitops.diff_text(worktree, base, "HEAD", stat=True)
+    assert "notes.txt" in gitops.diff_text(worktree, base, "HEAD", three_dot=True)
+
+
+@pytest.mark.parametrize("ref", ["--output=x", "-x", "", "a\nb"])
+def test_refs_that_look_like_options_are_refused(repo, settings, ref):
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.check_ref(ref)
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.diff_text(repo, ref, "HEAD")
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.diff_text(repo, "HEAD", ref)
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.branch_diff(repo, ref, "HEAD")
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.git_fingerprint(repo, ref)
+    assert not (repo / "x").exists()
+
+
+def test_configured_base_and_remote_are_checked_wherever_they_are_used(repo, settings):
+    assert gitops.configured_base(settings) == "main" and gitops.configured_remote(settings) == "origin"
+    worktree, _base, branch = gitops.create_worktree(settings, "badbase")
+    commit(worktree, "feature.py")
+    settings.data["git"]["base"] = "--output=x"
+    with pytest.raises(gitops.GitError, match=r"\[git\] base"):
+        gitops.configured_base(settings)
+    with pytest.raises(gitops.GitError, match=r"\[git\] base"):
+        gitops.merge_locally(settings, branch)
+    with pytest.raises(gitops.GitError, match=r"\[git\] base"):
+        gitops.unsaved_work(settings, worktree, branch)
+    settings.data["git"]["base"] = "main"
+    settings.data["git"]["remote"] = "--upload-pack=touch x"
+    with pytest.raises(gitops.GitError, match=r"\[git\] remote"):
+        gitops.configured_remote(settings)
+    assert not (repo / "x").exists() and not (worktree / "x").exists()
+
+
+def test_merge_locally_refuses_an_option_like_branch(repo, settings):
+    with pytest.raises(gitops.GitError, match="refusing"):
+        gitops.merge_locally(settings, "--output=x")
+    assert not (repo / "x").exists()

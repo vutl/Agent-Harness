@@ -103,6 +103,9 @@ function renderApprovals(approvals) {
   if (!approvals.length) { box.replaceChildren(el("div", { class: "empty", text: "Nothing is waiting for you." })); return; }
   box.replaceChildren(...approvals.map((approval) => {
     const note = el("input", { type: "text", placeholder: "note (optional)" });
+    // Host tests and shell commands run code on this machine: they are approved only from a terminal
+    // (`ah approve <id>`), never from this page. Declining is still possible here.
+    const terminalOnly = approval.terminal_only === true || approval.action === "host_tests";
     const answer = async (approve) => {
       try {
         await api("approvals/" + approval.id, { approve, note: note.value });
@@ -110,16 +113,18 @@ function renderApprovals(approvals) {
         refresh();
       } catch (error) { toast(error.message); }
     };
-    const kind = { ship: "Open a pull request", push: "Push a CI fix", tool: "Run a tool" }[approval.action] || approval.action;
+    const kind = { ship: "Open a pull request", push: "Push a CI fix", tool: "Run a tool",
+                   host_tests: "Run the tests on this machine" }[approval.action] || approval.action;
     return el("article", { class: "card" },
       el("h2", { text: approval.title }),
       el("div", { class: "meta", text: `${kind} · ${approval.session} · ${ago(approval.created)}` }),
       approval.summary ? el("pre", { text: approval.summary }) : null,
+      terminalOnly ? el("div", { class: "meta", text: `Approve from a terminal: ah approve ${approval.id}` }) : null,
       el("div", { class: "row" },
-        approval.action !== "tool" ? el("button", { type: "button", text: "View diff", onclick: () => showApprovalDiff(approval) }) : null,
+        approval.action !== "tool" && !terminalOnly ? el("button", { type: "button", text: "View diff", onclick: () => showApprovalDiff(approval) }) : null,
         note,
         el("button", { type: "button", class: "danger", text: "Decline", onclick: () => answer(false) }),
-        el("button", { type: "button", class: "primary", text: "Approve", onclick: () => answer(true) })));
+        terminalOnly ? null : el("button", { type: "button", class: "primary", text: "Approve", onclick: () => answer(true) })));
   }));
 }
 

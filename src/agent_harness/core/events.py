@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     action TEXT NOT NULL,
     title TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'pending',      -- pending, approved, denied
+    status TEXT NOT NULL DEFAULT 'pending',      -- pending, approved, denied, expired
     created REAL NOT NULL,
     decided REAL
 );
@@ -78,6 +78,26 @@ CREATE TABLE IF NOT EXISTS approvals (
 
 LEASE_SECONDS = 1800
 MAX_ATTEMPTS = 3
+
+
+def human_only(row: dict[str, Any] | None) -> bool:
+    """True for an approval only a person at a terminal may approve (``ah approve``: a tty and the typed
+    ``approve <id>``): running the repository's test command on the host (``host_tests``), any shell command an
+    ``ah serve`` chat session asks about (a ``tool`` approval for ``bash``; an older row with no tool name counts)
+    and an ``edit``/``write`` the service marked ``human_only`` because the path is protected (git hooks and config,
+    agent and shell config, CI workflows, ``.mcp.json``, a secret-looking file; see ``tools.needs_terminal``).
+    Nothing that can reach the store or the web page approves them: the web page shows them and says where to
+    answer."""
+    if not row:
+        return False
+    if row["action"] == "host_tests":
+        return True
+    if row["action"] != "tool":
+        return False
+    detail = row.get("detail")
+    if not isinstance(detail, dict):
+        return True
+    return detail.get("tool", "bash") == "bash" or detail.get("human_only") is True
 
 
 class ClaimLost(RuntimeError):
@@ -314,11 +334,18 @@ class EventStore:
                               " ORDER BY created DESC LIMIT 50", ((status,) if status else ())).fetchall()
         return [dict(row) | {"detail": json.loads(row["detail"])} for row in rows]
 
-    def decide(self, approval: str, approved: bool, note: str = "") -> bool:
-        """Answer once; the answer becomes an inbox event for the waiting session."""
+    def decide(self, approval: str, approved: bool, note: str = "", *, human: bool = False) -> bool:
+        """Answer once; the answer becomes an inbox event for the waiting session.
+
+        A ``human_only`` approval (running a repository's test command on the host, or a shell command an
+        ``ah serve`` chat asks about) can only be approved with ``human=True``, which only the interactive
+        ``ah approve`` passes (a tty and the typed confirmation); the web page cannot."""
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM approvals WHERE id=? AND status='pending'", (approval,)).fetchone()
+            if row is not None and approved and not human and human_only(
+                    {"action": row["action"], "detail": json.loads(row["detail"] or "{}")}):
+                row = None
             if row is None:
                 db.execute("COMMIT")
                 return False
@@ -332,3 +359,17 @@ class EventStore:
                        ("approval", row["session"], f"approval:{approval}", json.dumps(payload), now, now))
             db.execute("COMMIT")
         return True
+
+    def cancel(self, approval: str) -> bool:
+        """Withdraw a pending approval (the asker gave up). It becomes ``expired``, never ``approved``."""
+        with self._db() as db:
+            cursor = db.execute("UPDATE approvals SET status='expired', decided=? WHERE id=? AND status='pending'",
+                                (self.clock(), approval))
+        return cursor.rowcount > 0
+
+    def expire(self, session: str, action: str) -> int:
+        """Withdraw every pending approval of ``action`` asked in ``session`` (its run ended). Returns how many."""
+        with self._db() as db:
+            cursor = db.execute("UPDATE approvals SET status='expired', decided=? "
+                                "WHERE session=? AND action=? AND status='pending'", (self.clock(), session, action))
+        return cursor.rowcount

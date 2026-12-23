@@ -3,6 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+# The workflow needs no write access and no secrets. Runners are GitHub-hosted only: never a self-hosted runner,
+# which would run a pull request's code on a machine someone owns.
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -12,6 +16,8 @@ jobs:
         python: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: ${{ matrix.python }}

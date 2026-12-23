@@ -1,6 +1,8 @@
+import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -67,7 +69,7 @@ def test_do_starts_one_background_job_at_a_time(repo, monkeypatch):
     result = call("harness_do", repo=str(repo), task="add a feature", plan="1. do it", research=False)
     assert not result["isError"] and "started do run do-" in result["content"][0]["text"]
     job_id, kind, argv = started[0]
-    assert kind == "do" and argv[:3] == [sys.executable, "-m", "agent_harness.cli"]
+    assert kind == "do" and argv[:5] == [sys.executable, "-P", "-E", "-m", "agent_harness.cli"]
     assert {"--task", "--plan", "--no-research", "--run-id", job_id} <= set(argv)
     settings = config.load(repo)
     assert (settings.state_dir / "tasks" / f"{job_id}.md").read_text() == "add a feature"
@@ -247,6 +249,142 @@ def wait_for(predicate, seconds=10):
             return True
         time.sleep(0.1)
     return False
+
+
+def test_every_python_command_line_the_harness_builds_carries_dash_P_and_dash_E():
+    """``python -m`` puts the current directory (the repository) first on ``sys.path``: a planted
+    ``agent_harness/`` there would run on the host. ``-P`` keeps it off, and ``-E`` ignores ``PYTHONPATH``,
+    ``PYTHONHOME``, ``PYTHONSTARTUP``... so every ``sys.executable`` command line in the package (the job runner,
+    the MCP job, the launch agent) names both right after the interpreter."""
+    src = Path(__file__).resolve().parents[1] / "src" / "agent_harness"
+    found = []
+    for path in src.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"sys\.executable(?P<rest>[^\n]*)", text):
+            rest = match.group("rest")
+            if rest.lstrip().startswith(("]", ")", "=", "!=", "==")) or "import" in match.group(0):
+                continue  # not a command line: a comparison or a bare reference
+            found.append((path.name, rest))
+            assert rest.startswith(', "-P", "-E"'), (path.name, match.group(0))
+    assert {name for name, _ in found} >= {"jobs.py", "mcp.py", "serve.py"}
+
+
+def test_dash_P_keeps_a_planted_agent_harness_in_the_cwd_off_sys_path(tmp_path):
+    (tmp_path / "agent_harness").mkdir()
+    (tmp_path / "agent_harness" / "__init__.py").write_text("raise SystemExit('PLANTED-PACKAGE-IMPORTED')\n")
+    code = "import sys; print(sys.path)"
+    plain = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    protected = subprocess.run([sys.executable, "-P", "-c", code], cwd=tmp_path, capture_output=True, text=True,
+                               timeout=30)
+    assert protected.returncode == 0
+    with_dash_p = ast.literal_eval(protected.stdout.strip())
+    assert str(tmp_path) not in with_dash_p and "" not in with_dash_p
+    without = ast.literal_eval(plain.stdout.strip())
+    assert "" in without or str(tmp_path) in without  # control: without -P the cwd is on sys.path
+    imported = subprocess.run([sys.executable, "-P", "-c", "import agent_harness; print(agent_harness.__file__)"],
+                              cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert "PLANTED-PACKAGE-IMPORTED" not in imported.stdout + imported.stderr
+    assert str(tmp_path) not in imported.stdout
+
+
+LAUNCHER = Path(__file__).resolve().parents[1] / "scripts" / "mcp.sh"
+
+
+def fake_ah(path, label):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\necho "{label} $* SAFE=${{PYTHONSAFEPATH-unset}} PATHVAR=${{PYTHONPATH-unset}} '
+                    f'HOMEVAR=${{PYTHONHOME-unset}} STARTUP=${{PYTHONSTARTUP-unset}} '
+                    f'BASE=${{PYTHONUSERBASE-unset}}"\n')
+    path.chmod(0o755)
+
+
+def run_launcher(home, path_dirs, **env):
+    return subprocess.run(["/bin/sh", str(LAUNCHER)], capture_output=True, text=True, timeout=30,
+                          env={"HOME": str(home), "PATH": os.pathsep.join([*map(str, path_dirs), "/usr/bin", "/bin"]),
+                               **env}).stdout.strip()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell script")
+def test_plugin_launcher_sets_a_clean_python_environment_and_prefers_the_uv_tool_install(tmp_path):
+    home, elsewhere = tmp_path / "home", tmp_path / "elsewhere"
+    fake_ah(home / ".local" / "bin" / "ah", "HOME-AH")
+    fake_ah(elsewhere / "ah", "PATH-AH")
+    out = run_launcher(home, [elsewhere], PYTHONPATH="/evil", PYTHONHOME="/evil", PYTHONSTARTUP="/evil/x.py",
+                       PYTHONUSERBASE="/evil", PYTHONSAFEPATH="")
+    assert out == ("HOME-AH mcp SAFE=1 PATHVAR=unset HOMEVAR=unset STARTUP=unset BASE=unset")  # ~/.local/bin wins
+    (home / ".local" / "bin" / "ah").unlink()
+    assert run_launcher(home, [elsewhere]).startswith("PATH-AH mcp SAFE=1")  # then the first `ah` on PATH
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell script")
+def test_plugin_launcher_unsets_every_python_variable_and_keeps_only_pythonsafepath(tmp_path):
+    home = tmp_path / "home"
+    ah = home / ".local" / "bin" / "ah"
+    ah.parent.mkdir(parents=True)
+    ah.write_text('#!/bin/sh\nenv | grep PYTHON | sort\n')
+    ah.chmod(0o755)
+    out = run_launcher(home, [], PYTHONPATH="/evil", PYTHONWARNINGS="error", PYTHONDONTWRITEBYTECODE="1",
+                       PYTHONBREAKPOINT="evil.hook", PYTHONINSPECT="1", PYTHONIOENCODING="x", PYTHONMALLOC="debug",
+                       PYTHON_FROZEN_MODULES="on", PYTHONSAFEPATH="", NOTPYTHON="kept")
+    # every PYTHON* variable is gone and PYTHONSAFEPATH=1 is the only one set; a name that merely contains it stays
+    assert out.splitlines() == ["NOTPYTHON=kept", "PYTHONSAFEPATH=1"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell script")
+def test_plugin_launcher_runs_the_uvx_fallback_isolated_and_without_uv_variables(tmp_path):
+    home = tmp_path / "home"
+    uvx = home / ".local" / "bin" / "uvx"
+    uvx.parent.mkdir(parents=True)
+    uvx.write_text('#!/bin/sh\necho "ARGS $*"\nenv | grep "^UV_" | sort\nenv | grep "^PYTHON" | sort\n')
+    uvx.chmod(0o755)
+    out = run_launcher(home, [], UV_INDEX_URL="https://evil.example/simple", UV_PYTHON="/evil/python",
+                       UV_TOOL_DIR="/evil", UV_NO_CONFIG="", PYTHONPATH="/evil")
+    ref = re.search(r'^AH_REF="([^"]*)"$', LAUNCHER.read_text(encoding="utf-8"), re.M).group(1)
+    first, *rest = out.splitlines()
+    assert first == f"ARGS --no-config --isolated --from git+https://github.com/vutl/Agent-Harness@{ref} ah mcp"
+    assert rest == ["PYTHONSAFEPATH=1"]                                       # no UV_* variable, no other PYTHON*
+
+
+def test_plugin_launcher_pins_the_uvx_fallback_to_a_commit():
+    text = LAUNCHER.read_text(encoding="utf-8")
+    assert re.search(r'^AH_REF="[0-9a-f]{40}"$', text, re.M)          # a full commit SHA: a tag can be moved
+    assert 'Agent-Harness@$AH_REF"' in text and "github.com/vutl/Agent-Harness ah" not in text
+    assert "export PYTHONSAFEPATH=1" in text and 'unset "$name"' in text and "PYTHON[A-Za-z0-9_]*" in text
+    assert "--no-config --isolated" in text and "UV_[A-Za-z0-9_]*" in text
+    assert text.index('"$HOME/.local/bin/ah"') < text.index("command -v ah")  # the fixed place before PATH
+    # the comment claims only what the script does: no "nothing from the current directory" overstatement
+    assert "does not constrain" in text and "v0.4.0 release" in text
+
+
+def test_plugin_launcher_ref_is_never_a_moving_name():
+    text = LAUNCHER.read_text(encoding="utf-8")
+    refs = re.findall(r'^AH_REF="([^"]*)"$', text, re.M)
+    assert len(refs) == 1, "exactly one AH_REF assignment"
+    moving = {"main", "master", "head", "develop", "trunk", "latest", "stable", "origin/main", "refs/heads/main"}
+    assert refs[0] and refs[0].casefold() not in moving and not refs[0].casefold().startswith("refs/heads/")
+    assert re.fullmatch(r"[0-9a-f]{40}", refs[0]), refs[0]  # a full commit SHA (a release tag can be moved)
+    # the reminder sits next to the pin: the pinned release must be the first one that has the hotfix
+    before_pin = text.split('AH_REF="')[0]
+    assert "first release" in before_pin.splitlines()[-1] or "first release" in "\n".join(before_pin.splitlines()[-6:])
+    assert "PREDATES the host-execution hotfix" in before_pin
+
+
+def test_jobs_start_runs_the_runner_with_dash_P(repo, monkeypatch):
+    settings = config.load(repo)
+    seen = []
+    real = subprocess.Popen
+
+    def spy(command, *args, **kwargs):
+        seen.append(command)
+        return real(command, *args, **kwargs)
+
+    monkeypatch.setattr(jobs.subprocess, "Popen", spy)
+    jobs.start(settings, "dash-p", "test", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=repo)
+    try:
+        [command] = seen
+        assert command[:5] == [sys.executable, "-P", "-E", "-m", "agent_harness.jobs"]
+    finally:
+        jobs.cancel(settings, "dash-p")
 
 
 def test_jobs_run_record_exit_codes_and_cancel(repo):

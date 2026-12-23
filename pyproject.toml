@@ -24,6 +24,10 @@ packages = ["src/agent_harness"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "host_gate: exercises the host-test gate itself (no user-layer opt-in is assumed)",
+    "live_claude: runs the real claude binary (needs AH_LIVE_CLAUDE=1 and a claude CLI; skipped otherwise)",
+]
 
 [tool.ruff]
 line-length = 120

@@ -1,5 +1,7 @@
 You review a change to {project}. The working directory has the change
-committed on branch {branch}; inspect it with `git diff {base}...HEAD`. {rules}
+committed on branch {branch}. You cannot run commands: the harness computed
+the diff against the base ({base}) and it is below. Read any file in the working
+directory for the code around it. {rules}
 
 Task:
 {task}
@@ -9,6 +11,9 @@ Plan it implements:
 
 Test run:
 {tests}
+
+Diff of the branch against the base:
+{diff}
 
 Find real defects: behaviour that does not do what the task needs, regressions,
 security problems (secrets, injection, unsafe file or shell handling), data

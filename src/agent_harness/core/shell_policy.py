@@ -29,6 +29,7 @@ import glob as globlib
 import os
 import re
 import shlex
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -65,7 +66,9 @@ CREDENTIAL_STORES = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".c
                      ".password-store", "library/keychains", ".codex", ".claude", ".9router")
 # Paths inside the working directory that change what runs later or what is permitted. Compared
 # case-insensitively (macOS and Windows file systems are); a ".git" component at any depth counts.
-PROTECTED_WRITE = (".agent-harness", ".claude", ".codex", ".github/workflows", ".envrc", ".vscode/tasks.json")
+PROTECTED_WRITE = (".agent-harness", ".claude", ".codex", ".github/workflows", ".github/actions", ".envrc",
+                   ".mcp.json", ".vscode/tasks.json", ".vscode/settings.json", ".husky", ".pre-commit-config.yaml",
+                   "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS")
 # Test runners execute code from the repository. Before the session edits anything that is the user's
 # code; after an edit it is code the agent wrote, so the allow rule turns into ask (``tests_after_edit``).
 TEST_RUNNERS = ("python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test")
@@ -74,8 +77,92 @@ PYTEST_RISKY = re.compile(r"^(-o|--override-ini|-c|--config-file|--rootdir|--con
                           r"|--import-mode|--cache-dir|-p|--plugins?"
                           r"|-exec|--exec|-toolexec|--toolexec|-overlay|--config|-Z|--script-shell|--prefix"
                           r"|--userconfig|--globalconfig|--node-options)(=.*)?$")
-UNUSUAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u00a0\u1680\u2000-\u200f\u2028-\u202f\u205f-\u206f"
-                     r"\u3000\ufeff]")
+UNUSUAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u00a0\u115f\u1160\u1680\u2000-\u200f\u2028-\u202f"
+                     r"\u205f-\u206f\u2800\u3000\u3164\ufeff\uffa0]")
+# Characters an approval prompt cannot show as themselves (``hostexec.printable`` writes them as escapes): control
+# characters (C0, DEL, C1), format characters (zero-width, bidi controls, tag characters, soft hyphen), line and
+# paragraph separators, lone surrogates.
+HIDDEN_CATEGORIES = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
+# Letters and symbols that draw as blank space (Hangul fillers, the blank Braille pattern): they are not "hidden"
+# by category, so they are named. ``printable`` escapes them and ``unusual_characters`` counts them.
+BLANK_LOOKING = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+# A bash command a person cannot read to the end in an approval is never asked about, only denied.
+MAX_COMMAND_CHARS = 4000
+MAX_COMMAND_LINES = 60
+
+
+HIDDEN_COMMAND_REASON = ("control, invisible or format characters in the command (an escape sequence, a zero-width "
+                         "or bidi character, a blank-looking filler): what an approval shows would not be what runs")
+
+
+def command_too_long(command: str) -> str:
+    """Why ``command`` is denied for its size ("" when it is not): over ``MAX_COMMAND_CHARS`` characters or
+    ``MAX_COMMAND_LINES`` lines, a person cannot review it in an approval, so it is never asked about."""
+    lines = command.count("\n") + 1
+    if len(command) > MAX_COMMAND_CHARS or lines > MAX_COMMAND_LINES:
+        return (f"the command is too long to review safely ({len(command)} characters, {lines} lines; the limit is "
+                f"{MAX_COMMAND_CHARS} characters and {MAX_COMMAND_LINES} lines)")
+    return ""
+
+
+def unusual_characters(text: str) -> bool:
+    """True when ``text`` holds a control, invisible, look-alike-space or format character (anything ``UNUSUAL``
+    names, any other control or format character, a carriage return); a newline or a tab alone does not count."""
+    return bool(UNUSUAL.search(text)) or any(
+        char not in "\n\t" and unicodedata.category(char) in HIDDEN_CATEGORIES for char in text)
+
+
+# Interpreters, script runners, package scripts and test runners: programs that run repository code or code the
+# agent just wrote. An unattended session (``ah serve``) is denied all of them until the sandbox (S3) exists.
+_RUNNER_PROGRAMS = re.compile(
+    r"^(python[0-9.]*|pypy[0-9]*|ipython[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua|pytest|py\.test|tox|nox|"
+    r"npm|npx|yarn|pnpm|uv|uvx|make|gmake|cmake|sh|bash|zsh|dash|ksh|fish|csh|tcsh|rake|bundle|tsx|ts-node|"
+    r"jest|vitest|mocha|mvn|gradle|gradlew)$", re.IGNORECASE)
+_RUNNER_SUBCOMMANDS = {"go": ("run", "test", "generate", "vet", "build", "install", "get"),
+                       "cargo": ("run", "test", "bench", "build", "check", "clippy", "install")}
+_TRANSPARENT = {"env", "command", "builtin", "exec", "nohup", "time", "nice", "ionice", "timeout", "sudo", "doas",
+                "xargs", "stdbuf", "caffeinate", "watch", "unbuffer", "script", "chroot", "parallel"}
+
+
+def code_runner(argv: list[str]) -> str:
+    """The name of the interpreter, script runner or test runner ``argv`` starts ("" when it starts none).
+
+    The program is matched by its base name (``/usr/bin/python3.12``, ``./node``), so a path does not hide it, and
+    a program that starts another one (``env``, ``nohup``, ``timeout``, ``xargs``...) is judged by what it starts:
+    every later word that is not an option is looked at."""
+    words = [word for word in argv if word]
+    if not words:
+        return ""
+    first = os.path.basename(words[0])
+    # A program that starts another one: every later word may be the program (``timeout 5 python x``).
+    candidates = range(len(words)) if first in _TRANSPARENT else range(1)
+    for index in candidates:
+        word = words[index]
+        if index and word.startswith("-"):
+            continue
+        name = os.path.basename(word)
+        if _RUNNER_PROGRAMS.match(name):
+            return name
+        for program, subcommands in _RUNNER_SUBCOMMANDS.items():
+            if name == program:
+                sub = next((arg for arg in words[index + 1:index + 3] if arg in subcommands), "")
+                if sub:
+                    return f"{program} {sub}"
+    return ""
+
+
+def runner_in_command(command: str) -> str:
+    """``code_runner`` over every simple command of ``command`` ("" when none starts one). A command that cannot be
+    parsed counts as starting one if its text names a runner program at all."""
+    parsed = parse(command)
+    for argv in parsed.commands:
+        if name := code_runner(argv):
+            return name
+    if any(risk.startswith("unparsed") for risk in parsed.risks):
+        for word in re.split(r"[\s;&|()<>`'\"]+", command):
+            if _RUNNER_PROGRAMS.match(os.path.basename(word)):
+                return os.path.basename(word)
+    return ""
 
 
 @dataclass
@@ -93,7 +180,7 @@ def parse(command: str) -> Parsed:
     result = Parsed()
     if "\n" in command or "\r" in command:
         result.risks.append("newline")
-    if UNUSUAL.search(command):
+    if unusual_characters(command):
         result.risks.append("control or invisible characters")
     text = HARMLESS_REDIRECT.sub(" ", command)
     if SUBSTITUTION.search(text):
@@ -250,9 +337,41 @@ def _is_test_runner(argv: list[str]) -> bool:
     return any(text == runner or text.startswith(runner + " ") for runner in TEST_RUNNERS)
 
 
+_ESCAPED_GLOB = re.compile(r"\[([*?\[])\]")
+
+
+def exact_pattern(pattern: str) -> str | None:
+    """The one text ``pattern`` matches, when it has no wildcard (glob characters written ``[*]``, ``[?]``, ``[[]``
+    are literal: that is how ``ah chat``'s "always" stores a command); ``None`` for a pattern with a real wildcard."""
+    if re.search(r"[*?\[]", _ESCAPED_GLOB.sub("", pattern)):
+        return None
+    return _ESCAPED_GLOB.sub(r"\1", pattern)
+
+
+def rule_matches(pattern: str, argv: list[str], raw: str | None) -> bool:
+    """Does the ``bash(...)`` rule ``pattern`` cover this simple command?
+
+    A rule with a wildcard is matched against the arguments joined with spaces. An exact rule is matched against the
+    text it was made from: the raw command (``raw``, given when the line is one simple command), never the arguments
+    joined back together after the shell's quoting was stripped (``mkdir "d 1"`` and ``mkdir d 1`` are different
+    commands that join to the same text). The join counts only when quoting changed nothing."""
+    literal = exact_pattern(pattern)
+    text = " ".join(argv)
+    if literal is None:
+        return fnmatch.fnmatchcase(text, pattern)
+    return (raw is not None and raw == literal) or shlex.join(argv) == text == literal
+
+
 def bash_decision(policy: dict[str, str], command: str, root: Path | None, *,
                   edited: bool = False) -> tuple[str, str]:
-    """(decision, reason) for one bash command. ``edited``: the session has already changed files."""
+    """(decision, reason) for one bash command. ``edited``: the session has already changed files.
+
+    A command with control, invisible or format characters is denied, whatever the rules say: what a person is
+    shown for it (``hostexec.printable``) must be what runs, and those characters are how it would not be."""
+    if unusual_characters(command):
+        return "deny", HIDDEN_COMMAND_REASON
+    if too_long := command_too_long(command):
+        return "deny", too_long
     default = policy.get("bash", "ask")
     rules = [(rule[5:-1], decision) for rule, decision in policy.items()
              if rule.startswith("bash(") and rule.endswith(")")]
@@ -261,10 +380,10 @@ def bash_decision(policy: dict[str, str], command: str, root: Path | None, *,
     if whole:
         found.append((strictest(whole), "rule on the whole command"))
     parsed = parse(command)
+    raw = command.strip() if len(parsed.commands) == 1 else None
     by_rule = False
     for argv in parsed.commands:
-        text = " ".join(argv)
-        matched = [decision for pattern, decision in rules if fnmatch.fnmatchcase(text, pattern)]
+        matched = [decision for pattern, decision in rules if rule_matches(pattern, argv, raw)]
         if not matched:
             found.append((default, f"no rule for {argv[0]}" if default != "allow" else ""))
             continue
@@ -292,6 +411,23 @@ def bash_decision(policy: dict[str, str], command: str, root: Path | None, *,
     return decision, "; ".join(dict.fromkeys(reasons))
 
 
+def protected_path_in_command(command: str, root: Path | None) -> str:
+    """Why an argument of any simple command of ``command`` names a path a write must be asked about (a secret-looking
+    file, a credential store, git hooks and config, the harness's and the agents' own config, CI workflows), or
+    ``""`` when none does. Only arguments are looked at: this is a check for an auto-approval, not a sandbox."""
+    if root is None:
+        return ""
+    for argv in parse(command).commands:
+        for value in _argument_values(argv):
+            try:
+                decision, reason = file_decision("edit", value, root)
+            except (OSError, ValueError):
+                return f"cannot resolve the path argument {value[:60]!r}"
+            if decision != "allow":
+                return reason
+    return ""
+
+
 def file_decision(tool: str, value: str, root: Path | None) -> tuple[str, str]:
     """Protected paths for the file tools: secrets are asked about; edits to files that change what runs
     or what is permitted (git hooks and config, the harness's own config) are asked about."""
@@ -308,7 +444,7 @@ def file_decision(tool: str, value: str, root: Path | None) -> tuple[str, str]:
         folded = inner.casefold()
         if ".git" in folded.split("/"):
             return "ask", f"protected path {inner}"
-        for protected in PROTECTED_WRITE:
+        for protected in (entry.casefold() for entry in PROTECTED_WRITE):
             if folded == protected or folded.startswith(protected + "/"):
                 return "ask", f"protected path {inner}"
     return "allow", ""

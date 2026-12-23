@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from .config import Settings
+from .core import hostexec
 from .gitops import path_occupied
 
 _START_JOB = b"1"
@@ -46,7 +47,10 @@ def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: P
     check_name(settings, job_id)
     meta_path = directory / f"{job_id}.json"
     log_path = directory / f"{job_id}.log"
-    command = [sys.executable, "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
+    # -P: `-m` would otherwise put the current directory (the repository) first on sys.path, and a planted
+    # agent_harness/ there would run on the host. -E: PYTHONPATH, PYTHONHOME, PYTHONSTARTUP... are ignored (they
+    # would run code before our first line); the user site stays (`pip install --user` installs keep working).
+    command = [sys.executable, "-P", "-E", "-m", "agent_harness.jobs", str(directory / f"{job_id}.exit"), *argv]
     env = {**os.environ, "AGENT_HARNESS_SURFACE": "mcp"}
     owned: list[Path] = []
     process = None
@@ -148,6 +152,8 @@ def cancel(settings: Settings, job_id: str) -> bool:
     stored = json.loads(path.read_text(encoding="utf-8"))
     stored["cancelled"] = time.time()
     path.write_text(json.dumps(stored, indent=1), encoding="utf-8")
+    # The job's run may be waiting for a host-test approval: it is not waiting any more (the job id is the run id).
+    hostexec.expire_run_approvals(settings, job_id)
     return True
 
 

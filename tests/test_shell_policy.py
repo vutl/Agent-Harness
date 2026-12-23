@@ -25,13 +25,38 @@ def decide(command, root, policy=None):
 ALLOWED = ["git status", "git status --short", "git diff HEAD~1 -- src/app.py", "git log --oneline -5",
            "git log origin/main..HEAD", "git show HEAD:src/app.py", "git branch", "git branch -a --list",
            "ls", "ls -la src", "pwd", "cat src/app.py", "head -n 5 src/app.py", "wc -l src/*.py",
-           "pytest -q", "python -m pytest -q -k 'a and b'", "npm test", "git log | head -5",
-           "git status && git diff", "pytest -q 2>&1", "git diff 2>/dev/null", "pytest >/dev/null 2>&1"]
+           "git log | head -5", "git status && git diff", "git status 2>&1", "git diff 2>/dev/null",
+           "git status >/dev/null 2>&1"]
 
 
 @pytest.mark.parametrize("command", ALLOWED)
 def test_read_only_commands_stay_allowed(command, root):
     assert decide(command, root) == "allow", sp.bash_decision(dict(t.DEFAULT_POLICY), command, root)
+
+
+# Test runners execute the repository's code on the host: no default rule allows them, edited or not.
+TEST_RUNNER_COMMANDS = ["pytest", "pytest -q", "python -m pytest", "python -m pytest -q -k 'a and b'",
+                        "uv run pytest", "uv run pytest -q", "npm test", "npm test --silent", "go test",
+                        "go test ./...", "cargo test", "cargo test --release", "pytest -q 2>&1",
+                        "pytest >/dev/null 2>&1", "pytest -q -p no:cacheprovider", "git status && pytest -q"]
+
+
+@pytest.mark.parametrize("command", TEST_RUNNER_COMMANDS)
+@pytest.mark.parametrize("edited", [False, True])
+def test_test_runners_always_ask_by_default(command, edited, root):
+    assert sp.bash_decision(dict(t.DEFAULT_POLICY), command, root, edited=edited)[0] == "ask", command
+    ctx = t.Context(root=root, edited=edited, approve=lambda call, subject: False)
+    out, error = t.run_tool(ctx, ToolCall("p", "bash", {"command": command}), t.tool_set("edit"))
+    assert error and out.startswith("not approved"), command  # an unattended run refuses them
+
+
+def test_no_default_rule_allows_a_test_runner():
+    allowed = [rule for rule, decision in t.DEFAULT_POLICY.items() if decision == "allow" and rule.startswith("bash(")]
+    for rule in allowed:
+        for runner in sp.TEST_RUNNERS:
+            assert runner not in rule, rule
+    for runner in sp.TEST_RUNNERS:
+        assert t.DEFAULT_POLICY[f"bash({runner})"] == "ask" and t.DEFAULT_POLICY[f"bash({runner} *)"] == "ask"
 
 
 ASKED = [
@@ -120,8 +145,55 @@ def test_red_team_bypasses_are_closed(command, root):
     assert decide(command, root) in ("ask", "deny"), command
 
 
+HIDDEN = ["git status\x1bP; id", "git status\x1b]0;x\x07; id", "git status\x1b_x\x1b\\; id", "git status\x1b^x\x1b\\",
+          "git status\x1bXx\x1b\\", "git status\x1b[2K", "git status \u202e; id", "git status\u200b; id", "ls\r",
+          "ls\x9b31m", "ls\u00a0-la", "ls\u2028id", "ls\x7f", "ls\x00", "ls\ufeff", "ls\u00ad", "ls\U000e0041"]
+
+
+@pytest.mark.parametrize("command", HIDDEN)
+def test_a_command_with_hidden_characters_is_denied_whatever_the_rules_say(command, root):
+    assert sp.unusual_characters(command)
+    assert decide(command, root) == "deny"
+    assert decide(command, root, {**t.DEFAULT_POLICY, "bash": "allow"}) == "deny"          # not even a blanket allow
+    assert decide(command, root, {**t.DEFAULT_POLICY, "bash(git status*)": "allow", "bash(ls*)": "allow"}) == "deny"
+    decision, reason = t.decide_with_reason(dict(t.DEFAULT_POLICY), ToolCall("1", "bash", {"command": command}), root)
+    assert (decision, reason) == ("deny", sp.HIDDEN_COMMAND_REASON)
+    assert t.decide_with_reason(dict(t.DEFAULT_POLICY), ToolCall("1", "bash", {"command": command}), root,
+                                deny_runners=True)[0] == "deny"
+
+
+def test_newlines_and_tabs_are_not_hidden_characters():
+    assert not sp.unusual_characters("git status\n\tls -la")
+    assert sp.unusual_characters("git status\r\n")                       # a carriage return is
+
+
+@pytest.mark.parametrize("path", [".github/actions/setup/action.yml", ".husky/pre-commit", ".pre-commit-config.yaml",
+                                  ".vscode/settings.json", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS",
+                                  ".GITHUB/ACTIONS/x.yml", ".Husky/pre-push", ".vscode/Settings.json"])
+def test_more_protected_paths_ask_before_a_write(path, root):
+    for tool in ("write", "edit"):
+        assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", tool, {"path": path}), root) == "ask", (tool, path)
+        assert t.needs_terminal(ToolCall("1", tool, {"path": path}), root)
+    assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", "read", {"path": path}), root) == "allow"
+
+
+@pytest.mark.parametrize("path", [".github/dependabot.yml", "docs/README.md", ".vscode/launch.json",
+                                  "src/CODEOWNERS.py", ".github/actionsx/a.yml"])
+def test_the_new_protected_paths_do_not_catch_their_neighbours(path, root):
+    assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", "write", {"path": path}), root) == "allow"
+
+
+def test_exact_rules_match_the_raw_command_and_wildcard_rules_match_the_joined_arguments():
+    assert sp.exact_pattern("mkdir d1") == "mkdir d1"
+    assert sp.exact_pattern("rm [*]") == "rm *" and sp.exact_pattern("a[?]b[[]c") == "a?b[c"
+    assert sp.exact_pattern("rm *") is None and sp.exact_pattern("git log [a-z]*") is None
+    assert sp.rule_matches("git status *", ["git", "status", "-s"], "git status -s")   # wildcard: the joined arguments
+    assert sp.rule_matches("echo hi", ["echo", "hi"], None)                      # nothing quoted: join is faithful
+    assert not sp.rule_matches("mkdir d 1", ["mkdir", "d 1"], 'mkdir "d 1"')
+    assert sp.rule_matches('mkdir "d 1"', ["mkdir", "d 1"], 'mkdir "d 1"')
+
+
 @pytest.mark.parametrize("command", ["ls *.nomatch", "cat src/*.rs", "ls .git*", "ls -a", "cat .github/*",
-                                     "pytest -q -p no:cacheprovider", "pytest -p no:cacheprovider -q",
                                      "git show HEAD@{1}", "git log --pretty=format:%h,%s", "head -n5 src/app.py"])
 def test_red_team_fixes_keep_ordinary_commands(command, root):
     assert decide(command, root) == "allow", command
@@ -129,9 +201,29 @@ def test_red_team_fixes_keep_ordinary_commands(command, root):
 
 @pytest.mark.parametrize("path", [".Git/config", ".GIT/hooks/pre-commit", "sub/.git/config", ".GIT",
                                   "sub/../.GIT/config", ".AGENT-HARNESS/config.toml", ".GITHUB/WORKFLOWS/ci.yml",
-                                  ".ENVRC", ".Claude/settings.json"])
+                                  ".ENVRC", ".Claude/settings.json", ".mcp.json", ".MCP.json", ".Mcp.JSON"])
 def test_protected_paths_ignore_case(path, root):
     assert t.decide(dict(t.DEFAULT_POLICY), ToolCall("1", "write", {"path": path}), root) == "ask"
+
+
+def test_which_calls_need_a_terminal(root):
+    """Only a person at a terminal may approve a shell command or a write to a protected path or secret."""
+    def needs(tool, **arguments):  # not `name`: memory_write takes a `name` argument
+        return t.needs_terminal(ToolCall("1", tool, arguments), root)
+    assert needs("bash", command="touch x")
+    for path in (".mcp.json", ".MCP.JSON", ".claude/settings.json", ".github/workflows/ci.yml", ".git/hooks/x",
+                 ".agent-harness/config.toml", ".envrc", ".env", "keys/server.pem"):
+        assert needs("write", path=path, content="x") and needs("edit", path=path, old_string="a", new_string="b"), path
+    assert not needs("write", path="src/new.py", content="x") and not needs("edit", path="README.md")
+    assert not needs("read", path=".env") and not needs("memory_write", name="x")   # reading and notes: unchanged
+
+
+def test_call_hash_binds_the_tool_and_the_arguments():
+    first = ToolCall("1", "bash", {"command": "ls", "timeout": 5})
+    assert t.call_hash(first) == t.call_hash(ToolCall("other-id", "bash", {"timeout": 5, "command": "ls"}))
+    assert t.call_hash(first) != t.call_hash(ToolCall("1", "bash", {"command": "ls -a", "timeout": 5}))
+    assert t.call_hash(first) != t.call_hash(ToolCall("1", "write", {"command": "ls", "timeout": 5}))
+    assert len(t.call_hash(first)) == 64
 
 
 @pytest.mark.parametrize("path", ["gcp-service-account.json", "terraform.tfstate", "token.json", "kubeconfig",
@@ -153,11 +245,16 @@ def test_secret_names_are_matched_after_casefolding(name):
 
 
 def test_tests_need_an_answer_after_the_session_edits(root):
-    policy = dict(t.DEFAULT_POLICY)
+    """A user who allowed a test runner in ``[permissions]`` still gets asked once the session has edited."""
+    default = dict(t.DEFAULT_POLICY)
+    assert sp.bash_decision(default, "pytest -q", root)[0] == "ask"            # the default: always
+    assert sp.bash_decision(default, "pytest -q", root, edited=True)[0] == "ask"
+    policy = {**default, "bash(pytest)": "allow", "bash(pytest *)": "allow"}   # the user's own rule
     assert sp.bash_decision(policy, "pytest -q", root)[0] == "allow"
     assert sp.bash_decision(policy, "pytest -q", root, edited=True)[0] == "ask"
     assert sp.bash_decision({**policy, "tests_after_edit": "allow"}, "pytest -q", root, edited=True)[0] == "allow"
-    ctx = t.Context(root=root)
+    assert sp.bash_decision({**default, "tests_after_edit": "allow"}, "pytest -q", root, edited=True)[0] == "ask"
+    ctx = t.Context(root=root, policy=policy)
     tools = t.tool_set("edit")
     t.run_tool(ctx, ToolCall("b", "bash", {"command": "git status"}), tools)
     assert not ctx.edited                        # an allowed read-only command does not count
@@ -165,6 +262,50 @@ def test_tests_need_an_answer_after_the_session_edits(root):
     assert ctx.edited
     out, error = t.run_tool(ctx, ToolCall("p", "bash", {"command": "pytest -q"}), tools)
     assert error and "not approved" in out
+
+
+@pytest.mark.parametrize("command,runner", [
+    ("pytest -q", "pytest"), ("python3 -c 'print(1)'", "python3"), ("/usr/bin/python3.12 x.py", "python3.12"),
+    ("./node build.js", "node"), ("uv run pytest", "uv"), ("npm test", "npm"), ("npx vitest", "npx"),
+    ("yarn test", "yarn"), ("pnpm run x", "pnpm"), ("bash -c 'echo hi'", "bash"), ("sh -c true", "sh"),
+    ("zsh -c true", "zsh"), ("go test ./...", "go test"), ("go run main.go", "go run"),
+    ("cargo test", "cargo test"), ("cargo run", "cargo run"), ("make test", "make"), ("ruby x.rb", "ruby"),
+    ("perl -e 1", "perl"), ("php x.php", "php"), ("deno run x.ts", "deno"), ("bun test", "bun"),
+    ("env FOO=1 python x.py", "python"), ("nohup python x.py", "python"), ("timeout 5 pytest", "pytest"),
+    ("time -p node x.js", "node"), ("ls && python x.py", "python"), ("cat x | sh", "sh"),
+    ("git status; pytest", "pytest"), ("(python x.py)", "python"),
+])
+def test_runners_and_interpreters_are_found_wherever_the_command_starts_them(command, runner):
+    assert sp.runner_in_command(command) == runner
+
+
+@pytest.mark.parametrize("command", [
+    "ls", "cat python.txt", "grep -rn pytest src", "git log --oneline", "git diff", "rg make src",
+    "head -5 package.json", "wc -l go.mod", "cat Makefile", "ls cargo-notes", "go version", "cargo --version",
+    "echo python", "find . -name '*.py'", "sed -n 1,5p x.py",
+])
+def test_reading_commands_are_not_runners(command):
+    assert sp.runner_in_command(command) == ""
+
+
+def test_code_runner_judges_the_program_by_its_base_name_only():
+    assert sp.code_runner([]) == "" and sp.code_runner(["", ""]) == ""
+    assert sp.code_runner(["/opt/x/python3", "-V"]) == "python3"
+    assert sp.code_runner(["pythonista"]) == "" and sp.code_runner(["python.txt"]) == ""
+    assert sp.code_runner(["go", "list"]) == "" and sp.code_runner(["go", "test", "./..."]) == "go test"
+
+
+def test_deny_runners_denies_even_what_the_policy_allows_and_leaves_other_commands_alone(root):
+    for command in ("pytest -q", "python3 x.py", "uv run pytest", "sh -c true", "go test ./...", "env X=1 node a.js"):
+        call = ToolCall("a", "bash", {"command": command})
+        for policy in ({"bash": "allow"}, {"bash": "ask"}):
+            decision, reason = t.decide_with_reason(policy, call, root, deny_runners=True)
+            assert decision == "deny" and "runs code on the host" in reason, (command, policy)
+            assert t.decide(policy, call, root, deny_runners=True) == "deny"
+    for command in ("ls", "cat src/app.py", "git log --oneline", "touch new.txt"):
+        call = ToolCall("a", "bash", {"command": command})
+        for policy in ({"bash": "allow"}, {"bash": "ask"}):
+            assert t.decide(policy, call, root, deny_runners=True) == t.decide(policy, call, root)
 
 
 def test_grep_ignores_case_for_secret_files(root):

@@ -1,8 +1,10 @@
 import os
+import re
 
 import pytest
 
 from agent_harness import cli, config, engines
+from agent_harness.core import hostexec
 from agent_harness.core import tools as t
 from agent_harness.core.agent import Agent, Budget
 from agent_harness.core.providers import Message, Reply, ToolCall, Usage
@@ -121,6 +123,194 @@ def test_api_role_runs_the_loop_and_falls_back_on_provider_errors(repo, isolated
             return reply("from fallback")
     monkeypatch.setattr(engines, "api_provider", lambda s, name: Failing())
     assert engines.run_role(settings, "api_coder", "x", log_dir=repo / "logs").text == "from fallback"
+
+
+API_ROLE_CONFIG = ('[providers.fake]\nkind = "openai"\nbase_url = "http://x/v1"\n'
+                   '[roles.api_coder]\nengine = "api"\nprovider = "fake"\nmodel = "m"\ntools = "edit"\n')
+
+
+@pytest.mark.parametrize("command", ["pytest -q", "python -m pytest", "uv run pytest tests", "npm test",
+                                     "go test ./...", "cargo test"])
+def test_api_role_is_refused_test_runners_before_any_edit(repo, isolated_home, monkeypatch, command):
+    """An ``engine = "api"`` role runs unattended: a test runner is an ``ask`` even before the first edit, so it is
+    refused and the repository's code never runs on the host."""
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "config.toml").write_text(API_ROLE_CONFIG)
+    settings = config.load(repo)
+    assert t.decide(engines.policy(settings, settings.role("api_coder")), call("bash", command=command)) == "ask"
+    scripted = ScriptedProvider(reply("", call("bash", command=command)), reply("Could not run it."))
+    monkeypatch.setattr(engines, "api_provider", lambda s, name: scripted)
+    result = engines.run_role(settings, "api_coder", "run the tests", log_dir=repo / "logs")
+    assert f"! not approved: bash {command}" in result.log_path.read_text()
+
+
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("edit", {"path": ".git/hooks/pre-commit", "old_string": "a", "new_string": "b"}),
+    ("write", {"path": ".github/workflows/ci.yml", "content": "x"}),
+    ("write", {"path": ".envrc", "content": "x"}),
+    ("write", {"path": ".agent-harness/config.toml", "content": "x"}),
+    ("write", {"path": "server.pem", "content": "x"}),
+    ("bash", {"command": "pytest -q"}), ("bash", {"command": "python -m pytest"}),
+    ("bash", {"command": "python3 build.py"}), ("bash", {"command": "node x.js"}), ("bash", {"command": "npm test"}),
+    ("bash", {"command": "make deploy"}), ("bash", {"command": "env FOO=1 python x.py"}),
+    ("bash", {"command": "cp app.py .git/hooks/pre-commit"}), ("bash", {"command": "cat .env"}),
+])
+def test_chat_yes_does_not_cover_protected_writes_interpreters_or_test_runners(tmp_path, tool, arguments):
+    assert cli.yes_refusal(call(tool, **arguments), tmp_path)
+
+
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("edit", {"path": "src/app.py", "old_string": "a", "new_string": "b"}),
+    ("write", {"path": "notes.txt", "content": "x"}),
+])
+def test_chat_yes_still_covers_ordinary_edits(tmp_path, tool, arguments):
+    assert cli.yes_refusal(call(tool, **arguments), tmp_path) == ""
+
+
+@pytest.mark.parametrize("command", ["mkdir out", "git commit -m x", "rm old.txt", "ls", "git status", "echo hi"])
+def test_chat_yes_never_covers_a_shell_command(tmp_path, command):
+    assert "a shell command is always answered by you" in cli.yes_refusal(call("bash", command=command), tmp_path)
+    assert cli.always_refusal(call("bash", command=command), tmp_path) == ""       # "always" is still on offer
+
+
+def test_chat_always_rule_is_an_exact_match_with_glob_characters_escaped():
+    import fnmatch
+
+    rule = cli.always_rule(call("bash", command="rm *"))
+    assert rule == "bash(rm [*])"
+    policy = {**t.DEFAULT_POLICY, "bash": "ask", rule: "allow"}
+    pattern = rule[len("bash("):-1]
+    assert fnmatch.fnmatchcase("rm *", pattern) and not fnmatch.fnmatchcase("rm foo", pattern)
+    assert not fnmatch.fnmatchcase("rm -rf /", pattern)
+    assert t.decide(policy, call("bash", command="rm foo")) == "ask"
+    for text in ("a?b", "x[0-9]y", "p*q?r[s]", "plain text", "paren) and (more"):
+        exact = cli.always_rule(call("edit", path=text))[len("edit("):-1]
+        assert fnmatch.fnmatchcase(text, exact), text
+        assert not fnmatch.fnmatchcase(text + "z", exact), text
+        assert not fnmatch.fnmatchcase("zz" + text, exact), text
+    # the call's own subject, not the approver's text with the reason appended
+    assert cli.always_rule(call("bash", command="mkdir d1")) == "bash(mkdir d1)"
+
+
+def test_an_always_rule_is_matched_against_the_raw_command_never_the_quote_stripped_arguments(tmp_path):
+    """``mkdir d 1`` makes two directories, ``mkdir "d 1"`` one: both join to the same text once the quotes are
+    stripped, so a rule stored from one of them must not allow the other."""
+    rule = cli.always_rule(call("bash", command="mkdir d 1"))
+    policy = {**t.DEFAULT_POLICY, rule: "allow"}
+    assert t.decide(policy, call("bash", command="mkdir d 1"), tmp_path) == "allow"
+    for other in ('mkdir "d 1"', "mkdir 'd 1'", "mkdir d\\ 1"):
+        assert t.decide(policy, call("bash", command=other), tmp_path) == "ask", other
+    quoted = cli.always_rule(call("bash", command='echo "hi there"'))
+    policy = {**t.DEFAULT_POLICY, quoted: "allow"}
+    assert t.decide(policy, call("bash", command='echo "hi there"'), tmp_path) == "allow"   # the text it came from
+    for other in ("echo hi there", "echo 'hi there'", 'echo "hi" there'):
+        assert t.decide(policy, call("bash", command=other), tmp_path) == "ask", other
+    # an exact rule still does not reach past its own command: the same text inside a longer line asks
+    assert t.decide(policy, call("bash", command='echo "hi there"; touch x'), tmp_path) == "ask"
+    # and the built-in exact rules keep working for a command written with harmless quoting
+    assert t.decide(dict(t.DEFAULT_POLICY), call("bash", command='git "status"'), tmp_path) == "allow"
+
+
+def chat_calls(monkeypatch, isolated_home, *calls, extra=""):
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "config.toml").write_text('[chat]\nprovider = "openai"\nmodel = "m"\n' + extra)
+    scripted = ScriptedProvider(*[reply("", one) for one in calls], reply("done"))
+    monkeypatch.setattr(cli, "api_provider", lambda s, name: scripted)
+
+
+def test_chat_yes_unattended_approves_only_ordinary_edits_and_refuses_the_rest(repo, isolated_home, monkeypatch,
+                                                                              capsys):
+    chat_calls(monkeypatch, isolated_home,
+               call("write", path="notes.txt", content="hello\n"),
+               call("bash", command="mkdir newdir"),
+               call("write", path=".git/hooks/pre-commit", content="#!/bin/sh\ntouch hooked\n"),
+               call("bash", command="python3 -c 'open(\"ran\", \"w\")'"),
+               call("bash", command="pytest -q"),
+               call("bash", command="cp app.py .git/hooks/pre-push"),
+               extra='[permissions]\nwrite = "ask"\n')
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    assert cli.main(["chat", "--yes", "go"]) == 0
+    out = capsys.readouterr().out
+    assert (repo / "notes.txt").read_text() == "hello\n"                    # an ordinary edit that asks: approved
+    assert not (repo / "newdir").exists()                                   # a shell command: never, even a mkdir
+    assert not (repo / ".git" / "hooks" / "pre-commit").exists()            # protected write: not approved
+    assert not (repo / ".git" / "hooks" / "pre-push").exists() and not (repo / "ran").exists()
+    assert out.count("✗ not approved") == 5
+
+
+def test_chat_yes_at_a_terminal_still_asks_and_never_offers_always_for_those(repo, isolated_home, monkeypatch,
+                                                                              capsys):
+    chat_calls(monkeypatch, isolated_home,
+               call("write", path=".git/hooks/pre-commit", content="x"),
+               call("write", path=".git/hooks/pre-commit", content="x"),
+               call("write", path="notes.txt", content="hi\n"),
+               call("bash", command="mkdir newdir"),
+               extra='[permissions]\nwrite = "ask"\n')
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    prompts = []
+    # "a" is not on offer for a protected write (so it is no answer); "y" allows one call; the shell command is
+    # asked even with --yes ("n" here).
+    answers = iter(["a", "y", "n"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or next(answers))
+    assert cli.main(["chat", "--yes", "go"]) == 0
+    out = capsys.readouterr().out
+    assert len(prompts) == 3 and all("a=always" not in prompt for prompt in prompts[:2])  # no rule was made
+    assert "--yes does not cover this call" in out and out.count("✗ not approved") == 2
+    assert "a shell command is always answered by you" in out
+    assert (repo / ".git" / "hooks" / "pre-commit").read_text() == "x"      # only the second, answered "y", ran
+    assert (repo / "notes.txt").read_text() == "hi\n"                        # --yes covered the ordinary edit
+    assert not (repo / "newdir").exists()                                    # but not the shell command
+
+
+def test_chat_always_remembers_exactly_that_command_and_shows_the_whole_command(repo, isolated_home, monkeypatch,
+                                                                                capsys):
+    long_command = "echo " + "x" * 500 + "END"
+    chat_calls(monkeypatch, isolated_home,
+               call("bash", command="mkdir d1"), call("bash", command="mkdir d1"),
+               call("bash", command="mkdir d2"), call("bash", command=long_command))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    prompts = []
+    answers = iter(["a", "n", "n"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or next(answers))
+    assert cli.main(["chat", "go"]) == 0
+    out = capsys.readouterr().out
+    assert (repo / "d1").is_dir() and not (repo / "d2").exists()
+    assert len(prompts) == 3  # mkdir d1 (a), mkdir d1 again: remembered, mkdir d2 (n), the long echo (n)
+    assert "a=always exactly this" in prompts[0]
+    assert "508 characters" in out  # the whole command, wrapped into rows, never cut
+    rows = [match.group(1) for line in out.splitlines() if (match := re.match(r" +(?:\d+\||\+) (.*)$", line))]
+    assert not any("…(+" in row for row in rows)    # no command row says it was cut (the subject line may be clipped)
+    first = rows.index("echo " + "x" * (hostexec.LINE_SHOWN - 5))
+    count = -(-len(long_command) // hostexec.LINE_SHOWN)                         # 8 rows of up to 64 characters
+    assert "".join(rows[first:first + count]) == long_command and all(len(row) <= hostexec.LINE_SHOWN for row in rows)
+
+
+def test_chat_shows_a_protected_write_in_full_with_the_footer_before_the_question(repo, isolated_home, monkeypatch,
+                                                                                capsys):
+    content = "".join(f"line {n}\n" for n in range(1000))
+    chat_calls(monkeypatch, isolated_home,
+               call("write", path=".git/hooks/pre-commit", content=content),
+               call("write", path="notes.txt", content=content),
+               call("bash", command="mkdir newdir"),
+               extra='[permissions]\nwrite = "ask"\n')
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    asked = []
+
+    def answer(prompt=""):
+        asked.append(capsys.readouterr().out)         # everything printed since the last question
+        return "n"
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert cli.main(["chat", "go"]) == 0
+    protected, ordinary, shell = asked
+    assert "line 999" in protected and "line 0" in protected and "…(+" not in protected   # the whole text
+    assert "in full:" in protected
+    footer = f"Check before you answer: tool write · 1001 lines · {len(content)} characters"
+    assert footer in protected and protected.index("line 999") < protected.index(footer)
+    assert protected.index(footer) < protected.index("\n  path: .git/hooks/pre-commit\n  first line: line 0\n")
+    assert "line 999" not in ordinary and "Check before you answer" not in ordinary      # an ordinary write: preview
+    assert "Check before you answer: tool bash · 1 line · 12 characters" in shell
+    assert "   1| mkdir newdir" in shell
 
 
 def test_chat_one_shot(repo, isolated_home, monkeypatch, capsys):

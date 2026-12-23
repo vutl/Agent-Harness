@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -29,13 +30,14 @@ from typing import Any
 
 from . import __version__, gitops
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
-from .core import usage
+from .core import hostexec, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
+from .core.events import human_only
 from .core.providers import Message, ProviderError, ToolCall, resolve_key
-from .core.tools import Context, tool_set
+from .core.tools import Context, call_hash, needs_terminal, tool_set
 from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
 from .pipeline import Run, load_run, pipeline, research
-from .ship import ShipError, gh_ready, review_pr, ship
+from .ship import ShipError, clip_diff, gh_ready, review_pr, ship
 
 TEMPLATES = PACKAGE_DIR / "templates"
 
@@ -214,6 +216,15 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         line(config.exists(), f"project config: {config if config.exists() else 'missing (ah init)'}")
         tests = settings.section("tests").get("command")
         line(bool(tests), f"tests: {tests or 'not set'}")
+        mode = ("user opt-in, bound to the test command (a foreground `ah do` at a terminal runs that command "
+                "unsandboxed without asking; a pinned [projects.\"<id>\".tests] command in your user config, or the "
+                f"command first used, recorded in {hostexec.opt_in_record_path(settings)}; a changed command asks "
+                "for the per-run approval; orchestrate, serve and MCP jobs never run host tests)"
+                if hostexec.opt_in(settings)
+                else "blocked by default; a foreground `ah do` asks for approval per run "
+                     "(ah approve <id> from a terminal); orchestrate, serve and MCP jobs never run host tests")
+        line(None, f"host tests [{hostexec.project_id(settings)}]: {mode}")
+        line(None, "warning: worktrees and command allowlists are not a sandbox; S3 is the real fix")
         rules = [n for n in settings.section("project").get("rules") or [] if (settings.root / n).is_file()]
         line(bool(rules), f"rule files: {', '.join(rules) or 'none (write AGENTS.md)'}")
         line(None, f"remote: {'yes' if gitops.has_remote(settings) else 'none (local merges only)'}; "
@@ -338,6 +349,49 @@ def _chat_target(args: argparse.Namespace, settings: Settings) -> tuple[str, str
     return provider, model
 
 
+def always_refusal(call: ToolCall, root: Path) -> str:
+    """Why "always" is not offered for ``call`` ("" when it is): a write to a protected path (git hooks and config,
+    agent and shell config, CI workflows, secret-looking files), an interpreter, script runner or test runner, or a
+    command that touches a protected path run, or change what runs, on this machine with this user's privileges, and
+    are answered one by one."""
+    from .core import shell_policy
+    from .core.tools import subject
+
+    if call.name in ("edit", "write"):
+        return "writes a protected path" if needs_terminal(call, root) else ""
+    if call.name == "bash":
+        command = subject(call)
+        if runner := shell_policy.runner_in_command(command):
+            return f"{runner} runs code on this machine"
+        if reason := shell_policy.protected_path_in_command(command, root):
+            return f"it touches a protected path ({reason})"
+    return ""
+
+
+def yes_refusal(call: ToolCall, root: Path) -> str:
+    """Why ``ah chat --yes`` does not answer for ``call`` ("" when it does).
+
+    ``--yes`` answers only an ``edit`` or ``write`` the policy asks about that is not a protected path. It never
+    answers for a shell command (every one runs on this machine with this user's privileges, and a command line says
+    little about what it will do) or for a write to a protected path: at a terminal those are asked, unattended
+    they are refused."""
+    if call.name == "bash":
+        return "a shell command is always answered by you"
+    if call.name not in ("edit", "write"):
+        return f"--yes answers only edit and write, not {call.name}"
+    return always_refusal(call, Path(root))
+
+
+def always_rule(call: ToolCall) -> str:
+    """The policy rule that ``a`` (always) adds: this tool with exactly this subject. Policy patterns are globs, so
+    ``* ? [`` in the subject are escaped (``[*]``): a ``rm *`` the user allowed once does not become ``rm`` of
+    anything. The subject is the call's own, never the approver's text with its reason appended."""
+    from .core.tools import subject
+
+    escaped = "".join(f"[{char}]" if char in "*?[" else char for char in subject(call))
+    return f"{call.name}({escaped})"
+
+
 def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
     import uuid
 
@@ -349,14 +403,28 @@ def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
     interactive = args.prompt is None and sys.stdin.isatty()
 
     def approve(call: ToolCall, subject: str) -> bool:
-        if args.yes:
+        refusal = always_refusal(call, root)
+        yes_covers = args.yes and not yes_refusal(call, root)
+        if yes_covers:
             return True
         if not sys.stdin.isatty():
-            return False
-        answer = input(f"  allow {call.name}: {subject[:200]}? [y/N/a=always this] ").strip().lower()
-        if answer == "a":
-            rules[f"{call.name}({subject})"] = "allow"
-        return answer in ("y", "yes", "a")
+            return False  # unattended: what --yes does not cover is not approved
+        # What will run: the tool and the command (or path and text), no ANSI escapes or control characters. A call
+        # only a person at a terminal may answer (a shell command, a protected write) is shown whole, with the
+        # same footer of the call's own counts as ``ah approve``. Then the question.
+        reason = hostexec.approver_reason(call, subject)
+        terminal = needs_terminal(call, root)
+        print("\n" + hostexec.tool_call_text(call.name, call.arguments, reason=reason, full=terminal), flush=True)
+        if terminal:
+            print(hostexec.tool_footer(call.name, call.arguments, call_hash(call)), flush=True)
+        if args.yes:
+            print(f"  --yes does not cover this call: {yes_refusal(call, root)}", flush=True)
+        # A write to a protected path, an interpreter or a test runner is answered every time: no "always".
+        options = "[y/N]" if refusal else "[y/N/a=always exactly this]"
+        answer = input(f"  allow this call? {options} ").strip().lower()
+        if answer == "a" and not refusal:
+            rules[always_rule(call)] = "allow"
+        return answer in ("y", "yes") or (answer == "a" and not refusal)
 
     def on_event(kind: str, *event: object) -> None:
         if kind == "reply" and event[0].text:
@@ -364,7 +432,7 @@ def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
         elif kind == "tool_call":
             call = event[0]
             detail = call.arguments.get("command") or call.arguments.get("path") or call.arguments.get("pattern") or ""
-            print(f"  → {call.name} {str(detail)[:160]}", flush=True)
+            print(f"  → {call.name} {hostexec.printable(detail)[:160]}", flush=True)
         elif kind == "tool_result" and event[2]:
             print(f"  ✗ {str(event[1]).splitlines()[0][:200] if event[1] else 'failed'}", flush=True)
 
@@ -435,10 +503,14 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
     if not task:
         sys.exit("ah do: give --task FILE or a task text")
     plan = args.plan.read_text(encoding="utf-8") if args.plan else None
+    for warning in settings.warnings:  # once, here: the repository config tried to widen something
+        print(f"warning: {warning}", file=sys.stderr)
     run, status = pipeline(settings, task, plan_text=plan, run_id=args.run_id, planner=args.planner,
                            executor=args.executor, max_rounds=args.max_rounds, with_research=args.research,
                            tests_override=args.tests)
     print(f"run {run.id}: {status}; report {run.dir / 'report.md'}")
+    if status == "blocked":
+        print(f"host tests: {hostexec.POLICY_LINE}")
     if status == "ready" and args.ship:
         return cmd_ship(argparse.Namespace(run=run.id, executor=args.executor, merge=None), settings)
     return 0 if status == "ready" else 1
@@ -579,15 +651,22 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
             print(f"ah review: {exc}", file=sys.stderr)
             return 1
     else:
-        from .pipeline import VERDICT_SCHEMA, parse_verdict, prompt
+        from .pipeline import VERDICT_SCHEMA, prompt, review_with_retry
 
-        base = args.base or settings.section("git").get("base", "main")
-        diff = gitops.git("diff", f"{base}...HEAD", cwd=root) + "\n" + gitops.git("diff", "HEAD", cwd=root)
-        call = run_role(settings, "reviewer", prompt(
-            "pr_review", settings, title=f"working tree vs {base}", body="", diff=diff[:150_000]),
-            cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir, wait_for_quota=False)
+        try:
+            base = gitops.check_ref(args.base, "--base") if args.base else gitops.configured_base(settings)
+            diff = (gitops.diff_text(root, base, "HEAD", three_dot=True) + "\n"
+                    + gitops.git_process("diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                                         gitops.IGNORE_SUBMODULES, "HEAD", cwd=root, errors="replace").stdout)
+        except gitops.GitError as exc:
+            print(f"ah review: {exc}", file=sys.stderr)
+            return 1
+        call, verdict = review_with_retry(
+            lambda text: run_role(settings, "reviewer", text, cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir,
+                                  wait_for_quota=False),
+            prompt("pr_review", settings, title=f"working tree vs {base}", body="", diff=clip_diff(diff)),
+            on_invalid=lambda text: run.save("review.invalid.txt", text))
         run.save("review.raw.txt", call.text)
-        verdict = parse_verdict(call.text, ok=call.ok)
     from .pipeline import approved
     from .ship import format_review
 
@@ -747,9 +826,31 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
     approval = store.approval(args.id)
     if approval is None:
         sys.exit(f"no approval {args.id!r}; pending: " + (", ".join(a["id"] for a in store.approvals()) or "none"))
-    if not store.decide(args.id, args.func_name == "approve", args.note or ""):
+    approve = args.func_name == "approve"
+    human = False
+    if approve and hostexec.unreviewable(approval):
+        sys.exit(f"approval {args.id} cannot be approved: {hostexec.unreviewable(approval)}")
+    if approve and human_only(approval):
+        # Running the repository's test command or a chat session's shell command on the host, or a write to a
+        # protected path: only a person at a terminal can allow it.
+        if os.environ.get("AGENT_HARNESS_SURFACE") == "mcp" or not hostexec.tty_available():
+            sys.exit(f"approval {args.id} runs code on this machine unsandboxed or changes what runs later (the "
+                     "repository's test command, a shell command or a write to a protected path); approve it "
+                     "yourself from an interactive terminal (`ah approve` needs a tty), not from a script, an "
+                     "agent or MCP")
+        # What will run, from the stored call itself (the tool and the whole command, an edit or write in full), not
+        # the model's words (a one-line untrusted note before the command). A footer with the numbers of the stored
+        # call comes last, right before the question.
+        summary = hostexec.describe_approval(approval, full=True) + "\n" + hostexec.approval_footer(approval)
+        print(summary)
+        hostexec.write_tty(summary)  # also on the terminal itself: redirecting stdout cannot hide the command
+        if hostexec.read_tty_line(f"Type 'approve {args.id}' to allow it: ") != f"approve {args.id}":
+            sys.exit("not approved: the confirmation did not match")
+        human = True
+    if not store.decide(args.id, approve, args.note or "", human=human):
         sys.exit(f"approval {args.id} was already answered ({approval['status']})")
-    print(f"{'approved' if args.func_name == 'approve' else 'denied'}: {approval['title']} (ah serve continues)")
+    waiting = "ah do continues" if approval["action"] == hostexec.ACTION else "ah serve continues"
+    print(f"{'approved' if approve else 'denied'}: {hostexec.printable(approval['title'])} ({waiting})")
     return 0
 
 
@@ -761,9 +862,11 @@ def cmd_notifications(args: argparse.Namespace, settings: Settings) -> int:
     if pending:
         print("Waiting for you:")
         for approval in pending:
-            print(f"  [{approval['id']}] {approval['title']} ({_ago(approval['created'])})")
-            summary = approval["detail"].get("summary", "")
-            for line in summary.strip().splitlines()[:8]:
+            print(f"  [{approval['id']}] {hostexec.printable(approval['title'])} ({_ago(approval['created'])})")
+            structured = hostexec.structured_tool_approval(approval)
+            summary = hostexec.describe_approval(approval, title_fallback=False)
+            # A tool call is shown whole (a command cut at some line is not what will run).
+            for line in summary.strip().splitlines()[: None if structured else 8]:
                 print(f"      {line}")
             print(f"      ah approve {approval['id']}   ·   ah deny {approval['id']}")
         print()
@@ -867,7 +970,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--provider", help="a [providers.<name>] entry")
     p.add_argument("--model")
     p.add_argument("--tools", choices=("read", "edit"), help="read-only or editing tools (default edit)")
-    p.add_argument("--yes", action="store_true", help="approve every 'ask' action (use with care)")
+    p.add_argument("--yes", action="store_true",
+                   help="approve edits and writes that are asked about, except to protected paths; shell commands "
+                        "are never approved by --yes (asked at a terminal, refused when unattended). Use with care")
     p.add_argument("--max-turns", type=int, default=40)
     p.set_defaults(func=cmd_chat)
 

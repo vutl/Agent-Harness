@@ -1,6 +1,7 @@
 # Built-in defaults. Override any key in ~/.config/agent-harness/config.toml
-# (your machine: accounts, gateways, models) or <repo>/.agent-harness/config.toml
-# (one project: rules, tests, protected paths, git policy).
+# (your machine: accounts, gateways, models, permissions, merge policy, limits). A repository's
+# <repo>/.agent-harness/config.toml may set only project facts (rules, tests, protected paths, linked files,
+# base branch) and can only narrow limits and permissions; anything else in it is ignored with a warning.
 
 [binaries]
 # "auto": PATH first, then the VS Code extension bundles.
@@ -32,15 +33,35 @@ command = ""
 timeout = 1800
 # Run the tests on the base first; failures already there do not block a run.
 baseline = true
+# The test command runs unsandboxed on this machine, so `ah do` asks for approval first
+# (`ah approve <id>` from a terminal) unless the user config opts in with
+# [projects."<absolute repo path>".tests] unsandboxed = true, which only a foreground `ah do` honours
+# (orchestrate, serve and MCP jobs ignore it). The opt-in is bound to one command: add `command = "..."` to that
+# user-layer table to pin it (the effective [tests] command must equal it); without one, the command used the
+# first time is recorded in the state directory and a different command asks for approval instead.
+# Seconds to wait for the answer (at most 86400), and how
+# often to look (user/package layers only; a repository cannot set these).
+approval_timeout = 1800
+approval_poll = 2
 
 [worktree]
 # Untracked runtime inputs the tests need, symlinked from the main checkout
-# into each worktree (e.g. ".env", "node_modules"). They are never staged.
+# into each worktree (e.g. ".env", "node_modules" in your user config). They are never staged. A repository's
+# config may link only non-secret paths such as "node_modules": never secret files, `.claude`, `.codex`,
+# `.github`, `.envrc`, `.vscode` or `.mcp.json`.
 link = []
 
 [safety]
 # Never staged, committed, pushed or merged. Globs match the path or any parent.
-protect = [".env", "*.env", "*.pem", "*.key", "*.p12", "id_rsa*", "node_modules", ".agent-harness/state"]
+# Agent and tool configuration (.claude, .codex, .mcp.json, .envrc) is here too: a file there decides what runs
+# later on your machine (hooks, MCP servers, shell startup), so a worker must not commit one. The same goes for
+# what decides who reviews or what runs in CI and on commit (`.github/actions`, CODEOWNERS, `.husky`,
+# `.pre-commit-config.yaml`, `.vscode/settings.json`). All of
+# `.agent-harness` is here (its config, memory and state): a repository's own config can add entries but never
+# remove these. Matching ignores case on every platform (`.Claude/`, `.ENVRC` and `.Env` are protected too).
+protect = [".env", "*.env", "*.pem", "*.key", "*.p12", "id_rsa*", "node_modules", ".agent-harness",
+           ".claude", ".codex", ".mcp.json", ".envrc", ".github/actions", "CODEOWNERS", ".husky",
+           ".pre-commit-config.yaml", ".vscode/settings.json"]
 # Files larger than this are not staged automatically.
 max_file_mb = 5
 
@@ -49,7 +70,7 @@ base = "main"
 remote = "origin"
 branch_prefix = "harness/"
 # "manual": open a PR (or leave the branch) and wait for a human.
-# "auto": merge once CI passes and the reviewer approves.
+# "auto": merge once CI passes and the reviewer approves. User layer only: a repository cannot set it.
 merge = "manual"
 # Rounds of "CI failed → executor fixes → push" before giving up.
 fix_ci_rounds = 2
@@ -62,8 +83,10 @@ plan_rounds = 2
 research = false
 
 [claude]
-# Lean claude -p calls: no MCP servers, cache-friendly system prompt, and --bare
-# for gateway (API-key) roles. Turn off if a role needs MCP tools or CLAUDE.md.
+# Lean claude -p calls: a cache-friendly system prompt (per-machine sections moved out of it) and --bare for
+# gateway (API-key) roles (no hooks, plugins, auto-memory or CLAUDE.md discovery). Turning it off does not
+# bring MCP servers back: every worker runs with --restricted and --strict-mcp-config, and no role passes
+# --mcp-config, whatever this says.
 lean = true
 
 # Roles. engine = "codex" | "claude"; `fallback` runs when the engine is out of
@@ -156,11 +179,12 @@ api_key_env = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
 
 [claude_tool_sets]
 # Tools a gateway role (dontAsk mode) may use; everything else is refused.
-read = ["Read", "Glob", "Grep", "Bash(ls:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)",
-        "Bash(git status:*)"]
-edit = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash(ls:*)", "Bash(git log:*)", "Bash(git show:*)",
-        "Bash(git diff:*)", "Bash(git status:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(pytest:*)",
-        "Bash(npm test:*)", "Bash(npm run:*)", "Bash(npx tsc:*)"]
+# No Bash at all, whatever you put here: until the sandbox (S3) a Claude worker gets no shell, not even
+# `Bash(git log:*)` (`--restricted` confines only the file tools; `git log --output=<path>` wrote a file outside
+# the worktree). `Bash` entries in any tool set are dropped. The harness runs git, the tests and every other
+# command itself and hands the worker what it needs (for a review, the diff in the prompt).
+read = ["Read", "Glob", "Grep"]
+edit = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write"]
 web = ["WebSearch", "WebFetch"]
 
 # Anthropic-compatible gateways for `claude -p` (user config), e.g.:

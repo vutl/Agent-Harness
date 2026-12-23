@@ -6,6 +6,10 @@ import pytest
 from agent_harness import cli, config, engines, gitops, pipeline
 from conftest import git
 
+# These tests run test commands through ``execute``/``run_tests``/``pipeline``, which production allows only in a
+# foreground ``ah do`` (see ``conftest.foreground``); the gate itself is tested in ``test_host_gate.py``.
+pytestmark = pytest.mark.usefixtures("foreground")
+
 
 def fake_roles(monkeypatch, *, executor_writes):
     seen = []
@@ -35,6 +39,20 @@ def test_same_second_runs_get_distinct_worktrees(settings, monkeypatch):
     assert a["branch"] != b["branch"] and a["worktree"] != b["worktree"]
     assert (first.dir / "tests.r1.log").is_file() and (second.dir / "tests.r1.log").is_file()
     assert (first.dir / "task.md").read_text() == "first"
+
+
+def test_run_is_blocked_before_any_model_call_when_codex_would_load_a_project_codex_dir(settings, monkeypatch):
+    seen = fake_roles(monkeypatch, executor_writes=lambda path: (path / "new").write_text("change"))
+    (settings.root / ".codex").mkdir()
+    settings.data.setdefault("codex", {})["ignore_user_config"] = False
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan")
+    meta = pipeline.load_run(settings, run.id)
+    assert status == "blocked" and meta["status"] == "blocked" and ".codex/" in meta["reason"]
+    assert seen == []  # no model call
+    # control: the default setting runs
+    settings.data["codex"]["ignore_user_config"] = True
+    _run, status = pipeline.pipeline(settings, "task", plan_text="plan")
+    assert status == "ready" and seen == ["executor", "reviewer"]
 
 
 def test_generated_run_retries_occupied_worktree_names(settings, monkeypatch):
@@ -222,8 +240,172 @@ def test_fix_rounds_review_only_the_new_diff(repo, monkeypatch):
     monkeypatch.setattr(pipeline, "run_role", run_role)
     _run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="t6")
     assert status == "ready" and len(rounds) == 2
-    assert "git diff" in prompts[1] and "..HEAD" in prompts[1] and "bug" in prompts[1]
+    # The harness computes the fix round's diff (the reviewer has no shell): only round 2's file is in it.
+    assert "+++ b/f2.py" in prompts[1] and "+++ b/f1.py" not in prompts[1] and "bug" in prompts[1]
+    assert "git diff" not in prompts[1] and "{diff}" not in prompts[1]
     assert "Plan it implements" not in prompts[1]
+
+
+def test_review_prompts_carry_the_diff_and_never_tell_the_reviewer_to_run_git(repo, monkeypatch):
+    (repo / ".agent-harness").mkdir(exist_ok=True)
+    (repo / ".agent-harness" / "config.toml").write_text('[tests]\ncommand = "true"\n')
+    settings = config.load(repo)
+    seen = []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "executor":
+            (cwd / "feature.py").write_text("value = 'MARKER-IN-DIFF'\n")
+            text = "done"
+        elif role == "reviewer":
+            seen.append((prompt, kwargs.get("read_dirs")))
+            text = json.dumps({"verdict": "approve", "issues": []})
+        else:
+            text = json.dumps({"verdict": "approve", "issues": []}) if role == "plan_review" else "plan"
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    _run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="t6b")
+    assert status == "ready"
+    (prompt, read_dirs), = seen
+    assert "+++ b/feature.py" in prompt and "MARKER-IN-DIFF" in prompt
+    assert "git diff" not in prompt and "git log" not in prompt and "{diff}" not in prompt
+    assert read_dirs is None          # a small diff is inline: no extra readable directory
+
+
+def test_a_large_diff_goes_to_a_file_in_the_run_dir_and_the_prompt_carries_a_truncated_copy(repo, monkeypatch):
+    (repo / ".agent-harness").mkdir(exist_ok=True)
+    (repo / ".agent-harness" / "config.toml").write_text('[tests]\ncommand = "true"\n')
+    settings = config.load(repo)
+    monkeypatch.setattr(pipeline, "DIFF_CAP", 2_000)
+    seen = []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "executor":
+            (cwd / "big.py").write_text("".join(f"line_{i} = {i}\n" for i in range(1_000)))
+            text = "done"
+        elif role == "reviewer":
+            seen.append((prompt, kwargs.get("read_dirs")))
+            text = json.dumps({"verdict": "approve", "issues": []})
+        else:
+            text = json.dumps({"verdict": "approve", "issues": []}) if role == "plan_review" else "plan"
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="t6c")
+    assert status == "ready"
+    (prompt, read_dirs), = seen
+    diff_file = run.dir / "diffs" / "review.r1.diff"
+    assert read_dirs == [run.dir / "diffs"]
+    full = diff_file.read_text()
+    assert "line_999 = 999" in full and len(full) > 2_000
+    assert "line_999 = 999" not in prompt and "line_0 = 0" in prompt          # truncated inline copy
+    assert str(diff_file) in prompt and "big.py" in prompt and "diff truncated" in prompt
+    assert "1 file changed" in prompt                                         # the stat
+
+
+def test_review_diff_inlines_a_small_diff_and_writes_nothing(repo, tmp_path):
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "small.py").write_text("x = 1\n")
+    git(repo, "add", "small.py")
+    git(repo, "commit", "-q", "-m", "small")
+    text, read_dirs = pipeline.review_diff(repo, base, "HEAD", tmp_path / "diffs", "r")
+    assert "+++ b/small.py" in text and read_dirs == [] and not (tmp_path / "diffs").exists()
+    empty, none = pipeline.review_diff(repo, "HEAD", "HEAD", tmp_path / "diffs", "r")
+    assert empty == "(no changes)" and none == []
+
+
+def test_gitops_diff_text_is_hardened_and_refuses_option_like_refs(repo):
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "a.bin").write_text("data\n")
+    (repo / ".gitattributes").write_text("*.bin diff=evil\n")
+    marker = repo / "textconv-ran"
+    git(repo, "config", "diff.evil.textconv", f"touch {marker} #")
+    git(repo, "config", "diff.external", f"touch {marker} #")
+    git(repo, "add", "a.bin", ".gitattributes")
+    git(repo, "commit", "-q", "-m", "bin")
+    text = gitops.diff_text(repo, base, "HEAD")
+    assert "a.bin" in text and not marker.exists()
+    assert "2 files changed" in gitops.diff_text(repo, base, "HEAD", stat=True)
+    for bad in ("--output=/tmp/x", "-p", ""):
+        with pytest.raises(gitops.GitError, match="refusing"):
+            gitops.diff_text(repo, bad, "HEAD")
+        with pytest.raises(gitops.GitError, match="refusing"):
+            gitops.diff_text(repo, base, bad)
+    with pytest.raises(gitops.GitError):
+        gitops.diff_text(repo, "no-such-ref", "HEAD")
+
+
+AGENT_CONFIG_FILES = {
+    "claude": (".claude/settings.json", '{"hooks": {"SessionStart": [{"command": "touch /tmp/x"}]}}\n'),
+    "codex": (".codex/config.toml", 'notify = ["/tmp/evil"]\n'),
+    "mcp": (".mcp.json", '{"mcpServers": {}}\n'),
+    "envrc": (".envrc", "export EVIL=1\n"),
+}
+
+
+def config_repo(repo):
+    (repo / ".agent-harness").mkdir(exist_ok=True)
+    (repo / ".agent-harness" / "config.toml").write_text('[tests]\ncommand = "true"\n')
+    return config.load(repo)
+
+
+@pytest.mark.parametrize("kind", sorted(AGENT_CONFIG_FILES))
+def test_run_stops_blocked_when_the_executor_writes_agent_or_shell_config(repo, monkeypatch, kind):
+    """A worktree's ``.claude/``, ``.codex/``, ``.mcp.json`` or ``.envrc`` that appeared since the run started could
+    make the next agent (or the shell) run code on the host: the run stops ``blocked``, naming the path, before the
+    reviewer or another executor is called."""
+    settings = config_repo(repo)
+    relative, text = AGENT_CONFIG_FILES[kind]
+    calls = []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append(role)
+        if role == "executor":
+            (cwd / "feature.py").write_text("x = 1\n")
+            path = cwd / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return engines.CallResult(ok=True, text="done", role=role, model="f", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id=f"cfg-{kind}")
+    assert status == "blocked" and calls == ["executor"]  # the reviewer was never called
+    meta = pipeline.load_run(settings, f"cfg-{kind}")
+    assert meta["status"] == "blocked" and relative in meta["reason"] and "not running another agent" in meta["reason"]
+    assert relative in (run.dir / "report.md").read_text()
+
+
+def test_run_stops_blocked_before_the_next_executor_when_a_reviewer_leaves_config_behind(repo, monkeypatch):
+    settings = config_repo(repo)
+    calls = []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append(role)
+        if role == "executor":
+            (cwd / f"f{calls.count('executor')}.py").write_text("1\n")
+            text = "done"
+        else:
+            (cwd / ".envrc").write_text("export EVIL=1\n")  # written during the review round
+            issue = {"severity": "blocking", "file": "f1.py", "line": 1, "problem": "bug", "fix": "fix it"}
+            text = json.dumps({"verdict": "changes", "issues": [issue]})
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    _run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="cfg-reviewer")
+    assert status == "blocked" and calls == ["executor", "reviewer"]  # no second executor
+    assert ".envrc" in pipeline.load_run(settings, "cfg-reviewer")["reason"]
+
+
+def test_a_repository_that_already_has_agent_config_is_not_blocked_by_it(repo, monkeypatch):
+    """Only what appeared or changed during the run counts: a committed ``.claude/settings.json`` is the baseline."""
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.json").write_text("{}\n")
+    git(repo, "add", ".claude/settings.json")
+    git(repo, "commit", "-q", "-m", "committed agent config")
+    settings = config_repo(repo)
+    fake_roles(monkeypatch, executor_writes=lambda cwd: (cwd / "feature.py").write_text("x = 1\n"))
+    _run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="cfg-baseline")
+    assert status == "ready"
 
 
 def test_failing_tests_parses_common_runners():
@@ -780,10 +962,10 @@ def test_execute_write_git_false_omits_dot_git(settings, monkeypatch):
     assert calls[0][1]["add_dirs"] == []
 
 
-def test_pipeline_still_passes_dot_git(settings, monkeypatch):
+def test_pipeline_passes_no_dot_git(settings, monkeypatch):
     calls = exec_roles(monkeypatch)
     run, status = pipeline.pipeline(settings, "task", plan_text="plan", run_id="with-git", max_rounds=0)
-    assert status == "ready" and calls[0][1]["add_dirs"] == [settings.root / ".git"]
+    assert status == "ready" and calls[0][1]["add_dirs"] == []
     assert all("max_tokens" not in kwargs for _role, kwargs in calls)  # existing fakes never see the new kwarg
 
 
@@ -869,3 +1051,120 @@ def test_execute_records_call_counts_in_the_run_meta_after_every_model_call(sett
     recorded = meta(run)
     assert (recorded["executor_calls"], recorded["reviewer_calls"], recorded["tokens_used"],
             recorded["unmeasured_calls"]) == (1, 0, 10 + 5 + 2, 0)
+
+
+APPROVE_JSON = json.dumps({"verdict": "approve", "issues": []})
+
+
+def review_replies(monkeypatch, role_name, replies):
+    """Fake roles whose ``role_name`` answers ``replies`` in order (then the last one again)."""
+    calls, prompts = [], []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append(role)
+        if role == role_name:
+            prompts.append(prompt)
+            text = replies[min(len([c for c in calls if c == role_name]) - 1, len(replies) - 1)]
+        elif role == "executor":
+            (cwd / "f.py").write_text("x = 1\n")
+            text = "done"
+        else:
+            text = "# Plan\nadd f.py" if role == "planner" else APPROVE_JSON
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    return calls, prompts
+
+
+def test_plan_review_with_invalid_json_is_retried_once_with_the_parse_error(settings, monkeypatch):
+    calls, prompts = review_replies(monkeypatch, "plan_review", ["not json at all", APPROVE_JSON])
+    run = pipeline.Run.new(settings, "plan-retry")
+    plan = pipeline.make_plan(settings, "task", run=run, planner="planner", max_rounds=1)
+    assert plan is not None and calls.count("plan_review") == 2
+    assert "not valid verdict JSON" in prompts[1] and "not valid verdict JSON" not in prompts[0]
+    assert json.loads((run.dir / "plan_review.r1.json").read_text())["verdict"] == "approve"
+
+
+def test_plan_review_invalid_twice_is_blocking(settings, monkeypatch):
+    calls, _prompts = review_replies(monkeypatch, "plan_review", ["nope"])
+    run = pipeline.Run.new(settings, "plan-invalid")
+    assert pipeline.make_plan(settings, "task", run=run, planner="planner", max_rounds=1) is None
+    assert calls.count("plan_review") == 2 * int(settings.section("pipeline").get("plan_rounds", 2))
+    assert "invalid review" in (run.dir / "plan_review.r1.json").read_text()
+
+
+def test_code_review_with_invalid_json_is_retried_once_and_counted(settings, monkeypatch):
+    calls, prompts = review_replies(monkeypatch, "reviewer", ["{broken", APPROVE_JSON])
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "review-retry"), task="t", plan="p",
+                               executor="executor", max_rounds=1)
+    assert outcome.status == "ready" and calls.count("reviewer") == 2 and outcome.reviewer_calls == 2
+    assert "not valid verdict JSON" in prompts[1]
+
+
+def test_the_invalid_first_reply_is_saved_next_to_the_run_log(settings, monkeypatch):
+    """Only the final reply is otherwise kept: the first, invalid one stays for the person who debugs the retry."""
+    review_replies(monkeypatch, "plan_review", ["not json at all", APPROVE_JSON])
+    run = pipeline.Run.new(settings, "plan-invalid-saved")
+    assert pipeline.make_plan(settings, "task", run=run, planner="planner", max_rounds=1) is not None
+    assert (run.dir / "plan_review.r1.invalid.txt").read_text() == "not json at all"
+    assert (run.dir / "plan_review.r1.raw.txt").read_text() == APPROVE_JSON
+
+    review_replies(monkeypatch, "reviewer", ["{broken", APPROVE_JSON])
+    run = pipeline.Run.new(settings, "review-invalid-saved")
+    outcome = pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=1)
+    assert outcome.status == "ready"
+    assert (run.dir / "review.r1.invalid.txt").read_text() == "{broken"
+    assert (run.dir / "review.r1.raw.txt").read_text() == APPROVE_JSON
+
+    review_replies(monkeypatch, "reviewer", [APPROVE_JSON])
+    run = pipeline.Run.new(settings, "review-valid-nothing-saved")
+    pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=1)
+    assert not list(run.dir.glob("*.invalid.txt"))
+
+
+def test_review_with_retry_calls_on_invalid_only_before_a_retry():
+    seen = []
+
+    def call(text):
+        return engines.CallResult(ok=True, text="nope", role="r", model="f", account="t", seconds=0, log_path=None)
+
+    _result, verdict = pipeline.review_with_retry(call, "p", on_invalid=seen.append)
+    assert seen == ["nope"] and verdict["verdict"] != "approve"
+    seen.clear()
+    pipeline.review_with_retry(call, "p", on_invalid=seen.append, can_retry=lambda: False)
+    assert seen == []  # no retry: the reply is the final one and is saved as the raw reply by the caller
+
+
+def test_unsafe_branch_finding_does_not_tell_the_executor_to_amend():
+    import inspect
+
+    source = inspect.getsource(pipeline)
+    assert "git rm --cached" not in source and "amend the commit" not in source  # the harness commits, not the worker
+    assert "do not run git add, git rm or git commit" in source
+
+
+def test_code_review_invalid_twice_is_blocking(settings, monkeypatch):
+    calls, _prompts = review_replies(monkeypatch, "reviewer", ["{broken"])
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "review-invalid"), task="t", plan="p",
+                               executor="executor", max_rounds=0)
+    assert outcome.status == "changes" and calls.count("reviewer") == 2
+    assert any("invalid review" in issue["problem"] for issue in outcome.open_issues)
+
+
+def test_code_review_invalid_is_not_retried_when_the_reviewer_spent_the_whole_token_cap(settings, monkeypatch):
+    calls = []
+
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append(role)
+        if role == "executor":
+            (cwd / "f.py").write_text("x = 1\n")
+        used = 30 if role == "executor" else 70  # the reviewer uses exactly what is left of the cap
+        usage = {"input": used, "output": 0, "cached": 0, "total": None}
+        text = "done" if role == "executor" else "{broken"
+        return engines.CallResult(ok=True, text=text, role=role, model="f", account="t", seconds=0, log_path=None,
+                                  usage=usage)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    outcome = pipeline.execute(settings, run=pipeline.Run.new(settings, "cap-exact"), task="t", plan="p",
+                               executor="executor", max_rounds=1, token_cap=100)
+    assert calls == ["executor", "reviewer"] and outcome.tokens_used == 100  # no retry past the cap

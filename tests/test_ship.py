@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -147,6 +148,55 @@ def test_pr_metadata_survives_interrupted_ci(shipping, monkeypatch):
     assert pipeline.load_run(settings, "ship")["pr"] == URL
 
 
+def test_ci_fixer_prompt_carries_log_and_diff_and_never_asks_for_commands(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    prompts = []
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "executor":
+            prompts.append(prompt)
+            (cwd / "fix.py").write_text("fixed")
+            fake.ci = "pass"
+        return engines.CallResult(True, '{"verdict":"approve","issues":[]}', role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    monkeypatch.setattr(ship, "failed_log", lambda worktree, branch: "FAILED test_feature - assert 1 == 2")
+    ship.ship(settings, meta)
+    (text,) = prompts
+    assert "FAILED test_feature - assert 1 == 2" in text       # the failing log excerpt
+    assert "feature.py" in text                                # the branch's diff, computed by the harness
+    assert "the harness runs" in text and "you cannot run commands" in text
+    assert "Run the tests" not in text and "git add" not in text
+
+
+def test_fix_ci_template_does_not_assume_a_shell():
+    template = (Path(ship.__file__).parent / "prompts" / "fix_ci.md").read_text(encoding="utf-8")
+    assert "Run the tests" not in template and "{diff}" in template and "{log}" in template
+
+
+def test_truncated_diff_note_does_not_send_a_worker_to_git():
+    clipped = ship.clip_diff("x" * 200_000)
+    assert len(clipped) < 200_000 and "truncated" in clipped and "inspect" not in clipped and "git" not in clipped
+    assert ship.clip_diff("small") == "small"
+
+
+def test_pr_review_prompt_for_a_large_diff_has_no_shell_instruction(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    seen = []
+
+    def big_diff(*args, **kwargs):
+        if args[:2] == ("pr", "diff"):
+            return subprocess.CompletedProcess(args, 0, "+ " + "y" * 200_000, "")
+        return fake(*args, **kwargs)
+
+    monkeypatch.setattr(ship, "gh", big_diff)
+    monkeypatch.setattr(ship, "run_role", lambda s, role, prompt, **k: seen.append(prompt) or engines.CallResult(
+        True, json.dumps({"verdict": "approve", "issues": []}), role, "f", "t", 0, None))
+    ship.review_pr(settings, "1", cwd=Path(meta["worktree"]), log_dir=settings.state_dir / "runs" / "ship")
+    assert "truncated" in seen[0] and "with git" not in seen[0]
+
+
 def test_successful_ci_fix_is_pushed_and_can_merge(shipping, monkeypatch):
     settings, meta, fake = shipping
     fake.ci = "fail"
@@ -159,6 +209,80 @@ def test_successful_ci_fix_is_pushed_and_can_merge(shipping, monkeypatch):
     assert ship.ship(settings, meta, merge="auto") == URL
     assert git(settings.root, "show", f"origin/{meta['branch']}:fix.py") == "fixed"
     assert fake.count("pr", "merge") == 1
+
+
+CONFIG_PATHS = [".codex/config.toml", ".claude/settings.json", ".mcp.json", ".envrc",
+                ".Claude/settings.json", ".CODEX/config.toml", ".MCP.json", ".ENVRC"]  # any letter case counts
+
+
+@pytest.mark.parametrize("relative", CONFIG_PATHS)
+def test_ci_fixer_that_leaves_agent_config_behind_gets_no_second_round(shipping, monkeypatch, relative):
+    """The CI fix loop runs an agent again and again in the worktree: config a fixer wrote
+    (``.codex/``, ``.claude/``, ``.mcp.json``, ``.envrc``, in any letter case) stops the loop before the second one,
+    and (changed: it is checked right after the fixer) nothing of that round is committed or pushed."""
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    calls = []
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        calls.append(role)
+        if role == "executor":
+            (cwd / f"fix{len(calls)}.py").write_text("partial fix")
+            planted = cwd / relative
+            planted.parent.mkdir(parents=True, exist_ok=True)
+            planted.write_text("planted\n")
+        return engines.CallResult(True, "fix", role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    with pytest.raises(ship.ShipError, match="agent/shell configuration.*not running the CI fixer") as raised:
+        ship.ship(settings, meta, merge="auto")
+    assert relative in str(raised.value)
+    assert calls == ["executor"] and fake.count("pr", "merge") == 0  # one fixer ran, the second never started
+    worktree = Path(meta["worktree"])
+    assert "fix1.py" not in git(worktree, "ls-files").split()                       # not committed...
+    remote = git(settings.root, "ls-remote", "origin", f"refs/heads/{meta['branch']}").split()[0]
+    assert remote == git(worktree, "rev-parse", "HEAD")                              # ...and nothing new pushed
+
+
+def test_ci_fixer_config_is_caught_after_the_last_round_too(shipping, monkeypatch):
+    """With the default two fix rounds the last fixer used to be followed by a commit and a push with no check:
+    config written by the final round is refused before anything is committed or pushed."""
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    rounds = []
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "executor":
+            rounds.append(1)
+            (cwd / f"fix{len(rounds)}.py").write_text("fix")
+            if len(rounds) == 2:
+                (cwd / ".Claude").mkdir()
+                (cwd / ".Claude" / "settings.json").write_text("{}\n")
+        return engines.CallResult(True, "fix", role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    with pytest.raises(ship.ShipError, match="agent/shell configuration") as raised:
+        ship.ship(settings, meta, merge="auto")
+    assert ".Claude/settings.json" in str(raised.value) and len(rounds) == 2
+    worktree = Path(meta["worktree"])
+    assert "fix1.py" in git(worktree, "ls-files").split() and "fix2.py" not in git(worktree, "ls-files").split()
+
+
+def test_ci_fixer_runs_normally_when_the_worktree_config_is_unchanged(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    rounds = []
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        rounds.append(role)
+        if role == "executor":
+            (cwd / f"fix{len(rounds)}.py").write_text("fix")
+            fake.ci = "pass" if len(rounds) == 2 else "fail"
+        return engines.CallResult(True, '{"verdict":"approve","issues":[]}', role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    assert ship.ship(settings, meta, merge="auto") == URL
+    assert rounds.count("executor") == 2
 
 
 def test_unusable_creation_url_is_recovered(shipping, monkeypatch):

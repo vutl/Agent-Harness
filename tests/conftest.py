@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_harness import config, gitops
+from agent_harness.core import hostexec
 
 
 def git(cwd, *args):
@@ -20,6 +21,37 @@ def isolated_home(tmp_path, monkeypatch):
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         monkeypatch.delenv(key, raising=False)
     return home
+
+
+@pytest.fixture(autouse=True)
+def host_tests_opt_in(request, monkeypatch):
+    """Stands in for the user-layer ``[projects."<id>".tests] unsandboxed = true`` opt-in. Only ``opt_in`` is
+    patched: ``foreground`` is the real one, so a test command runs only where production would run it (inside
+    ``hostexec.foreground_run()`` with a terminal) and is ``blocked`` everywhere else (serve, orchestrate, threads,
+    MCP jobs). A test that needs the foreground context uses the explicit ``foreground`` fixture below (or enters
+    ``foreground_run()`` itself with ``tty_available`` patched). Tests of the gate itself (the ``host_gate`` marker)
+    use the real rules throughout."""
+    if request.node.get_closest_marker("host_gate") is None:
+        monkeypatch.setattr(hostexec, "opt_in", lambda settings: True)
+        # The opt-in is also bound to one command (``opt_in_command_refusal``); the stand-in covers whatever command a
+        # mechanics test uses. The binding itself is tested in test_host_gate.py with the real rules.
+        monkeypatch.setattr(hostexec, "opt_in_command_refusal", lambda settings, command, *, record=True: "")
+
+
+@pytest.fixture
+def tty(monkeypatch):
+    """A person at the terminal: ``tty_available`` is true (no real terminal is opened)."""
+    monkeypatch.setattr(hostexec, "tty_available", lambda: True)
+
+
+@pytest.fixture
+def foreground(tty):
+    """The calling test runs as a foreground ``ah do`` would (``foreground_run`` on this thread, a terminal present),
+    so the opt-in is honoured and a test command runs. A stand-in for the real thing in tests of mechanics that
+    production runs only in a foreground ``ah do`` (or, for orchestrate, once the S3 sandbox exists); what is
+    blocked elsewhere is asserted in ``test_host_gate.py`` and wherever a test checks ``blocked`` itself."""
+    with hostexec.foreground_run():
+        yield
 
 
 @pytest.fixture

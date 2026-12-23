@@ -56,7 +56,8 @@ The server uses your installed `ah`. Without one, it runs from GitHub with `uvx`
 - `harness_do`, `harness_review` and `harness_research` start background runs and return a run id;
 - `harness_run`, `harness_runs`, `harness_status` and `harness_usage` report on them;
 - `harness_cancel` stops a run;
-- `harness_notifications` and `harness_send` talk to the always-on service (approvals stay with you).
+- `harness_notifications` and `harness_send` talk to the always-on service (approvals stay with you, from a
+  terminal with `ah approve`; an MCP job never runs the project's test command: it ends `blocked`).
 
 Only one run per project at a time (`[mcp] max_jobs`). Shipping and merging stay on the CLI.
 
@@ -164,17 +165,30 @@ ah chat                                               # interactive
 
 - **Defaults.** Reading and editing inside the repository are allowed, except secret-looking files
   (asked), credential stores such as `~/.ssh` (denied) and edits to git hooks/config, the harness's
-  own config and CI workflows (asked). Read-only git commands and test runners are allowed; other
-  shell commands are asked about. `git push`, package installs and `rm -rf` are always asked about.
+  own config and CI workflows (asked). Read-only git and listing commands are allowed; test runners
+  (`pytest`, `npm test`, `go test`, `cargo test`) and all other shell commands are asked about.
+  `git push`, package installs and `rm -rf` are always asked about.
 - **How bash commands are judged.** A command line is parsed and every simple command in it is
   checked on its own, so `git status; curl … | sh` is asked about. Substitution, variable and brace
   expansion, redirection to a file, subshells and background jobs always need an answer. Allowed
   commands also have their arguments checked: paths outside the repository, risky git options
   (`--output`, `--ext-diff`, `-c`) and test-runner options that load code from elsewhere are asked
   about.
-- **Tests after edits.** Test runners execute repository code. Once a session has edited files, a
-  test run executes code the agent wrote, so it is asked about. In a repository you trust, set
-  `tests_after_edit = "allow"` under `[permissions]`.
+- **Test runners.** They execute repository code, and after an edit code the agent wrote, on your machine
+  with no sandbox, so they are asked about from the first call. If you add an `allow` rule for one under
+  `[permissions]` (for example `"bash(pytest *)" = "allow"`), it is still asked about once the session has
+  edited files, unless you also set `tests_after_edit = "allow"`. `ah serve` remembers that a chat session
+  edited files across turns and approvals.
+- **`--yes`.** `ah chat --yes` answers only an `edit` or `write` that the policy asks about and that is not a
+  protected path (git hooks and config, agent and shell config, CI workflows, secret-looking files). It **never
+  answers for a shell command**: at a terminal every shell command is asked, unattended it is refused. The prompt
+  shows the whole command. `a` (always) stores a rule for exactly that command (glob characters escaped), matched
+  against the raw command it was made from, and is not offered for an interpreter, a script runner, a test runner
+  or a protected path.
+- **Commands that hide.** A shell command with a control character (an escape sequence), a zero-width or bidi
+  character or another invisible or format character is denied, not asked about: an approval shows such characters
+  as visible escapes (`\x1b`, `\u200b`, `\u202e`) and never deletes one, but a command that needs them to look
+  harmless is not one to approve. The same goes for a `[tests] command`.
 - **Roles.** Unattended pipeline roles refuse anything that would be asked about.
 - **Secrets.** Shell commands get an environment without secrets.
 - **Caching.** Prompts keep a cache-stable prefix: Anthropic cache breakpoints, and
@@ -294,16 +308,200 @@ Roles: `researcher` (web), `planner` (web), `plan_review`, `executor`, `coder`,
 Agents never stage files themselves. After each round the harness stages the
 changed files path by path and refuses:
 
-- symlinks, protected paths (`.env`, keys, `node_modules`, your extra list) and
-  files over `max_file_mb`;
+- symlinks, protected paths (`.env`, keys, `node_modules`, agent and tool configuration (`.claude`,
+  `.codex`, `.mcp.json`, `.envrc`), your extra list) and files over `max_file_mb`;
 - branches that commit a symlink, a submodule or a protected path (no push, no merge);
 - local merges that would overwrite untracked or **ignored** files in your
   checkout. Git silently deletes an ignored directory when a merged branch adds
   a file at that path; the harness checks for this before merging.
 
 Merging is `manual` by default: the harness opens the PR and stops. Set
-`[git] merge = "auto"` per project to merge after CI passes and the agent review
-has no blocking issues.
+`[git] merge = "auto"` in **your user config** to merge after CI passes and the agent review
+has no blocking issues. A repository's own config cannot set it (it is ignored with a warning).
+
+### Trust model
+
+- **Your user config sets the maximum.** Permissions, sandboxes, tool sets, binaries, accounts, gateways,
+  merge policy and limits come from the package defaults and your `~/.config/agent-harness/config.toml`.
+- **A repository's config can only narrow.** `.agent-harness/config.toml` is an allowlist of project facts
+  (tests, rules, protected paths, linked files, base branch, round counts); everything else is ignored with a
+  warning, and limits and permissions can only get stricter (see "What a repository's config can change").
+- **There is not yet one central execution gate.** Today every place that starts a process is listed in an
+  inventory (`docs/DESIGN.md`, "Host execution entry points", enforced by a test), each with the gate that covers
+  its path: the host-test gate (`core/hostexec.py`) for the repository's test command, the agent's permission
+  policy (`core/shell_policy.py`) for an agent's shell tool, the vendor CLI's own sandbox and flags for Codex and
+  Claude workers, and an OS sandbox only where the Codex CLI applies one. Some rows have gate **none**: `git`,
+  `gh`, `osascript` and `launchctl` run with a fixed argument vector and nothing else in front of them, and the
+  table says so. S3 will put one central execution gate (and a sandbox) in front of all of them.
+- **Workers are not the coordinator.** The Claude Code session you talk to may use your plugins, MCP servers
+  and personal tools. A worker the harness starts inherits none of them and gets only what the harness passes
+  for its task (see "Claude workers" below).
+
+### Host tests need your approval
+
+`[tests] command` comes from the repository, and the harness runs it on your machine with your
+privileges, in a worktree and with secret-looking variables (`*KEY*`, `*TOKEN*`, `DATABASE_URL`, `*_DSN`,
+`*_PASS`, `*_PWD`, `CODEX_HOME`, ...) and `SSH_AUTH_SOCK` (the SSH agent would let it sign with your keys)
+removed from its environment, but **not in a sandbox**. Git identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`) is
+kept. So it only runs when you allow it:
+
+- **Per run (a foreground `ah do`).** Before any model call, `ah do` prints `host tests need approval: ah approve <id>`
+  and waits (`[tests] approval_timeout`, default 1800 s). `ah approve <id>` needs an interactive terminal:
+  it shows the repository, project id, run, base commit and the exact command, and you type
+  `approve <id>`. Scripts, agents, MCP and the web page cannot approve (the page shows the request and says
+  `approve from a terminal: ah approve <id>`; `ah deny <id>` works anywhere). The approval is
+  bound to that run, base commit and command. On denial or timeout the run ends `blocked` with zero model
+  calls. The report says `host tests ran unsandboxed, approved for this run (approval <id>)`.
+- **Always, for a project, in a foreground `ah do` at a terminal (user config only).** `[projects."<absolute path
+  of the checkout>".tests] unsandboxed = true`, optionally with `timeout = <seconds>` for that project's test
+  runs. A repository cannot set the opt-in, and it counts only for the `ah do` you run yourself with a terminal on
+  stdin: not for `ah orchestrate`, goal resume, `ah serve`, threads, background processes or MCP jobs, which
+  ignore it. The opt-in is **bound to one command**: with `command = "..."` next to it in the same user-layer
+  table, only that exact `[tests] command` runs on its strength; without one, the command in use the first time is
+  recorded in your user config directory (`host-tests-optin/`, next to `config.toml`; `ah doctor` shows the path) and a
+  different command asks for the per-run approval instead (pin the command in your user config for a guarantee;
+  delete the record to accept a new one).
+- **MCP jobs never run host tests.** A job started through MCP (`harness_do`) with a project test command ends
+  `blocked` at once: no approval is requested, no model is called. Run `ah do` in your own terminal instead.
+- **Everything else stays blocked.** `ah orchestrate`, goal resume, `ah serve` jobs (CI fixes, shipping),
+  chat turns, threads and background work can never hold an approval, and the opt-in does not apply to them:
+  their test outcome is `blocked`, never `passed` (coding nodes end `env_blocked` with no model call; the
+  supervisor's merge tests and final verification end `blocked` too), with `[tests] baseline = false` as well,
+  until you run a sandbox. In `ah serve` chat sessions, interpreters, script runners and test runners
+  (`python*`, `node`, `uv run`, `npm`/`npx`/`yarn`/`pnpm`, `sh -c`, `go run|test`, `cargo run|test`, `make`, `ruby`,
+  `perl`, `php`, `deno`, `bun`, `pytest`...) are denied, and any other shell command that asks can only be
+  approved from a terminal with `ah approve <id>`: nobody at a terminal vouches for a chat tool call. That denial is
+  **defence in depth, not a guarantee**: it is a list of program names, and no list recognises every program that runs
+  code (a binary the repository ships, `find -exec`, a git alias). What stops those is that every other command still
+  needs your approval at a terminal. So can an
+  edit of a protected path (`.claude`, `.codex`, `.mcp.json`, `.envrc`, `.github/workflows`, `.github/actions`,
+  `CODEOWNERS`, `.husky`, `.pre-commit-config.yaml`, `.vscode/settings.json`, `.agent-harness`, `.git`,
+  secret-looking files; any letter case). An approval shows the tool and the **whole command** (or the path and a
+  preview of the text; `ah approve` shows an `edit` or `write` of a protected path in full), never the model's account
+  of it (that is only an "agent's note (untrusted)", one clipped line before the command), and covers exactly that
+  call, once: the same call id with other arguments asks again, and an approved call that already started is never
+  run a second time, even if the service failed and retried (it is reported to the model as interrupted). Runs of more
+  than two blank lines in a command are collapsed as `⟦N blank lines⟧` (a command is shown as typed: only `⟨…⟩` and
+  `⟦…⟧` are added by `ah`, and a legend line says so). Rows are at most 64 characters of the command, so with their
+  prefix they fit an 80-column terminal (which would otherwise wrap, and hide, a space at its own wrap column); a
+  longer line continues on rows marked `+`, and **a space run never ends a row or starts a `+` row as plain spaces**:
+  it is shown as one `⟦N space(s)⟧` marker, so a wrap cannot turn `rm -rf ~/ project` into what reads as
+  `rm -rf ~/project`. The `Asked because:` line and the agent's note are shown the same way (ASCII as typed, every
+  non-ASCII character, tab and run of 3+ spaces a marker, a newline a visible `\n`) and wrapped on rows that start with
+  `    » ` (`»` is never raw content), so neither can pose as a numbered row of the command. A footer comes right before
+  the question: the tool, the line and character counts and a hash prefix (several rows, none wider than 80 columns),
+  a `  path:` line for an `edit` or `write`, and last `  first line:` (at most 64 characters, shown with the same
+  markers as the command block, hard-wrapped like the note, so a space is never hidden at a row edge; a space at the
+  cut is a marker, and `…(+N chars)` says how much was left out).
+
+**What the confirmation proves.** The terminal check (`ah approve` needs a tty and a typed `approve <id>`)
+is **same-user trust**, not proof that a human approved. A process running as you can always reach the approval
+store, and a tty check cannot tell a person from a program that owns your terminal. The check stops a script, a
+chat tool, the web page or an MCP client from approving by accident. It does not stop an agent that has a shell
+as you: it can edit the approval store (`serve.db`) or your user config directly. The boundary against that is
+the **coordinator's own permission prompts** (the Claude Code or Codex session that holds your shell). Deny rules
+in that session help, but are defence in depth: a deny rule is a pattern, not a sandbox. The real fix is
+running tests in a sandbox (S3). The command shown in the prompt has control characters, ANSI escapes, bidi
+overrides, zero-width characters and line/paragraph separators removed, so it cannot redraw the screen or hide
+part of itself; `ah approve` also prints it on `/dev/tty`, so redirecting its output cannot hide it. The
+summary reminds you that the command **runs code the agents wrote in that worktree**: look at the changes, not
+only the command line.
+
+This is a stop-gap. Worktrees, allowlists and a typed confirmation are not a sandbox.
+Codex workers are also no longer given write access to the repository's common `.git` directory
+(`--add-dir`), which let a worker redirect the harness's own git calls; that includes a linked
+worktree's own git directory.
+
+#### Claude workers
+
+Every `claude -p` worker, for every role (OAuth or gateway, lean or not), runs with `--restricted`,
+`--strict-mcp-config` (no `--mcp-config` is ever passed) and `--tools <the built-ins the role may use>`.
+That means no project or local hook (a hook in a worktree's `.claude/settings.json` would run on your machine
+as soon as the worker started), no project `.mcp.json` server, none of your plugins, MCP servers or claude.ai
+connectors, and writes outside the working directory or into `.git` are refused. Managed (organisation)
+plugins still load; they are outside the harness's control.
+
+**A Claude worker gets no shell at all (until the sandbox, S3):** not `Bash`, not even `Bash(git log:*)`.
+`--restricted` confines only the file tools, and `git log --format=... --output=<path outside the worktree>` was
+confirmed to write that file. `--tools` and `--allowedTools` are an **allowlist**: only `Read`, `Glob`, `Grep`,
+`Edit`, `MultiEdit` and `Write` (and `WebSearch`, `WebFetch` for a role with `web = true`) can appear, whatever a tool
+set or your config says. `Bash` and every other entry (`PowerShell`, `Monitor`, `Task`, `Skill`, `mcp__*`...) is
+dropped with a warning in the call's log and on stderr; a worker reads and edits files. The harness runs git, the tests and every other command itself: a reviewer gets the branch diff in its
+prompt (computed with `git diff --no-ext-diff --no-textconv`). A diff over 200,000 characters is written whole to a file in
+the run's log directory; the prompt carries the stat and a truncated diff and names the path (a Claude reviewer
+gets the directory with `--add-dir`, read-only; a Codex reviewer reads it in its read-only sandbox).
+
+Codex workers run with `-c notify=[]`, and with every MCP server a `.codex/config.toml` declares (the main checkout's
+and the worktree's) disabled unless the role lists it. Before each agent call in a worktree the harness checks that
+`.codex/`, `.claude/`, `.mcp.json` and `.envrc` did not appear or change since the run started; if they did, the run
+ends `blocked` and no further agent runs. A repository cannot `[worktree] link` those paths or `.github` and
+`.vscode`. The same check runs after the last CI-fix round of `ah ship` and `ah serve`'s CI fix, before anything is
+committed or pushed, and names are compared without regard to case (`.Claude`, `.ENVRC`, `.MCP.json`).
+With `[codex] ignore_user_config = false` (your own user layer) Codex loads your Codex configuration, so a project
+`.codex/` is not tolerated at all: the run ends `blocked` before a Codex worker starts when one exists in the main
+checkout or the worktree. The default (`true`) keeps your Codex config out and the `.codex/` MCP servers disabled.
+
+A branch or remote name that comes from config (`[git] base`, `remote`, `ah review --base`) must not start with `-`:
+git would read it as an option (`--output=x` writes a file), so it is refused with an error. Numbers in config
+(limits and timeouts) must be finite: a repository's `nan` or `inf` is ignored with a warning, and one in your own
+config is an error.
+
+**What is still open.** This is a hotfix, not a sandbox. Not closed:
+
+- **B2.** A worker that rewrites a worktree's `.git` pointer file can aim the harness's own `git add` at a crafted git
+  directory whose `filter.*` config runs on your machine. The guards narrow it; they do not close it.
+- **Same-user processes.** A program running as you (an agent with a shell, a pty it drives) can edit the approval
+  store (`serve.db`) or your user config. The typed confirmation is same-user trust, not proof that a person approved.
+- **Approved tests are unsandboxed** until S3: a test command you approve runs with your privileges, and it runs code
+  the agents wrote.
+- **Merged code is run by your own tooling.** A `Makefile`, `conftest.py`, package script or hook you merge runs the
+  next time you or your tools use the checkout.
+- **Name lists** (interpreter and runner denial, the `ah chat --yes` carve-outs) are defence in depth.
+- **The plugin's `uvx` fallback** is pinned to the commit of `v0.4.0` (a full SHA), which predates this hotfix;
+  `AH_REF` in `scripts/mcp.sh` must be bumped to the first release that contains it. Install `ah` with `uv tool install` from a checkout until then.
+
+**Python launch environment.** The MCP job runner, MCP jobs and `ah serve`'s LaunchAgent start
+`python -P -E -m agent_harness...`. `-P` keeps the current directory (the repository) off `sys.path`, so a repository
+with its own `agent_harness/` package at its root cannot be imported in place of the harness. `-E` makes Python
+ignore `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`, `PYTHONUSERBASE` and the other `PYTHON*` variables of the
+environment; it keeps the user site, so `pip install --user` installs still work. The plugin launcher
+(`scripts/mcp.sh`) exports `PYTHONSAFEPATH=1`, unsets every `PYTHON*` variable, prefers `~/.local/bin/ah` (the `uv
+tool install` location) over the first `ah` on `PATH`, and pins its `uvx` fallback to a full commit SHA (`AH_REF` at
+the top of the script), run with `--no-config --isolated` and no `UV_*` variables. What this does **not** cover: code in the installed environment itself (site-packages, `.pth` files,
+`sitecustomize`, the `ah` script), other variables that make programs load code (`LD_PRELOAD`, `BASH_ENV`...), and
+anything that already runs as you and can write your files. It is same-user environment hygiene, not a sandbox.
+
+`AH_LIVE_CLAUDE=1 pytest -m live_claude` checks
+this against the real binary. `docs/DESIGN.md` ("Host execution entry points") lists every place the
+harness starts a process and what gates it, including what stays open.
+
+### What a repository's config can change
+
+A repository's `.agent-harness/config.toml` is code someone else wrote. It is an **allowlist**: it may set
+only the keys below, and may never widen what agents or the harness may do. Every other table and key is
+dropped with a warning (`ah do` and `ah doctor` print them): configure it in your user config.
+
+| Repository layer | Rule |
+|---|---|
+| `[project] name, rules, notes` | accepted (`rules` entries must stay inside the repository) |
+| `[tests] command, baseline` | accepted |
+| `[tests] timeout`; `[safety] max_file_mb`; `[git] fix_ci_rounds`; `[pipeline] max_rounds, plan_rounds`; `roles.<name>.max_turns` | only lower than your value (a role without `max_turns` is capped at 60) |
+| `[git] base` | accepted |
+| `[pipeline] research` | can only turn it off |
+| `[worktree] link` | safe entries only: not secret files (`.env`, `*.pem`, ...), not `.agent-harness`, `.git`, `.claude`, `.codex`, `.github`, `.envrc`, `.vscode` or `.mcp.json`, not absolute or `..` paths; your own links are kept |
+| `[safety] protect, protect_extra` | can only add: built-in (including all of `.agent-harness`, `.claude`, `.codex`, `.mcp.json`, `.envrc`; matched without regard to case) and user entries are kept |
+| `[projects."<id>".tests] command, baseline`; `timeout` only lower | accepted (inert: it is not the command your opt-in is bound to); `unsandboxed`, `network` ignored |
+| `[git] merge, remote, branch_prefix`; `[prices]`; `[mcp]`; `[memory]`; `[permissions]`, `[binaries]`, `[serve]`, `[accounts]`, `[gateways]`, `[providers]`, `[budgets]`, `[claude]`, `[codex]`; `[chat]` (all keys: provider and model would route session content elsewhere); `[tests] approval_timeout, approval_poll`; `[supervisor]`; `[models]` other than `allowed`; any other table or key | ignored |
+| `[claude_tool_sets]` | only removing entries from your sets; new sets and added entries are dropped |
+| `roles.<existing>`: `effort` | accepted when it is `minimal`, `low`, `medium`, `high`, `xhigh` or `max` (it goes into a command line); anything else is ignored. An unknown value in your own config is an error |
+| `roles.<existing>`: `model` | accepted only when it is on your `[models] allowed` list (and the repository's own narrower `allowed`, if any); otherwise ignored with a warning |
+| `roles.<existing>`: `sandbox`, `tools`, `web`, `mcp`, `tool_set`, `permission_mode`, `permissions` | only stricter than your role (`permission_mode`: your value or `plan`; `mcp`: a subset; `permissions`: stricter values or new `deny` rules) |
+| `roles.<existing>`: `engine`, `gateway`, `provider`, `fallback`, anything else | ignored |
+| `roles.<new>` | only `engine = "codex"` or `"claude"`, forced to `read-only` / `plan` / `read`; `model` (from your `[models] allowed` list, else the role is dropped), `effort` (known values), `max_turns` (at most 60) |
+
+Migration: if a project relied on one of these, move the setting to your user config. A project that needs
+MCP servers for a role must configure them in the user layer. A test suite that needs longer than the
+default `[tests] timeout` needs it raised in your user config.
 
 ## Token cost
 
@@ -351,8 +549,11 @@ repository list narrows it by intersection. An empty intersection blocks all mod
 The user config owns `[supervisor]`, including `approve_plan = "always"`,
 `interactive_reserve = 0.3`, `[supervisor.fallback] read = "route", code = "route"`
 (or `"park"` to opt in to parking), and future goal caps.
-It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`.
-These supervisor and test sandbox policies are stored for later slices.
+It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`, where `<id>`
+is the absolute path of the main checkout (`ah doctor` prints it). `unsandboxed = true` is the opt-in
+that lets a foreground `ah do` run the project's test command on this machine without asking (see
+Safety); a `command = "..."` in the same user-layer table binds that opt-in to exactly that command. The supervisor
+and `network` policies are stored for later slices.
 
 ## Development
 

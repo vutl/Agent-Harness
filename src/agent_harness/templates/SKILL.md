@@ -34,6 +34,15 @@ once. `harness_run` checks a run (poll every few minutes, not seconds). `harness
 `harness_status`, `harness_usage` and `harness_cancel` are also available. Only one run per project
 runs at a time. Shipping and merging stay on the CLI, after the user agrees.
 
+When the project has a test command, a foreground `ah do` first asks the user to approve running it on
+their machine (`host tests need approval: ah approve <id>`). You cannot approve it: tell the user to run
+`ah approve <id>` in a terminal. A run started through MCP (`harness_do`) never runs the project's test
+command: it ends `blocked` at once, with no model call and no approval request, so for a project with a test
+command ask the user to run `ah do` in their own terminal. The terminal check is same-user trust, not proof
+that a human approved: never try to approve anything yourself, by the store, the config or a shell. The
+boundary is your own permission prompts. `ah orchestrate` and `ah serve` never hold an approval: their tests
+end `blocked`, and a chat session of `ah serve` cannot run interpreters, script runners or test runners.
+
 Run artifacts: `.agent-harness/state/runs/<run>/` (task, research, plan, plan
 reviews, execute notes, test logs, reviews, report.md). The branch lives in
 `.agent-harness/state/wt/<run>`.
@@ -53,9 +62,9 @@ you already know matter, how to test.
 
 ## Rules
 
-- Read the run's report, plan and diff (`git -C <worktree> diff <base>...HEAD`)
+- Read the run's report, plan and diff (`git -C <worktree> diff --no-ext-diff --no-textconv <base>...HEAD`)
   before shipping or merging. Nothing merges itself unless the project's
-  `[git] merge = "auto"` says so.
+  `[git] merge = "auto"` in the user's own config says so (a repository's config cannot set it).
 - Ask the user before `ah ship` or `ah merge` unless they already told you to
   ship this work.
 - Never `git add -A` / `git add .` in a harness worktree; the harness stages

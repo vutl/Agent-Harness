@@ -88,7 +88,7 @@ class Supervisor:
         if approve is None or not hmac.compare_digest(str(approve), validated.graph_hash):
             raise ApprovalRefused(validated.graph_hash)
         root = gitops._root(settings)
-        base_branch = settings.section("git").get("base", "main")
+        base_branch = gitops.configured_base(settings)
         base_sha = gitops.git("rev-parse", "--verify", "--end-of-options", f"refs/heads/{base_branch}^{{commit}}",
                               cwd=root)
         goal = g.new_goal_id(self.clock())

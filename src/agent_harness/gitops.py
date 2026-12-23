@@ -44,12 +44,16 @@ class GitFingerprintError(GitError):
     pass
 
 
-def git_process(*args: str, cwd: Path, check: bool = False) -> subprocess.CompletedProcess[str]:
+def git_process(*args: str, cwd: Path, check: bool = False,
+                errors: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run git. ``errors="replace"`` decodes the output as UTF-8 with replacement characters, for text that only
+    goes into a prompt (a non-UTF-8 file in a diff must not crash a run); path lists keep the strict default."""
     # GIT_NO_REPLACE_OBJECTS: a ``refs/replace`` ref (it travels with the object store) must not let a checked
     # commit look different from the one that a merge or a push really brings in.
+    decoding: dict[str, Any] = {"encoding": "utf-8", "errors": errors} if errors else {"text": True}
     return subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *args],
-        cwd=cwd, capture_output=True, text=True, check=check,
+        cwd=cwd, capture_output=True, check=check, **decoding,
         env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"},
     )
 
@@ -59,6 +63,26 @@ def git(*args: str, cwd: Path, check: bool = True) -> str:
     if check and completed.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {completed.stderr.strip() or completed.stdout.strip()}")
     return completed.stdout if "-z" in args else completed.stdout.strip()
+
+
+def check_ref(ref: str, what: str = "ref") -> str:
+    """``ref`` unchanged when it can safely be a git argument; otherwise a ``GitError``.
+
+    A name that starts with ``-`` would be read by git as an option (``--output=x`` writes a file,
+    ``--upload-pack=...`` runs a program), so it is refused wherever a ref or remote name comes from a config file."""
+    if not isinstance(ref, str) or not ref.strip() or ref.startswith("-") or any(c in ref for c in "\0\n\r"):
+        raise GitError(f"refusing {what} {ref!r}: it must be a name that does not start with '-'")
+    return ref
+
+
+def configured_base(settings: Settings) -> str:
+    """The ``[git] base`` branch name, checked with ``check_ref``."""
+    return check_ref(str(settings.section("git").get("base", "main")), "[git] base")
+
+
+def configured_remote(settings: Settings) -> str:
+    """The ``[git] remote`` name, checked with ``check_ref``."""
+    return check_ref(str(settings.section("git").get("remote", "origin")), "[git] remote")
 
 
 def normalise_entries(entries: Any) -> list[str]:
@@ -77,14 +101,16 @@ def link_entries(settings: Settings) -> list[str]:
 
 
 def is_protected(path: str, patterns: list[str]) -> bool:
-    """True when ``path`` or any of its parent directories matches a pattern."""
-    path = path.strip("/")
+    """True when ``path`` or any of its parent directories matches a pattern. Case is ignored on every platform
+    (macOS and Windows file systems ignore it, and a case-sensitive one still must not let ``.Claude/`` or
+    ``.ENVRC`` through a pattern written ``.claude`` or ``.envrc``)."""
+    path = path.strip("/").casefold()
     parts = path.split("/")
     candidates = ["/".join(parts[: index + 1]) for index in range(len(parts))]
     for pattern in patterns:
-        pattern = pattern.strip("/")
+        pattern = pattern.strip("/").casefold()
         for candidate in candidates:
-            if fnmatch.fnmatch(candidate, pattern) or fnmatch.fnmatch(candidate.rsplit("/", 1)[-1], pattern):
+            if fnmatch.fnmatchcase(candidate, pattern) or fnmatch.fnmatchcase(candidate.rsplit("/", 1)[-1], pattern):
                 return True
     return False
 
@@ -226,7 +252,7 @@ def unsaved_work(settings: Settings, worktree: Path, branch: str | None = None) 
         preview = ", ".join(paths[:3]) + (", …" if len(paths) > 3 else "")
         reasons.append(f"{len(paths)} uncommitted change{'s' if len(paths) != 1 else ''} ({preview})")
 
-    base = settings.section("git").get("base", "main")
+    base = configured_base(settings)
     base_ref = f"refs/heads/{base}"
     branch_refs = [f"refs/heads/{branch}"] if branch else []
     refs = git("for-each-ref", "--format=%(refname)", base_ref, *branch_refs, cwd=worktree).splitlines()
@@ -375,6 +401,8 @@ class DiffEntry:
 
 
 def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
+    for ref in (base, head):
+        check_ref(ref, "diff ref")
     raw = git_process("diff", "--raw", "-z", "--no-renames", IGNORE_SUBMODULES, f"{base}..{head}", cwd=cwd,
                        check=True).stdout
     fields = raw.split("\0")
@@ -386,6 +414,68 @@ def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
         old_mode, new_mode, _old, _new, status = meta[1:].split()
         entries.append(DiffEntry(status=status, path=path, old_mode=old_mode, new_mode=new_mode))
     return entries
+
+
+def diff_text(cwd: Path, base: str, head: str = "HEAD", *, stat: bool = False, three_dot: bool = False) -> str:
+    """The text of ``git diff base..head`` (or ``--stat``), for a reviewer's prompt.
+
+    Computed by the harness with the hardened ``git_process``: ``--no-ext-diff`` and ``--no-textconv`` so a
+    repository's ``diff.*`` / ``textconv`` drivers (programs the repository names) never run, no colour, and
+    ``IGNORE_SUBMODULES`` so a gitlink cannot hide. A Claude reviewer has no shell (``engines.claude_base_tools``),
+    so it cannot run git itself."""
+    for ref in (base, head):
+        check_ref(ref, "diff ref")
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", IGNORE_SUBMODULES]
+    if stat:
+        args.append("--stat")
+    spec = f"{base}{'...' if three_dot else '..'}{head}"
+    done = git_process(*args, spec, cwd=cwd, errors="replace")
+    if done.returncode != 0:
+        raise GitError(f"git diff {spec}: {done.stderr.strip() or done.stdout.strip()}")
+    return done.stdout
+
+
+# Paths that change what a worker or the shell runs when it starts in a directory: a worker's own settings, hooks and
+# MCP servers (``.claude``, ``.codex``, ``.mcp.json``) and a direnv file (``.envrc``).
+AGENT_CONFIG_PATHS = (".claude", ".codex", ".mcp.json", ".envrc")
+
+
+def agent_config_fingerprint(cwd: Path) -> dict[str, str]:
+    """``path -> digest`` of every file under the agent-config paths of ``cwd`` (symlinks are not followed: a link is
+    recorded by its target). Names match in any case (``.Claude``, ``.ENVRC``, ``.MCP.json``: a case-insensitive file
+    system reads them as the real ones). An absent path has no entry, so a path that appears shows up as a
+    difference."""
+    found: dict[str, str] = {}
+    wanted = {name.casefold() for name in AGENT_CONFIG_PATHS}
+    try:
+        names = sorted(os.listdir(cwd))
+    except OSError:
+        names = []
+    for name in names:
+        if name.casefold() not in wanted:
+            continue
+        top = Path(cwd) / name
+        stack = [top]
+        while stack:
+            path = stack.pop()
+            relative = path.relative_to(cwd).as_posix()
+            try:
+                if path.is_symlink():
+                    found[relative] = "link:" + os.readlink(path)
+                elif path.is_dir():
+                    found[relative + "/"] = "dir"
+                    stack.extend(sorted(path.iterdir()))
+                else:
+                    found[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError as error:
+                found[relative] = f"unreadable:{error.errno}"
+    return found
+
+
+def agent_config_changes(cwd: Path, before: dict[str, str]) -> list[str]:
+    """Paths under the agent-config paths that appeared, changed or vanished since ``before``."""
+    now = agent_config_fingerprint(cwd)
+    return sorted(path for path in now.keys() | before.keys() if now.get(path) != before.get(path))
 
 
 def unsafe_changes(settings: Settings, cwd: Path, base: str, head: str = "HEAD") -> list[str]:
@@ -572,13 +662,14 @@ def local_paths_at_risk(settings: Settings, branch: str, base: str) -> list[str]
 def merge_locally(settings: Settings, branch: str, base_branch: str | None = None) -> str:
     """Guarded ``git merge --no-ff`` of ``branch`` into the base branch of the main checkout."""
     root = _root(settings)
-    base_branch = base_branch or settings.section("git").get("base", "main")
+    target = check_ref(base_branch, "base branch") if base_branch else configured_base(settings)
+    check_ref(branch, "branch")
     current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
-    if current != base_branch:
-        raise GitError(f"main checkout is on {current!r}, not {base_branch!r}")
+    if current != target:
+        raise GitError(f"main checkout is on {current!r}, not {target!r}")
     if git("status", "--porcelain", "--untracked-files=no", cwd=root):
         raise GitError("main checkout has uncommitted changes to tracked files")
-    merge_base = git("merge-base", base_branch, branch, cwd=root)
+    merge_base = git("merge-base", "--end-of-options", target, branch, cwd=root)
     problems = unsafe_changes(settings, root, merge_base, branch)
     risky = local_paths_at_risk(settings, branch, merge_base)
     if risky:
@@ -630,6 +721,7 @@ def _fingerprint_entry(parent: int, path: Path, record: Callable[..., None], exp
 
 def git_fingerprint(cwd: Path, base: str) -> str:
     """Fingerprint the common Git config, hooks, and exact local base tip."""
+    check_ref(base, "[git] base")
     digest = hashlib.sha256()
 
     def record(*fields: bytes) -> None:
