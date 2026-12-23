@@ -40,6 +40,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +65,8 @@ SUBMODULES_SKIP = "--ignore-submodules=all"
 _SUBMODULE_CONFIG = ("-c", "diff.ignoreSubmodules=all", "-c", "submodule.recurse=false",
                      "-c", "status.submoduleSummary=false", "-c", "push.recurseSubmodules=no",
                      "-c", "fetch.recurseSubmodules=no")
+_LISTING_SECONDS = 10
+_LISTING_BYTES = 64 * 1024 * 1024
 NESTED_REASON = "nested repository or submodule"
 # ``<PROJECT_DIR>/state/wt`` (``config.PROJECT_DIR``): where ``Settings.state_dir`` puts the worktrees of a checkout.
 _WORKTREE_DIRS = (".agent-harness", "state", "wt")
@@ -377,6 +380,12 @@ def _checked_pin(cwd: Path) -> WorktreePin | None:
     return None
 
 
+def _git_call(args: tuple[str, ...], cwd: Path) -> tuple[list[str], dict[str, str]]:
+    pin = _checked_pin(cwd)
+    return (["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *_SUBMODULE_CONFIG, *args],
+            _environment(cwd, pin))
+
+
 def git_process(*args: str, cwd: Path, check: bool = False,
                 errors: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run git. ``errors="replace"`` decodes the output as UTF-8 with replacement characters, for text that only
@@ -385,12 +394,29 @@ def git_process(*args: str, cwd: Path, check: bool = False,
     In a harness worktree the call is pinned to the git directory git registered for it and refused with
     ``GitTamperError`` when the worktree's ``.git`` is no longer the pointer git wrote (see the module docstring).
     Every other call is a main-checkout call: user configuration applies, discovery stops at the checkout."""
-    pin = _checked_pin(cwd)
+    argv, env = _git_call(args, cwd)
     decoding: dict[str, Any] = {"encoding": "utf-8", "errors": errors} if errors else {"text": True}
-    return subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *_SUBMODULE_CONFIG, *args],
-        cwd=cwd, capture_output=True, check=check, **decoding, env=_environment(cwd, pin),
-    )
+    return subprocess.run(argv, cwd=cwd, capture_output=True, check=check, **decoding, env=env)
+
+
+def bounded_listing(*args: str, cwd: Path) -> str:
+    """The output of a ``-z`` listing, limited in time and size. Unlike text mode it keeps a carriage return in a
+    file name, so every path names the file git means."""
+    argv, env = _git_call(args, cwd)
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        timer = threading.Timer(_LISTING_SECONDS, process.kill)
+        timer.start()
+        try:
+            data = process.stdout.read(_LISTING_BYTES + 1)
+            if len(data) > _LISTING_BYTES:
+                process.kill()
+            code = process.wait()
+        finally:
+            timer.cancel()
+    if code != 0 or len(data) > _LISTING_BYTES:
+        raise GitError(f"git {args[0]} failed or exceeded its limit of {_LISTING_SECONDS} s and {_LISTING_BYTES} bytes")
+    return os.fsdecode(data)
 
 
 def git(*args: str, cwd: Path, check: bool = True) -> str:
@@ -681,7 +707,7 @@ def _unborn_head(cwd: Path) -> bool:
     return git_process("symbolic-ref", "-q", "HEAD", cwd=cwd).returncode == 0
 
 
-def gitlink_paths(cwd: Path) -> set[str]:
+def gitlink_paths(cwd: Path, *, read: Callable[..., str] | None = None) -> set[str]:
     """Paths that are a gitlink (mode 160000) in the index or in HEAD, exactly as git lists them.
 
     It can only list git's own data and says nothing about the paths: a tree entry may be named ``..`` (``git mktree``
@@ -690,9 +716,10 @@ def gitlink_paths(cwd: Path) -> set[str]:
     other failure (a HEAD that cannot be resolved and is not an unborn branch, a failing ``ls-tree``) raises
     ``GitError``."""
     found: set[str] = set()
-    listings = [git("ls-files", "-s", "-z", cwd=cwd)]
+    read = read or git
+    listings = [read("ls-files", "-s", "-z", cwd=cwd)]
     if not _unborn_head(cwd):
-        listings.append(git("ls-tree", "-r", "-z", "HEAD", cwd=cwd))
+        listings.append(read("ls-tree", "-r", "-z", "HEAD", cwd=cwd))
     for listing in listings:
         for entry in listing.split("\0"):
             meta, _, path = entry.partition("\t")
@@ -709,14 +736,14 @@ def _unsafe_gitlink_path(path: str) -> bool:
     return any(part in ("", ".", "..") or part.lower() == ".git" for part in path.split("/"))
 
 
-def populated_gitlinks(cwd: Path) -> list[str]:
+def populated_gitlinks(cwd: Path, *, read: Callable[..., str] | None = None) -> list[str]:
     """Gitlink paths (index or HEAD) whose work-tree directory has a ``.git`` (a file, a directory or a symlink).
 
     In that state git starts a child ``git status`` inside the directory. ``git worktree add`` never populates a
     submodule, so in a harness worktree it is something a worker did. ``cwd`` is the root of the work tree.
     A path that is unsafe (``_unsafe_gitlink_path``) is always reported and the file system is not touched for it:
     it fails closed, the run is blocked."""
-    return sorted(link for link in gitlink_paths(cwd)
+    return sorted(link for link in gitlink_paths(cwd, read=read)
                   if _unsafe_gitlink_path(link) or os.path.lexists(cwd / link / ".git"))
 
 

@@ -8,7 +8,7 @@ import re
 import sys
 import time
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -79,6 +79,8 @@ class ExecResult:
     backend: str = ""
     policy_hash: str = ""
     quarantined: bool = False
+    # This run reserved its write scope. A quarantined result without it reports an earlier run's quarantine.
+    admitted: bool = False
 
 
 class Cancellation(Protocol):
@@ -88,7 +90,8 @@ class Cancellation(Protocol):
 class Backend(Protocol):
     def available(self) -> bool: ...
 
-    def run(self, request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResult: ...
+    def run(self, request: ExecRequest, *, cancel: Cancellation | None = None,
+            verify: Callable[[], None] | None = None) -> ExecResult: ...
 
 
 def path_text(path: Path | str) -> str:
@@ -213,7 +216,10 @@ def _backend() -> Backend | None:
     return None
 
 
-def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResult:
+def run(request: ExecRequest, *, cancel: Cancellation | None = None,
+        verify: Callable[[], None] | None = None) -> ExecResult:
+    """Run once. ``verify`` is called when no other run can hold the write scope any more, before anything starts;
+    a ValueError or OSError from it blocks the run."""
     start = time.monotonic()
     try:
         backend = _backend()
@@ -227,4 +233,4 @@ def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResu
         except (OSError, TypeError, ValueError, OverflowError) as exc:
             reason = str(exc)
         return ExecResult("blocked", reason=reason, policy_hash=digest, duration=time.monotonic() - start)
-    return backend.run(request, cancel=cancel)
+    return backend.run(request, cancel=cancel, verify=verify)

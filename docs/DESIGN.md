@@ -391,7 +391,8 @@ them. The environment passes through the launcher's argument vector, which other
 never hold a secret.
 
 The core records the run and scans each write root for hard links to entries outside it, including linked special
-files. The caller trusts read roots, which can contain hard links. Deny rules match by path, so another name for a
+files. A caller can pass a check that runs once the run has reserved its write scope, when no other run can change
+it. The caller trusts read roots, which can contain hard links. Deny rules match by path, so another name for a
 denied file inside a read root stays readable. Write roots cannot overlap the invoked or resolved harness interpreter,
 its Python prefix or runtime, the harness package, or a symlink on the way to them. The launcher uses the interpreter
 resolved at import, with `-I -S`, an empty environment, two control pipes and a capture pipe. It applies resource
@@ -433,7 +434,15 @@ policy grants no additional paths for git object alternates. Committed secrets a
 readable. Tool installations get layout-based read grants from the harness PATH, with the Apple developer bin
 after the user's tools. A tool symlink that lies outside every granted directory is recreated in scratch,
 because the core grants only resolved paths. Credential paths and extra deny roots override read grants. A
-relative deny path that also exists in the writable worktree blocks the run.
+relative deny path that also exists in the writable worktree blocks the run. Credential paths include the locations
+that the harness's Codex accounts and the usual variables (`CODEX_HOME`, `GH_CONFIG_DIR`, `KUBECONFIG` and others) name.
+The checks of the worktree run twice: before the policy is built and again after admission. A PATH that offers the host
+a git from a relative directory or from the harness state blocks the run.
+
+A tool installation or bundle is granted as a whole: another checkout inside it is readable. Files a run leaves in the
+worktree stay there, ignored ones included. A bytecode file it planted under `__pycache__` does not affect sandboxed
+runs, but a person who runs Python in that worktree outside the sandbox executes it. The worker could have written the
+same file before the test.
 
 Whatever is not granted in the main checkout, or in the home directory when that contains the checkout, looks absent.
 pytest, for one, stops with an error when it may not read a `pyproject.toml` above the worktree. A test that needs an

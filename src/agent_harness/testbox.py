@@ -6,7 +6,7 @@ import shlex
 import stat
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -23,6 +23,10 @@ _BROAD_ROOTS = tuple(map(Path, (
 )))
 _CREDENTIALS = (".ssh", ".aws", ".gnupg", ".config/gh", ".codex", ".claude", ".netrc", ".npmrc", ".pypirc",
                 ".docker", ".kube", "Library")
+# Where these tools keep credentials when the user moved them. KUBECONFIG is a list.
+_CREDENTIAL_ENV = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "GNUPGHOME", "DOCKER_CONFIG", "KUBECONFIG",
+                   "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "NETRC", "NPM_CONFIG_USERCONFIG",
+                   "npm_config_userconfig")
 _COMMON_READS = ("HEAD", "config", "packed-refs", "shallow", "info/exclude", "objects", "refs")
 _DEPENDENCY_LINKS = ("node_modules", ".venv", "venv")
 _WALK_ENTRIES = 200_000
@@ -42,6 +46,7 @@ class PolicyRefused(ValueError):
 class Prepared:
     request: sandbox.ExecRequest
     scratch: Path
+    verify: Callable[[], None]  # repeats the worktree checks once no other run can change the worktree
 
 
 def _same(left: Path, right: Path) -> bool:
@@ -54,7 +59,7 @@ class _Scope:
     checkout: Path
     unavailable: tuple[Path, ...]
 
-    def tool(self, path: Path) -> Path:
+    def narrow(self, path: Path) -> Path:
         root = sandbox.real_path(path)
         if any(_same(root, broad) for broad in _BROAD_ROOTS) or sandbox.within(self.home, root):
             raise PolicyRefused(f"{path} resolves to {root}, which is too broad; select the installation or binary")
@@ -62,6 +67,10 @@ class _Scope:
             sandbox.within(root, _HOMEBREW / name) for name in _BREW_READS
         ):
             raise PolicyRefused(f"{path} resolves to {root}, outside the supported Homebrew tool paths")
+        return root
+
+    def tool(self, path: Path) -> Path:
+        root = self.narrow(path)
         for protected in (self.checkout, *self.unavailable):
             if sandbox.overlaps(root, protected):
                 raise PolicyRefused(f"{path} resolves to {root}, which overlaps protected path {protected}")
@@ -83,12 +92,43 @@ def _in_checkout(path: Path) -> bool:
     return any(not _same(parent, _HOMEBREW) and os.path.lexists(parent / ".git") for parent in (path, *path.parents))
 
 
-def _credential_roots(home: Path) -> tuple[Path, ...]:
+def _credential_roots(home: Path, accounts: object = None) -> tuple[Path, ...]:
     paths = [home / name for name in _CREDENTIALS]
+    moved = [value for name in _CREDENTIAL_ENV if (value := os.environ.get(name))]
+    if config_home := os.environ.get("XDG_CONFIG_HOME"):
+        moved.append(os.path.join(config_home, "gh"))
+    if isinstance(accounts, list):
+        moved.extend(account["codex_home"] for account in accounts
+                     if isinstance(account, dict) and isinstance(account.get("codex_home"), str))
+    for value in moved:
+        for entry in filter(None, value.split(os.pathsep)):
+            path = Path(os.path.abspath(os.path.expanduser(entry)))
+            if path.is_dir() or path.is_file() or not path.exists():  # not /dev/null, which every program needs
+                paths.append(path)
     if home.is_dir():
         paths.extend(sorted(path for path in home.iterdir() if path.name.casefold().startswith((".codex", ".claude"))))
     paths.append(Path(os.path.abspath(user_dir())))
     return tuple(dict.fromkeys(sandbox.real_path(path, missing=True) for path in paths))
+
+
+def _check_host_git(untrusted: tuple[Path, ...]) -> None:
+    """The host runs git, with the worktree as its cwd, before the sandbox starts: a worker must not supply it."""
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        program = directory / "git"
+        if not entry or not directory.is_absolute() or any(
+            sandbox.within(sandbox.real_path(path, missing=True), root)
+            for path in (directory, program) for root in untrusted
+        ):
+            raise PolicyRefused(f"PATH has {entry!r} before git, which a worker can write to; remove it from PATH")
+        if program.is_file() and os.access(program, os.X_OK):
+            return
+
+
+def _check_relative_denies(options: dict, tree: Path) -> None:
+    for entry in options.get("deny_roots", []):
+        if not Path(entry).is_absolute() and os.path.lexists(tree / entry):
+            raise PolicyRefused(f"deny root {tree / entry} exists in the worktree; remove it before running tests")
 
 
 def _denies(options: dict, checkout: Path, tree: Path, credentials: tuple[Path, ...],
@@ -101,8 +141,6 @@ def _denies(options: dict, checkout: Path, tree: Path, credentials: tuple[Path, 
         if not path.is_absolute():
             if ".." in path.parts:
                 raise PolicyRefused(f"deny root {entry!r} must be relative to the main checkout or absolute")
-            if os.path.lexists(tree / path):
-                raise PolicyRefused(f"deny root {tree / path} exists in the worktree; remove it before running tests")
             path = checkout / path
         if sandbox.within(Path(os.path.normpath(path)), tree):
             raise PolicyRefused(f"deny root {path} is inside the worktree; move the protected path")
@@ -147,6 +185,10 @@ def _dependency(options: dict, scope: _Scope) -> tuple[Path | None, bool, Path |
     bundle = sandbox.real_path(supplied)
     if not bundle.is_dir() or sandbox.within(scope.home, bundle) or sandbox.within(scope.checkout, bundle):
         raise PolicyRefused(f"dependency_dir {bundle} must be a directory that does not contain the home or checkout")
+    try:
+        scope.narrow(bundle)
+    except PolicyRefused as exc:
+        raise PolicyRefused(f"dependency_dir: {exc}") from None
     if gitops.harness_checkout(supplied) is not None or any(
         sandbox.overlaps(bundle, path) or sandbox.overlaps(Path(os.path.normpath(supplied)), path)
         for path in scope.unavailable
@@ -213,12 +255,14 @@ def _scan_dependencies(tree: Path, bundle: Path | None) -> None:
                     finally:
                         os.close(child_fd)
                     continue
-                if entry.is_symlink() and entry.name.casefold() in _DEPENDENCY_LINKS:
+                if entry.is_symlink() and (dependency is not None or entry.name.casefold() in _DEPENDENCY_LINKS):
+                    # Inside a dependency directory a link may also stay in it: everything there must be tracked.
+                    allowed = [root for root in (bundle, dependency) if root is not None]
                     try:
                         target = sandbox.real_path(child)
                     except (OSError, ValueError) as exc:
                         raise PolicyRefused(f"{child} must link into dependency_dir; remove or relink it") from exc
-                    if bundle is None or not sandbox.within(target, bundle):
+                    if not any(sandbox.within(target, root) for root in allowed):
                         raise PolicyRefused(f"{child} must link into dependency_dir; remove or relink it")
                 if dependency is not None:
                     candidates.append((child, dependency))
@@ -230,7 +274,7 @@ def _scan_dependencies(tree: Path, bundle: Path | None) -> None:
     finally:
         os.close(fd)
     if candidates:
-        tracked = set(gitops.git("ls-files", "--cached", "-z", cwd=tree).split("\0"))
+        tracked = set(gitops.bounded_listing("ls-files", "--cached", "-z", cwd=tree).split("\0"))
         for child, dependency in candidates:
             if child.relative_to(tree).as_posix() not in tracked:
                 raise PolicyRefused(f"{dependency} has mutable dependencies at {child}; remove them or "
@@ -405,6 +449,18 @@ def _remove_scratch(scratch: Path) -> str:
     return ""
 
 
+def _check_tree(options: dict, checkout: Path, tree: Path, bundle: Path | None) -> gitops.WorktreePin:
+    pin = gitops.verified_worktree_pin(tree, root=checkout)
+    # Compare the directories, not their names: on a case-sensitive volume Tree and tree are two.
+    if pin is None or not tree.is_dir() or not os.path.samefile(tree, pin.worktree):
+        raise PolicyRefused(f"{tree} must be the root of a registered harness worktree for {checkout}")
+    if populated := gitops.populated_gitlinks(tree, read=gitops.bounded_listing):
+        raise PolicyRefused(f"remove the populated gitlinks before testing: {', '.join(populated[:10])}")
+    _check_relative_denies(options, tree)
+    _scan_dependencies(tree, bundle)
+    return pin
+
+
 def prepare(settings: Settings, worktree: Path, command: Command, *, execution_id: str | None = None) -> Prepared:
     """Verify the inputs and allocate private scratch for one run."""
     scratch = None
@@ -418,26 +474,26 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         checkout = sandbox.real_path(settings.root)
         tree = sandbox.real_path(worktree)
         pin = gitops.verified_worktree_pin(tree, root=checkout)
-        if pin is None or not _same(tree, pin.worktree) or not tree.is_dir():
+        if pin is None:
             raise PolicyRefused(f"{worktree} must be the root of a registered harness worktree for {checkout}")
         state = checkout / settings.state_dir.relative_to(settings.root)
         state = sandbox.real_path(state, missing=True, no_symlinks=True)
         peers = gitops.sibling_worktrees(pin)
         if (sandbox.within(checkout, tree) or sandbox.within(state, tree)
                 or any(sandbox.overlaps(tree, path) for path in (pin.common, *peers))
+                or any(sandbox.overlaps(path, pin.common) for path in peers)
                 or sandbox.overlaps(state, pin.common)):
             raise PolicyRefused(f"{tree} or its state overlaps shared git data or another checkout; use a fresh tree")
-        if populated := gitops.populated_gitlinks(tree):
-            raise PolicyRefused(f"remove the populated gitlinks before testing: {', '.join(populated[:10])}")
+        _check_host_git((tree, state, *peers))
 
         parent = state / "sandbox"
         records = sandbox.real_path(parent / "records", missing=True, no_symlinks=True)
         home = sandbox.real_path(Path.home(), missing=True)
-        credentials = _credential_roots(home)
+        credentials = _credential_roots(home, settings.data.get("accounts"))
         denies = _denies(options, checkout, tree, credentials, records)
         scope = _Scope(home, checkout, (state, pin.common, tree, *peers, *credentials))
         bundle, venv, base, modules = _dependency(options, scope)
-        _scan_dependencies(tree, bundle)
+        _check_tree(options, checkout, tree, bundle)
         reads, tool_path, developer, uv_install, links = _toolchain(options, scope, first, bundle)
         if base is not None and sandbox.within(base, _HOMEBREW):
             reads = (*reads, *_brew_roots(scope))  # its libraries live elsewhere in the prefix
@@ -463,7 +519,16 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         )
         request = sandbox.ExecRequest(argv, tree, policy, uuid.uuid4().hex if execution_id is None else execution_id,
                                       records, worktree=tree)
-        return Prepared(sandbox.validate_request(request), scratch)
+
+        def verify() -> None:
+            try:
+                changed = _check_tree(options, checkout, tree, bundle) != pin
+            except gitops.GitError as exc:
+                raise PolicyRefused(f"cannot verify the worktree: {exc}") from exc
+            if changed:
+                raise PolicyRefused(f"{tree} was registered again while its tests were being prepared; try again")
+
+        return Prepared(sandbox.validate_request(request), scratch, verify)
     except (OSError, ValueError, TypeError, OverflowError, gitops.GitError) as exc:
         cleanup = _remove_scratch(scratch) if scratch is not None else ""
         reason = str(exc) if isinstance(exc, PolicyRefused) else f"cannot prepare isolated tests: {exc}"
@@ -477,9 +542,7 @@ def run(settings: Settings, worktree: Path, command: Command, *,
         prepared = prepare(settings, worktree, command)
     except PolicyRefused as exc:
         return sandbox.ExecResult("blocked", reason=str(exc))
-    result = sandbox.run(prepared.request, cancel=cancel)
-    # Without a record of its own this run never started: an earlier quarantine refused it.
-    record = prepared.request.record_directory / f"{prepared.request.execution_id}.json"
-    if not (result.quarantined and os.path.lexists(record)) and (reason := _remove_scratch(prepared.scratch)):
+    result = sandbox.run(prepared.request, cancel=cancel, verify=prepared.verify)
+    if not (result.quarantined and result.admitted) and (reason := _remove_scratch(prepared.scratch)):
         result = replace(result, reason=f"{result.reason}; {reason}" if result.reason else reason)
     return result

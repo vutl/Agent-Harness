@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack, closing, suppress
 from dataclasses import replace
 from functools import cache
@@ -542,7 +543,8 @@ def _launch(request: ExecRequest, profile: str, ack: int, release: int) -> subpr
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
-def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) -> ExecResult:
+def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
+             verify: Callable[[], None] | None = None) -> ExecResult:
     digest = policy_hash(request.policy)
     result = ExecResult("blocked", backend="seatbelt", policy_hash=digest)
     runtime = _runtime()
@@ -555,9 +557,12 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
         return replace(result, reason="record directory or write root overlaps trusted launcher files")
     record = quarantine.begin(request.record_directory, request.worktree, request.execution_id, digest,
                               write_roots=request.policy.write_roots, cancel=cancel)
+    result = replace(result, admitted=True)
     cleanup_reason = ""
     marker_dir = None
     try:
+        if verify is not None:
+            verify()
         _scan_write_roots(request.policy.write_roots)
         if cancel is not None and cancel.is_set():
             raise _Cancelled
@@ -648,7 +653,8 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
     return replace(result, duration=time.monotonic() - start)
 
 
-def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResult:
+def run(request: ExecRequest, *, cancel: Cancellation | None = None,
+        verify: Callable[[], None] | None = None) -> ExecResult:
     start = time.monotonic()
     digest = ""
     quarantined = False
@@ -662,7 +668,7 @@ def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResu
         elif cancel is not None and cancel.is_set():
             return ExecResult("cancelled", backend="seatbelt", policy_hash=digest, duration=time.monotonic() - start)
         elif available():
-            return _execute(request, cancel, start)
+            return _execute(request, cancel, start, verify)
         else:
             reason = "Seatbelt is unavailable or its self-test failed"
             if _SELF_TEST_FAILURE:

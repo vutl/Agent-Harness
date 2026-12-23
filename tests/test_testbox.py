@@ -6,7 +6,7 @@ import shlex
 import shutil
 import socket
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -147,6 +147,80 @@ def test_only_intact_registered_worktree_roots(box, tmp_path, case):
     assert not (settings.state_dir / "sandbox").exists()
 
 
+def test_the_verified_directory_is_the_one_that_gets_the_grant(box, monkeypatch):
+    # A case-sensitive volume can hold two directories whose names compare as equal.
+    verified = gitops.verified_worktree_pin
+    monkeypatch.setattr(gitops, "verified_worktree_pin",
+                        lambda tree, **options: replace(verified(tree, **options), worktree=box.other))
+    monkeypatch.setattr(testbox, "_same", lambda left, right: True)
+    with pytest.raises(testbox.PolicyRefused, match="registered harness worktree"):
+        testbox._check_tree({}, box.settings.root.resolve(), box.tree, None)
+
+
+@pytest.mark.parametrize("entry", ("", "bin", "tree", "peer", "state", "link"))
+def test_host_git_never_comes_from_a_place_a_worker_can_write(box, tmp_path, monkeypatch, entry):
+    ran = tmp_path / "ran"
+    planted = [executable(root / "bin" / "git") for root in (box.tree, box.other, box.settings.state_dir)]
+    planted.append(executable(box.tree / "git"))
+    for path in planted:
+        path.write_text(f"#!/bin/sh\n: > '{ran}'\n")
+    (tmp_path / "link").symlink_to(box.tree / "bin")
+    entry = {"tree": box.tree / "bin", "peer": box.other / "bin", "state": box.settings.state_dir / "bin",
+             "link": tmp_path / "link"}.get(entry, entry)
+    system = str(Path(shutil.which("git")).parent)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(entry), system)))
+    with pytest.raises(testbox.PolicyRefused, match="PATH has .* before git"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+    monkeypatch.setenv("PATH", os.pathsep.join((system, str(entry))))
+    assert not testbox._remove_scratch(testbox.prepare(box.settings, box.tree, ("true",)).scratch)
+    assert not ran.exists()
+
+
+def test_worktree_registered_inside_the_shared_git_data_is_refused(box, monkeypatch):
+    pin = gitops.pin_for(box.tree)
+    monkeypatch.setattr(gitops, "sibling_worktrees", lambda _: (pin.common / "objects" / "peer",))
+    with pytest.raises(testbox.PolicyRefused, match="overlaps shared git data"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+
+
+@pytest.mark.parametrize(("name", "reason"), (("node_modules/late", "mutable dependencies"), ("private", "deny root")))
+def test_worktree_is_checked_again_after_admission(box, monkeypatch, name, reason):
+    def admitted(request, *, cancel=None, verify):
+        verify()  # unchanged
+        put(box.tree / name)
+        with pytest.raises(testbox.PolicyRefused, match=reason):
+            verify()
+        return sandbox.ExecResult("completed", exit_code=0)
+
+    monkeypatch.setattr(sandbox, "run", admitted)
+    box.configure(deny_roots=["private"])
+    assert box.run("true").status == "completed"
+
+
+def test_carriage_return_in_a_git_path_is_kept(box):
+    tip = gitops.git("rev-parse", "HEAD", cwd=box.tree)
+    git(box.tree, "update-index", "--add", "--cacheinfo", f"160000,{tip},sub\rmodule")
+    planted = put(box.tree / "sub\rmodule" / ".git")
+    with pytest.raises(testbox.PolicyRefused, match="gitlinks"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+    planted.unlink()
+    tracked = put(box.tree / "node_modules" / "a\rb")
+    git(box.tree, "add", "-f", "node_modules")
+    assert not testbox._remove_scratch(testbox.prepare(box.settings, box.tree, ("true",)).scratch)
+    tracked.rename(tracked.with_name("a\nb"))
+    with pytest.raises(testbox.PolicyRefused, match="mutable dependencies"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+
+
+@pytest.mark.parametrize(("limit", "value"), (("_LISTING_BYTES", 1), ("_LISTING_SECONDS", 0)))
+def test_git_listings_are_bounded(box, monkeypatch, limit, value):
+    monkeypatch.setattr(gitops, limit, value)
+    if limit == "_LISTING_SECONDS":  # git may win a race against a timer: give it something that waits
+        monkeypatch.setattr(gitops, "_git_call", lambda args, cwd: (["/bin/sleep", "30"], {}))
+    with pytest.raises(gitops.GitError, match="exceeded its limit"):
+        gitops.bounded_listing("ls-files", "-s", "-z", cwd=box.tree)
+
+
 @pytest.mark.parametrize("network", ("allow", True, False, 0))
 def test_network_refusals_never_invoke_the_backend(box, network, monkeypatch):
     box.configure(network=network)
@@ -157,15 +231,16 @@ def test_network_refusals_never_invoke_the_backend(box, network, monkeypatch):
 
 @pytest.mark.parametrize("case", (
     "missing", "relative", "file", "symlink", "root", "home", "home parent", "state", "tree", "other worktree",
-    "main", "main parent", "empty", "node outside", "bad venv", "protected Python",
+    "main", "main parent", "empty", "node outside", "bad venv", "protected Python", "broad", "Homebrew",
 ))
-def test_dependency_dir_refusals(box, case):
+def test_dependency_dir_refusals(box, monkeypatch, case):
     root = box.settings.root
     outside = box.home.parent
     bundle = outside / "bundle"
     bundle.mkdir()
     if case == "symlink":
-        (bundle / "link").symlink_to(box.home)
+        (bundle / "actual" / "node_modules").mkdir(parents=True)
+        (bundle / "link").symlink_to(bundle / "actual")
     elif case == "node outside":
         (bundle / "node_modules").symlink_to(box.home)
     elif case == "bad venv":
@@ -176,15 +251,32 @@ def test_dependency_dir_refusals(box, case):
         (base / "bin").mkdir()
         (bundle / "bin").mkdir()
         put(bundle / "pyvenv.cfg", f"home = {base / 'bin'}\n")
+    elif case == "broad":
+        monkeypatch.setattr(testbox, "_BROAD_ROOTS", (bundle,))
+    elif case == "Homebrew":
+        monkeypatch.setattr(testbox, "_HOMEBREW", bundle)
     paths = {
         "missing": outside / "missing", "relative": Path("relative"), "file": root / "app.py",
         "symlink": bundle / "link", "root": Path("/"), "home": box.home, "home parent": outside,
         "state": box.settings.state_dir, "tree": box.tree, "other worktree": box.other,
         "main": root, "main parent": root.parent, "empty": bundle, "node outside": bundle,
-        "bad venv": bundle, "protected Python": bundle,
+        "bad venv": bundle, "protected Python": bundle, "broad": bundle, "Homebrew": bundle,
     }
+    contains = "must be a directory that does not contain"
+    reason = {
+        "missing": "No such file", "relative": "must be absolute", "file": contains, "symlink": "is a symlink",
+        "root": contains, "home": contains, "home parent": contains, "main": contains, "main parent": contains,
+        "state": "overlaps a protected path", "tree": "overlaps a protected path",
+        "other worktree": "overlaps a protected path", "empty": "needs a pyvenv",
+        "node outside": "must be a directory inside dependency_dir",
+        "bad venv": "needs a base interpreter", "protected Python": "overlaps protected path",
+        "broad": "too broad", "Homebrew": "outside the supported Homebrew",
+    }
+    # Every refused place would otherwise be a valid bundle, so only its location can be the reason.
+    if case not in ("missing", "relative", "file", "root", "empty", "node outside", "bad venv", "protected Python"):
+        (paths[case] / "node_modules").mkdir(exist_ok=True)
     box.configure(dependency_dir=str(paths[case]))
-    with pytest.raises(testbox.PolicyRefused, match="dependency_dir|pyvenv\\.cfg|protected path|missing"):
+    with pytest.raises(testbox.PolicyRefused, match=reason[case]):
         testbox.prepare(box.settings, box.tree, ("true",))
 
 
@@ -218,6 +310,20 @@ def test_dependency_links_and_tracked_sources(box, name):
             with pytest.raises(testbox.PolicyRefused, match=f"{name}.*link into dependency_dir"):
                 testbox.prepare(box.settings, box.tree, ("true",))
         link.unlink()
+
+
+def test_links_in_a_tracked_dependency_directory_stay_in_it(box):
+    modules = box.tree / "node_modules"
+    put(modules / "package" / "cli.js")
+    (modules / ".bin").mkdir()
+    (modules / ".bin" / "cli").symlink_to("../package/cli.js")
+    git(box.tree, "add", "-f", "node_modules")
+    assert not testbox._remove_scratch(testbox.prepare(box.settings, box.tree, ("true",)).scratch)
+    put(box.tree / "elsewhere" / "index.js")
+    (modules / "linked").symlink_to("../elsewhere")
+    git(box.tree, "add", "-f", "node_modules")
+    with pytest.raises(testbox.PolicyRefused, match="linked must link into dependency_dir"):
+        testbox.prepare(box.settings, box.tree, ("true",))
 
 
 @pytest.mark.parametrize(("limit", "value"), (("_WALK_ENTRIES", 1), ("_WALK_SECONDS", 0)))
@@ -266,6 +372,33 @@ def test_invalid_configured_toolchain_root(box, value):
     box.configure(toolchain_roots=[str(path)])
     with pytest.raises(testbox.PolicyRefused, match="toolchain_roots"):
         testbox.prepare(box.settings, box.tree, ("true",))
+
+
+def test_credential_locations_become_deny_roots(box, tmp_path, monkeypatch):
+    moved = tmp_path.resolve() / "moved"
+    moved.mkdir()
+    for name in testbox._CREDENTIAL_ENV:
+        monkeypatch.setenv(name, str(moved / name))
+    monkeypatch.setenv("KUBECONFIG", os.pathsep.join((str(moved / "one"), str(moved / "two"))))
+    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(moved / "config"))
+    box.settings.data["accounts"] = [{"name": "work", "codex_home": str(moved / "account")}]
+    extra = box.home / ".codex-second"
+    extra.mkdir()
+    prepared = testbox.prepare(box.settings, box.tree, ("true",))
+    denied = set(prepared.request.policy.deny_roots)
+    expected = {moved / name for name in testbox._CREDENTIAL_ENV} - {moved / "KUBECONFIG", moved / "AWS_CONFIG_FILE"}
+    expected |= {moved / "one", moved / "two", moved / "account", moved / "config" / "gh", extra,
+                 config.user_dir().resolve(), *(box.home / name for name in testbox._CREDENTIALS)}
+    assert expected <= denied, expected - denied
+    assert Path(os.devnull) not in denied
+    assert not testbox._remove_scratch(prepared.scratch)
+    for option in ({"toolchain_roots": [str(moved)]}, {"dependency_dir": str(moved)}):
+        (moved / "node_modules").mkdir(exist_ok=True)
+        box.settings.data["projects"] = {}
+        box.configure(**option)
+        with pytest.raises(testbox.PolicyRefused, match="protected path"):
+            testbox.prepare(box.settings, box.tree, ("true",))
 
 
 def test_toolchain_derivation_from_synthetic_layouts(box, tmp_path, monkeypatch):
@@ -397,7 +530,7 @@ def test_scratch_cleanup_is_symlink_safe_and_never_reuses_a_failed_path(box, mon
     visited = []
     cancel = object()
 
-    def do_run(request, *, cancel=None):
+    def do_run(request, *, cancel=None, verify):
         assert cancel is expected_cancel
         scratch = request.policy.write_roots[-1]
         visited.append(scratch)
@@ -427,15 +560,13 @@ def test_scratch_cleanup_is_symlink_safe_and_never_reuses_a_failed_path(box, mon
 def test_quarantine_keeps_scratch_and_unavailable_backend_does_not(box, monkeypatch):
     def quarantine(request, **_):
         assert request.policy.write_roots[-1].is_dir()
-        if own_record:
-            put(request.record_directory / f"{request.execution_id}.json")
-        return sandbox.ExecResult("blocked", quarantined=True, reason="cleanup uncertain")
+        return sandbox.ExecResult("blocked", quarantined=True, admitted=admitted, reason="cleanup uncertain")
 
     real_run = sandbox.run
     monkeypatch.setattr(sandbox, "run", quarantine)
-    own_record = False  # refused because of an earlier run's quarantine
+    admitted = False  # refused because of an earlier run's quarantine
     assert box.run("true").quarantined and not list((box.settings.state_dir / "sandbox").glob("run-*"))
-    own_record = True
+    admitted = True  # whether or not its record can still be read
     result = box.run("true")
     assert result.status == "blocked" and result.quarantined
     scratch, = (box.settings.state_dir / "sandbox").glob("run-*")
@@ -770,6 +901,8 @@ def test_fixture():
 """)
         for command in (("pytest", "-q"), ("uv", "run", "pytest", "-q")):
             assert b"1 passed" in _completed(box.run(*command)), command
+        put(box.tree / "bare.cjs", 'console.log(require("testbox-dep"));')
+        assert _completed(box.run("node", "bare.cjs")) == b"bundle\n"  # found through NODE_PATH: no link yet
         (box.tree / "node_modules").symlink_to(bundle / "node_modules")
         put(box.tree / "fixture.cjs", """\
 const assert = require("node:assert/strict");

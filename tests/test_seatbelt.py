@@ -638,6 +638,27 @@ def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
         assert "sandbox marker check failed" in result.reason, result
 
 
+def test_verify_runs_while_the_write_scope_is_reserved(world):
+    sentinel = world.tree / "sentinel"
+    request = world.python("import sys; from pathlib import Path; Path(sys.argv[1]).touch()", sentinel)
+    states = []
+
+    def verify():
+        states.extend(record.state for record in quarantine.check(world.records, world.tree))
+        if refuse:
+            raise ValueError("the tree changed")
+
+    refuse = True
+    result = sandbox.run(request, verify=verify)
+    assert result.status == "blocked" and result.reason == "the tree changed" and result.exit_code is None, result
+    assert result.admitted and not result.quarantined and not sentinel.exists()
+    refuse = False
+    result = sandbox.run(replace(request, execution_id=uuid.uuid4().hex), verify=verify)
+    completed(result)
+    assert result.admitted and sentinel.exists() and states == ["running", "running"]
+    assert quarantine.check(world.records, world.tree) == []
+
+
 def test_cancel_before_release_never_runs_the_command(world, monkeypatch):
     assert seatbelt.available()
     sentinel = world.tree / "sentinel"
