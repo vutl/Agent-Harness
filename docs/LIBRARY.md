@@ -6,7 +6,7 @@ building blocks (inbox, timers, outbox, approvals and a worker). It has no depen
 Python standard library (3.11+).
 
 ```bash
-pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.4.0"
+pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.5.0"
 ```
 
 Import from `agent_harness.core` only. The names listed on this page are the stable API (see
@@ -207,10 +207,15 @@ print(result.stop, result.text)
   - a minor release may add names or keyword arguments;
   - removing or renaming a name, or changing what it does, needs a minor release and an entry
     below.
-- Pin a tag (`@v0.4.0`) in applications.
+- Pin a tag (`@v0.5.0`) in applications.
 
 ### Changes
 
+- **0.5.0.** Security release; the core API is unchanged. One host-execution policy for every entry point
+  (the repository's test command needs a per-run approval and an opt-in in your own config; Claude workers
+  run without native Bash or other code-executing tools), an approval display that shows exactly what runs,
+  and git hardening in worktrees (harness git pinned to the registered git directory; submodule, gitlink and
+  `.gitmodules` guards).
 - **0.4.0.** First stable core API. Added:
   - `Worker`;
   - `EventStore.schedule(start=...)` and `EventStore.timer(name)`;
