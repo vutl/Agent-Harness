@@ -9,6 +9,8 @@
 # branch (whatever lands there would run on this machine the next time the plugin starts). It is the full commit SHA
 # of the v0.5.0 release: a tag can be moved, a commit cannot. Bump it with each release of the plugin, to the
 # 40-character commit SHA of the new tag (tests/test_mcp.py fails if it is a moving name or not a full SHA).
+# v0.5.0 is the first release with the host-execution hotfix (one host-execution policy for every entry point,
+# approvals for the repository's test command, isolated Claude workers): never pin an older release.
 AH_REF="6e6dd4606f9856565850b5732e223537276d2c57"
 
 # What this script does to the environment of the process it starts, and nothing more: it unsets every PYTHON*

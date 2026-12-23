@@ -363,10 +363,11 @@ def test_plugin_launcher_ref_is_never_a_moving_name():
     moving = {"main", "master", "head", "develop", "trunk", "latest", "stable", "origin/main", "refs/heads/main"}
     assert refs[0] and refs[0].casefold() not in moving and not refs[0].casefold().startswith("refs/heads/")
     assert re.fullmatch(r"[0-9a-f]{40}", refs[0]), refs[0]  # a full commit SHA (a release tag can be moved)
-    # the reminder sits next to the pin: the pinned release must be the first one that has the hotfix
+    # the rule sits next to the pin: the pinned release has the hotfix, and no older release may be pinned
     before_pin = text.split('AH_REF="')[0]
     assert "first release" in before_pin.splitlines()[-1] or "first release" in "\n".join(before_pin.splitlines()[-6:])
-    assert "PREDATES the host-execution hotfix" in before_pin
+    assert "first release with the host-execution hotfix" in before_pin and "never pin an older release" in before_pin
+    assert refs[0] != "1eee6fdf5ee4aef218fa4a40a93e3ecd1116f94f"  # v0.4.0, which predates the hotfix
 
 
 def test_jobs_start_runs_the_runner_with_dash_P(repo, monkeypatch):
