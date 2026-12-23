@@ -80,8 +80,8 @@ def limit(name, value):
         return
     kind = getattr(resource, name)
     requested = int(value)
-    soft, hard = resource.getrlimit(kind)
-    ceiling = min(bound for bound in (requested, soft, hard) if bound != resource.RLIM_INFINITY)
+    _, hard = resource.getrlimit(kind)
+    ceiling = requested if hard == resource.RLIM_INFINITY else min(requested, hard)
     resource.setrlimit(kind, (ceiling, ceiling))
 
 for name, value in zip(("RLIMIT_CORE", "RLIMIT_NOFILE", "RLIMIT_FSIZE", "RLIMIT_NPROC"), sys.argv[1:5]):

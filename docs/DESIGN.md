@@ -419,6 +419,30 @@ leaves the running record in place. A stale owner blocks its scope. An unreadabl
 scope blocks all queries. A person can release a quarantined record with a note. Slice 3 wires `check` into commit,
 merge, cleanup, resume and removal.
 
+### Test policy (S3a-1 slice 2)
+
+No command uses the policy yet. It requires a registered harness worktree with an intact git pin and no
+populated gitlinks. The worktree and fresh per-run scratch are writable. The worktree's git admin data and the
+common `HEAD`, `config`, `packed-refs`, `shallow`, `info/exclude`, `objects` and `refs` are read-only. The
+policy grants no additional paths for git object alternates. Committed secrets and the common git config are
+readable. Tool installations get layout-based read grants from the harness PATH, with the Apple developer bin
+after the user's tools. A tool symlink that lies outside every granted directory is recreated in scratch,
+because the core grants only resolved paths. Credential paths and extra deny roots override read grants. A
+relative deny path that also exists in the writable worktree blocks the run.
+
+The user can set `dependency_dir`, `toolchain_roots` and `deny_roots` in `[tests]` or in the project's user
+test table. A dependency bundle can provide a read-only venv, `node_modules`, or both. The user provisions the
+bundle and keeps it current. The policy performs no lock-file verification. A bounded, symlink-free walk blocks
+mutable dependency environments with untracked or ignored entries. Dependency symlinks must resolve into the
+bundle. uv operates offline and `uv run --with` requires cached dependencies.
+
+The child receives a constructed environment with a scratch home, temporary directory, caches, Python bytecode
+prefix and neutral git identity. Scratch is removed after verified cleanup and retained for quarantined results.
+The policy uses the configured test timeout, captures up to 4 MiB, and requests a 1 GiB file limit and 4,096 open
+files subject to the hard limits. Seatbelt denies network access and POSIX semaphores, including those needed
+by `multiprocessing.Queue`. Xcode compiler support is out of scope. Developer-directory reads alone are
+insufficient for Xcode's compiler.
+
 **Open paths (what the hotfix did not close; B2 is closed by the change that follows it, the rest stays open).**
 
 - **B2** (H1, H3, H7) is **closed for the harness's git calls in worktrees.** A worker that rewrites a worktree's

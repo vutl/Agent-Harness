@@ -21,6 +21,7 @@ from typing import Any
 
 from . import gitops
 from .config import PACKAGE_DIR, Settings
+from .config import tests_timeout as tests_timeout
 from .core import hostexec
 from .engines import (
     BudgetExhausted,
@@ -248,20 +249,6 @@ class TestRun(tuple):
 
     def __getnewargs__(self) -> tuple[bool, str, str, bool]:  # copy, deepcopy and pickle rebuild it through __new__
         return self[0], self[1], self.outcome, self.policy
-
-
-def tests_timeout(settings: Settings) -> int:
-    """Seconds a test command may run: the user layer's ``[projects."<id>".tests] timeout`` for this project (the id
-    is the absolute path of the main checkout, as for the opt-in) when it has one, else ``[tests] timeout``. A
-    repository's own ``projects`` entry is read through the same merge, which only lets it lower the limit."""
-    default = settings.section("tests").get("timeout", 1800)
-    projects = settings.data.get("projects")
-    project = projects.get(hostexec.project_id(settings)) if isinstance(projects, dict) else None
-    tests = project.get("tests") if isinstance(project, dict) else None
-    own = tests.get("timeout") if isinstance(tests, dict) else None
-    if isinstance(own, bool) or not isinstance(own, int | float) or own < 0:
-        own = None
-    return int(default if own is None else own)
 
 
 def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestOutcome:

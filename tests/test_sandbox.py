@@ -471,15 +471,31 @@ def test_record_lock_timeout_is_bounded(tmp_path, monkeypatch, when):
         os.close(fd)
 
 
-def test_existing_harness_modules_do_not_import_sandbox_core():
+@pytest.mark.parametrize(("hard", "requested", "expected"), ((512, 400, 400), (256, 400, 256), (-1, 400, 400)))
+def test_launcher_resource_limit_uses_requested_and_hard_not_soft(hard, requested, expected):
+    limits = []
+    resource = SimpleNamespace(
+        RLIMIT_NOFILE=8, RLIM_INFINITY=-1, getrlimit=lambda kind: (128, hard),
+        setrlimit=lambda kind, value: limits.append((kind, value)),
+    )
+    tree = ast.parse(seatbelt._LAUNCHER)
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "limit")
+    scope = {"resource": resource}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "<sandbox limit>", "exec"), scope)
+    scope["limit"]("RLIMIT_NOFILE", str(requested))
+    assert limits == [(resource.RLIMIT_NOFILE, (expected, expected))]
+
+
+def test_existing_harness_modules_do_not_import_sandbox_core_or_testbox():
     package = Path(__file__).resolve().parents[1] / "src" / "agent_harness"
-    new = {"sandbox", "seatbelt", "quarantine"}
+    core = {"sandbox", "seatbelt", "quarantine"}
     for file in package.rglob("*.py"):
-        if file.parent == package / "core" and file.stem in new:
-            continue
+        forbidden = {"testbox"}
+        if file != package / "testbox.py" and not (file.parent == package / "core" and file.stem in core):
+            forbidden.update(core)
         for node in ast.walk(ast.parse(file.read_text())):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 names = {part for alias in node.names for part in alias.name.split(".")}
                 if isinstance(node, ast.ImportFrom) and node.module:
                     names.update(node.module.split("."))
-                assert not names & new, f"{file} imports sandbox core: {names & new}"
+                assert not names & forbidden, f"{file} imports an unwired sandbox module: {names & forbidden}"

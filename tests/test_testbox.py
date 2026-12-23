@@ -1,0 +1,769 @@
+"""Test policy fixtures and end-to-end Seatbelt probes."""
+
+import json
+import os
+import shlex
+import shutil
+import socket
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from agent_harness import config, gitops, testbox, web
+from agent_harness.core import hostexec, sandbox
+from conftest import git, make_run
+
+_ENV = set("""
+PATH HOME TMPDIR LANG TERM USER LOGNAME
+XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
+UV_CACHE_DIR UV_OFFLINE UV_NO_CONFIG UV_PYTHON_DOWNLOADS UV_PROJECT_ENVIRONMENT
+PIP_CACHE_DIR PIP_NO_INDEX npm_config_cache npm_config_offline PYTHONPYCACHEPREFIX PYTEST_ADDOPTS
+GIT_OPTIONAL_LOCKS GIT_CONFIG_NOSYSTEM
+""".split())
+_CREDENTIAL_FILES = (
+    ".ssh/key", ".aws/credentials", ".gnupg/keys", ".config/gh/hosts.yml", ".codex/auth.json", ".codex.json",
+    ".claude/credentials.json", ".claude.json", ".netrc", ".npmrc", ".pypirc", ".docker/config.json",
+    ".kube/config", "Library/Application Support/node/private.txt",
+)
+
+
+@dataclass
+class Box:
+    settings: config.Settings
+    tree: Path
+    other: Path
+    home: Path
+
+    def configure(self, **options):
+        projects = self.settings.data.setdefault("projects", {})
+        projects.setdefault(str(self.settings.root.resolve()), {})["tests"] = options
+
+    def run(self, *argv):
+        return testbox.run(self.settings, self.tree, argv)
+
+
+@pytest.fixture(autouse=True)
+def fixture_home(tmp_path, monkeypatch, request):
+    home = tmp_path.resolve() / "fixture home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    monkeypatch.setenv("FAKE_API_SECRET", "fixture-only")
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(home / "ssh.sock"))
+    if request.node.get_closest_marker("seatbelt") is None:
+        monkeypatch.setattr(testbox, "_search_path", tuple)
+        monkeypatch.setattr(testbox, "_DEVELOPER_LINK", home / "xcode_select_link")
+        monkeypatch.setattr(testbox, "_DEVELOPER_DEFAULTS", ())
+        monkeypatch.delenv("UV_PYTHON_INSTALL_DIR", raising=False)
+    return home
+
+
+@pytest.fixture
+def box(settings, fixture_home):
+    tree, _ = make_run(settings, "first")
+    other, _ = make_run(settings, "second")
+    return Box(settings, tree.resolve(), other.resolve(), fixture_home)
+
+
+def put(path, contents="fixture\n"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(contents, encoding="utf-8")
+    return path
+
+
+def executable(path):
+    put(path, "#!/bin/sh\nexit 0\n")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize("section", ("[tests]", '[projects."example".tests]'))
+def test_new_config_keys_are_user_only(settings, isolated_home, section):
+    isolated_home.mkdir()
+    user = isolated_home / "config.toml"
+    project = put(settings.root / ".agent-harness" / "config.toml", section + """
+dependency_dir = true
+toolchain_roots = "repo"
+deny_roots = [42]
+""")
+    user.write_text(section + """
+dependency_dir = "/bundle"
+toolchain_roots = ["/tool"]
+deny_roots = ["private"]
+""")
+    loaded = config.load(settings.root)
+    options = loaded.section("tests") if section == "[tests]" else loaded.data["projects"]["example"]["tests"]
+    expected = {"dependency_dir": "/bundle", "toolchain_roots": ["/tool"], "deny_roots": ["private"]}
+    assert {key: options[key] for key in expected} == expected
+    for key in expected:
+        assert any(f"tests.{key}" in warning and "user layer" in warning for warning in loaded.warnings)
+    user.unlink()
+    loaded = config.load(settings.root)
+    options = loaded.section("tests") if section == "[tests]" else loaded.data["projects"]["example"]["tests"]
+    assert not expected.keys() & options.keys()
+    project.unlink()
+
+
+@pytest.mark.parametrize("section", ("[tests]", '[projects."example".tests]'))
+@pytest.mark.parametrize(("key", "value"), (
+    ("dependency_dir", "[]"), ("toolchain_roots", '"tool"'), ("toolchain_roots", "[true]"),
+    ("deny_roots", "1"), ("deny_roots", '["ok", 3]'),
+))
+def test_wrong_user_type_is_a_config_error(settings, isolated_home, section, key, value):
+    put(isolated_home / "config.toml", f"{section}\n{key} = {value}\n")
+    with pytest.raises(config.ConfigError, match=rf"tests\.{key}.*user layer"):
+        config.load(settings.root)
+
+
+@pytest.mark.parametrize("case", (
+    "main", "unregistered", "subdirectory", "other project", "changed pointer", "gitlink",
+))
+def test_only_intact_registered_worktree_roots(box, tmp_path, case):
+    tree = box.tree
+    settings = box.settings
+    if case == "main":
+        tree = settings.root
+    elif case == "unregistered":
+        tree = settings.state_dir / "wt" / "unregistered"
+        tree.mkdir()
+    elif case == "subdirectory":
+        tree = box.tree / "nested"
+        tree.mkdir()
+    elif case == "other project":
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        settings = config.Settings({}, foreign)
+    elif case == "changed pointer":
+        put(tree / ".git", "gitdir: unexpected\n")
+    else:
+        tip = gitops.git("rev-parse", "HEAD", cwd=tree)
+        gitops.git("update-index", "--add", "--cacheinfo", f"160000,{tip},submodule", cwd=tree)
+        put(tree / "submodule" / ".git", "fixture\n")
+    with pytest.raises(testbox.PolicyRefused, match="registered|not a worktree|\\.git|gitlinks"):
+        testbox.prepare(settings, tree, ("true",))
+    assert not (settings.state_dir / "sandbox").exists()
+
+
+@pytest.mark.parametrize("network", ("allow", True, False, 0))
+def test_network_refusals_never_invoke_the_backend(box, network, monkeypatch):
+    box.configure(network=network)
+    monkeypatch.setattr(sandbox, "run", lambda *args, **kwargs: pytest.fail("backend reached on policy refusal"))
+    result = box.run("true")
+    assert result.status == "blocked" and "not supported yet" in result.reason
+
+
+@pytest.mark.parametrize("case", (
+    "missing", "relative", "file", "symlink", "root", "home", "home parent", "state", "tree", "other worktree",
+    "main", "main parent", "empty", "node outside", "bad venv", "protected Python",
+))
+def test_dependency_dir_refusals(box, case):
+    root = box.settings.root
+    outside = box.home.parent
+    bundle = outside / "bundle"
+    bundle.mkdir()
+    if case == "symlink":
+        (bundle / "link").symlink_to(box.home)
+    elif case == "node outside":
+        (bundle / "node_modules").symlink_to(box.home)
+    elif case == "bad venv":
+        put(bundle / "pyvenv.cfg", "include-system-site-packages = false\n")
+    elif case == "protected Python":
+        base = box.home / ".ssh" / "python"
+        (base / "lib" / "python3.13").mkdir(parents=True)
+        (base / "bin").mkdir()
+        (bundle / "bin").mkdir()
+        put(bundle / "pyvenv.cfg", f"home = {base / 'bin'}\n")
+    paths = {
+        "missing": outside / "missing", "relative": Path("relative"), "file": root / "app.py",
+        "symlink": bundle / "link", "root": Path("/"), "home": box.home, "home parent": outside,
+        "state": box.settings.state_dir, "tree": box.tree, "other worktree": box.other,
+        "main": root, "main parent": root.parent, "empty": bundle, "node outside": bundle,
+        "bad venv": bundle, "protected Python": bundle,
+    }
+    box.configure(dependency_dir=str(paths[case]))
+    with pytest.raises(testbox.PolicyRefused, match="dependency_dir|pyvenv\\.cfg|protected path|missing"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+
+
+@pytest.mark.parametrize(("relative", "file"), (
+    ("nested/node_modules", "untracked"), ("data/node_modules", "ignored"),
+    ("nested/env", "pyvenv.cfg"),
+))
+def test_untracked_dependency_entries_refuse_each_run(box, relative, file):
+    path = put(box.tree / relative / file)
+    result = box.run("true")
+    assert result.status == "blocked" and str(path) in result.reason and "remove" in result.reason
+
+
+@pytest.mark.parametrize("name", ("node_modules", ".venv", "venv"))
+def test_dependency_links_and_tracked_sources(box, name):
+    bundle = box.settings.root / "read only bundle"
+    modules = bundle / "node_modules"
+    put(modules / "package" / "index.js")
+    path = put(box.tree / "nested" / "node_modules" / "source")
+    gitops.git("add", path.relative_to(box.tree).as_posix(), cwd=box.tree)
+    link = box.tree / name
+    for target in (box.home, bundle / "missing", modules):
+        link.symlink_to(target)
+        box.configure(dependency_dir=str(bundle))
+        if target == modules:
+            prepared = testbox.prepare(box.settings, box.tree, ("true",))
+            assert bundle.resolve() in prepared.request.policy.read_roots
+            assert bundle.resolve() not in prepared.request.policy.write_roots
+            assert not testbox._remove_scratch(prepared.scratch)
+        else:
+            with pytest.raises(testbox.PolicyRefused, match=f"{name}.*link into dependency_dir"):
+                testbox.prepare(box.settings, box.tree, ("true",))
+        link.unlink()
+
+
+@pytest.mark.parametrize(("limit", "value"), (("_WALK_ENTRIES", 1), ("_WALK_SECONDS", 0)))
+def test_dependency_scan_is_bounded_and_names_path(box, monkeypatch, limit, value):
+    monkeypatch.setattr(testbox, limit, value)
+    with pytest.raises(testbox.PolicyRefused, match="scan limit.*worktree"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+
+
+def test_symlink_directory_is_not_walked(box):
+    outside = box.home / "elsewhere"
+    put(outside / "node_modules" / "untracked")
+    (box.tree / "alias").symlink_to(outside)
+    prepared = testbox.prepare(box.settings, box.tree, ("true",))
+    assert not testbox._remove_scratch(prepared.scratch)
+
+
+@pytest.mark.parametrize("case", ("relative copy", "absolute inside", "record parent", "escaping relative"))
+def test_invalid_deny_roots(box, case):
+    if case == "relative copy":
+        requested = "extra"
+        put(box.tree / requested)
+    elif case == "absolute inside":
+        requested = str(box.tree / "private")
+    elif case == "record parent":
+        requested = str(box.settings.state_dir / "sandbox")
+    else:
+        requested = "../extra"
+    box.configure(deny_roots=[requested])
+    with pytest.raises(testbox.PolicyRefused, match="deny root"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+
+
+@pytest.mark.parametrize("value", (
+    "/", "/Users", "/usr", "/usr/local", "/opt", "/private", "/private/var", "/Applications",
+    "fixture home", ".", ".claude-extra", "configuration", "state", "checkout", "second", "missing",
+))
+def test_invalid_configured_toolchain_root(box, value):
+    absolute = value.startswith("/")
+    path = Path(value) if absolute else {
+        "fixture home": box.home, ".": box.home.parent, "configuration": config.user_dir(),
+        "state": box.settings.state_dir, "checkout": box.settings.root, "second": box.other,
+    }.get(value, box.home / value)
+    if value == ".claude-extra":
+        put(path)
+    box.configure(toolchain_roots=[str(path)])
+    with pytest.raises(testbox.PolicyRefused, match="toolchain_roots"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+
+
+def test_toolchain_derivation_from_synthetic_layouts(box, tmp_path, monkeypatch):
+    area = tmp_path.resolve() / "tools"
+    brew = area / "brew"
+    brew_paths = [brew / name for name in testbox._BREW_READS]
+    for path in (*brew_paths, brew / "var", brew / "etc" / "elsewhere"):
+        path.mkdir(parents=True, exist_ok=True)
+    (brew / ".git").mkdir()
+    cell = executable(brew / "Cellar" / "uv" / "1" / "bin" / "uv")
+    (brew / "bin" / "uv").symlink_to(cell)
+    python = area / "python"
+    (python / "lib" / "python3.13").mkdir(parents=True)
+    executable(python / "bin" / "python3")
+    node = area / "node"
+    node_binary = executable(node / "bin" / "node")
+    npm = executable(node / "lib" / "node_modules" / "npm" / "bin" / "npm-cli.js")
+    (node / "bin" / "npm").symlink_to(npm)
+    venv = area / "venv"
+    put(venv / "pyvenv.cfg")
+    executable(venv / "bin" / "python3")
+    other_checkout = area / "other-checkout"
+    (other_checkout / ".git").mkdir(parents=True)
+    executable(other_checkout / "bin" / "python3")
+    outside = area / "bin"
+    lone = executable(outside / "runner")
+    secret = executable(box.home / ".ssh" / "git")
+    (outside / "git").symlink_to(secret)
+    uv_python = box.home / ".local" / "share" / "uv" / "python"
+    uv_python.mkdir(parents=True)
+    developer = area / "Developer"
+    executable(developer / "usr" / "bin" / "git")
+    developer_link = area / "xcode_select_link"
+    developer_link.symlink_to(developer)
+    monkeypatch.setattr(testbox, "_HOMEBREW", brew)
+    monkeypatch.setattr(testbox, "_DEVELOPER_LINK", developer_link)
+    monkeypatch.setattr(testbox, "_DEVELOPER_DEFAULTS", ())
+    monkeypatch.delenv("UV_PYTHON_INSTALL_DIR", raising=False)
+    monkeypatch.setattr(testbox, "_search_path", lambda: (
+        venv / "bin", other_checkout / "bin", outside, node / "bin", python / "bin", brew / "bin",
+    ))
+    credentials = testbox._credential_roots(box.home)
+    scope = testbox._Scope(box.home, box.settings.root.resolve(), (box.settings.state_dir.resolve(), *credentials))
+    reads, paths, selected, managed, links = testbox._toolchain({}, scope, "runner", None)
+    assert links == {"npm": npm}  # node/bin is not granted; brew/bin is, so its uv link needs no copy
+    assert set(reads) == {
+        *brew_paths, cell, python, node_binary, npm, node / "lib" / "node_modules", lone, developer, uv_python,
+    }
+    assert set(paths) == {outside, node / "bin", python / "bin", brew / "bin"}
+    assert selected == developer and managed == uv_python
+    with pytest.raises(testbox.PolicyRefused, match="toolchain_roots.*protected path"):
+        testbox._toolchain({"toolchain_roots": [str(outside / "git")]}, scope, "", None)
+    for path in (brew, brew / "var", brew / "etc" / "elsewhere"):
+        with pytest.raises(testbox.PolicyRefused, match="toolchain_roots.*Homebrew"):
+            testbox._toolchain({"toolchain_roots": [str(path)]}, scope, "", None)
+
+
+def test_exact_environment_and_pinned_git_grants(box, tmp_path, monkeypatch):
+    pin = gitops.pin_for(box.tree)
+    assert pin is not None
+    base = tmp_path.resolve() / "Python Install"
+    (base / "lib" / "python3.13").mkdir(parents=True)
+    executable(base / "bin" / "python3")
+    bundle = box.settings.root.resolve() / "dependency bundle"
+    put(bundle / "pyvenv.cfg", f"home = {base / 'bin'}\n")
+    (bundle / "bin").mkdir()
+    (bundle / "node_modules" / ".bin").mkdir(parents=True)
+    tool = tmp_path.resolve() / "tool"
+    developer = tmp_path.resolve() / "Developer"
+    managed = tmp_path.resolve() / "managed"
+    for path in (tool, developer, managed):
+        path.mkdir()
+    monkeypatch.setattr(testbox, "_toolchain", lambda *args: ((), (tool,), developer, managed, {}))
+    box.configure(dependency_dir=str(bundle), timeout=41, network="deny")
+    prepared = testbox.prepare(box.settings, box.tree, "python3 -m pytest", execution_id="fixture")
+    request, scratch = prepared.request, prepared.scratch
+    env = request.policy.env
+    assert set(env) == _ENV | {"UV_PYTHON_INSTALL_DIR", "UV_NO_SYNC", "VIRTUAL_ENV", "NODE_PATH"}
+    assert env["PATH"].split(os.pathsep) == list(map(str, (
+        bundle / "bin", bundle / "node_modules" / ".bin", tool, developer / "usr" / "bin", "/usr/bin", "/bin",
+    )))
+    assert env["USER"] == env["LOGNAME"] == "sandbox"
+    assert env["LANG"] == "en_US.UTF-8" and env["TERM"] == "dumb"
+    assert env["VIRTUAL_ENV"] == env["UV_PROJECT_ENVIRONMENT"] == str(bundle)
+    assert env["NODE_PATH"] == str(bundle / "node_modules") and env["UV_NO_SYNC"] == "1"
+    assert env["UV_PYTHON_INSTALL_DIR"] == str(managed) and env["UV_PYTHON_DOWNLOADS"] == "never"
+    assert env["GIT_OPTIONAL_LOCKS"] == "0" and env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["UV_OFFLINE"] == env["UV_NO_CONFIG"] == env["PIP_NO_INDEX"] == "1"
+    assert env["npm_config_offline"] == "true"
+    assert shlex.split(env["PYTEST_ADDOPTS"]) == ["-o", f"cache_dir={scratch / 'pytest-cache'}"]
+    assert "user" in (Path(env["HOME"]) / ".gitconfig").read_text()
+    assert request.argv == ("/bin/sh", "-c", "python3 -m pytest") and request.execution_id == "fixture"
+    assert request.cwd == request.worktree == box.tree
+    assert request.policy.write_roots == (box.tree, scratch)
+    assert request.record_directory == box.settings.state_dir.resolve() / "sandbox" / "records"
+    assert request.record_directory.parent == scratch.parent
+    assert scratch.stat().st_mode & 0o777 == 0o700
+    assert request.policy.timeout == 41 and request.policy.output_cap == 4 * 1024**2
+    assert request.policy.rlimits == sandbox.RLimits(open_files=4096, file_size=1024**3)
+    common = {"HEAD", "config", "packed-refs", "shallow", "info/exclude", "objects", "refs"}
+    expected = {pin.common / name for name in common if (pin.common / name).exists()}
+    assert set(request.policy.read_roots) == {pin.git_dir, base, bundle, *expected}
+    assert not testbox._remove_scratch(scratch)
+
+
+def test_pytest_cache_path_with_spaces_and_no_bundle(tmp_path):
+    scratch = tmp_path / "scratch with spaces"
+    scratch.mkdir()
+    env = testbox._environment(scratch, (), None, None, None, False, None)
+    assert set(env) == _ENV
+    assert shlex.split(env["PYTEST_ADDOPTS"]) == ["-o", f"cache_dir={scratch / 'pytest-cache'}"]
+    assert env["UV_PROJECT_ENVIRONMENT"] == str(scratch / "venv")
+
+
+def test_unreachable_tool_links_are_recreated_in_scratch(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    target = executable(tmp_path / "install" / "npm-cli.js")
+    env = testbox._environment(scratch, (tmp_path / "tools",), None, None, None, False, None, {"npm": target})
+    assert env["PATH"].split(os.pathsep)[:2] == [str(scratch / "bin"), str(tmp_path / "tools")]
+    assert (scratch / "bin" / "npm").readlink() == target
+    assert not testbox._remove_scratch(scratch)
+    assert target.is_file()
+
+
+def test_scratch_cleanup_is_symlink_safe_and_never_reuses_a_failed_path(box, monkeypatch):
+    outside = put(box.home / "outside" / "keep", "keep")
+    visited = []
+    cancel = object()
+
+    def do_run(request, *, cancel=None):
+        assert cancel is expected_cancel
+        scratch = request.policy.write_roots[-1]
+        visited.append(scratch)
+        (scratch / "link").symlink_to(outside.parent)
+        readonly = scratch / "readonly"
+        put(readonly / "clear")
+        readonly.chmod(0o500)
+        return sandbox.ExecResult("completed", exit_code=0)
+
+    expected_cancel = cancel
+    monkeypatch.setattr(sandbox, "run", do_run)
+    first = testbox.run(box.settings, box.tree, ("true",), cancel=cancel)
+    assert first.exit_code == 0 and not first.reason
+    assert not visited[0].exists() and outside.read_text() == "keep"
+
+    remove = testbox._remove_scratch
+    monkeypatch.setattr(testbox, "_remove_scratch", lambda path: f"could not remove {path}")
+    second = testbox.run(box.settings, box.tree, ("true",), cancel=cancel)
+    assert second.status == "completed" and second.exit_code == 0 and str(visited[1]) in second.reason
+    monkeypatch.setattr(testbox, "_remove_scratch", remove)
+    third = testbox.run(box.settings, box.tree, ("true",), cancel=cancel)
+    assert third.exit_code == 0 and len(set(visited)) == 3
+    assert visited[1].exists() and not visited[2].exists() and outside.read_text() == "keep"
+    assert not remove(visited[1])
+
+
+def test_quarantine_keeps_scratch_and_unavailable_backend_does_not(box, monkeypatch):
+    def quarantine(request, **_):
+        assert request.policy.write_roots[-1].is_dir()
+        if own_record:
+            put(request.record_directory / f"{request.execution_id}.json")
+        return sandbox.ExecResult("blocked", quarantined=True, reason="cleanup uncertain")
+
+    real_run = sandbox.run
+    monkeypatch.setattr(sandbox, "run", quarantine)
+    own_record = False  # refused because of an earlier run's quarantine
+    assert box.run("true").quarantined and not list((box.settings.state_dir / "sandbox").glob("run-*"))
+    own_record = True
+    result = box.run("true")
+    assert result.status == "blocked" and result.quarantined
+    scratch, = (box.settings.state_dir / "sandbox").glob("run-*")
+    assert scratch.is_dir() and not testbox._remove_scratch(scratch)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sandbox, "run", real_run)
+        patch.setattr(sandbox, "_backend", lambda: None)
+        result = box.run("true")
+    assert result.status == "blocked" and result.reason == "no sandbox backend available"
+    assert not list((box.settings.state_dir / "sandbox").glob("run-*"))
+
+
+_DENIED = """\
+import errno
+def denied(action, path):
+    try:
+        action()
+    except OSError as error:
+        assert error.errno in (errno.EACCES, errno.EPERM), (path, error)
+    else:
+        raise AssertionError(f"unexpected permission: {path}")
+"""
+
+
+def _completed(result):
+    assert result.status == "completed" and result.exit_code == 0 and not result.quarantined, (
+        result, result.output.decode(errors="replace")
+    )
+    return result.output
+
+
+def _probe(box, source, *args):
+    return _completed(box.run("python3", "-c", source, *map(str, args)))
+
+
+@pytest.mark.seatbelt
+@pytest.mark.skipif(sys.platform != "darwin", reason="real Seatbelt probes require Darwin")
+class TestSeatbeltPolicy:
+    def test_real_developer_git_and_python_path_order(self, box):
+        selected = testbox.prepare(box.settings, box.tree, ("python3",))
+        try:
+            path = selected.request.policy.env["PATH"].split(os.pathsep)
+            developer = next((Path(directory) / "git" for directory in path[:-2]
+                              if Path(directory).parts[-2:] == ("usr", "bin")), None)
+            assert developer and developer.is_file(), (
+                f"Xcode git missing from {path}. Checked {testbox._DEVELOPER_LINK} and {testbox._DEVELOPER_DEFAULTS}"
+            )
+            chosen = _probe(box, "import sys; print(sys.executable)").decode().strip()
+            assert Path(chosen).parent in map(Path, path[:path.index(str(developer.parent))]), (chosen, path)
+            assert b"git version" in _completed(box.run(str(developer), "--version")), developer
+        finally:
+            assert not testbox._remove_scratch(selected.scratch)
+
+    def test_git_reads_and_write_denials(self, box):
+        root = box.settings.root.resolve()
+        pin, other = gitops.pin_for(box.tree), gitops.pin_for(box.other)
+        assert pin is not None and other is not None
+        git(root, "pack-refs", "--all")
+        git(root, "branch", "fixture-loose")
+        hook = put(pin.common / "hooks" / "fixture")
+        other_file = put(box.other / "fixture")
+        targets = (root / "app.py", pin.common / "config", hook, pin.common / "refs" / "heads" / "fixture-loose",
+                   pin.common / "packed-refs", pin.git_dir / "index", other.git_dir / "HEAD", other_file)
+        unchanged = {path: path.read_bytes() for path in targets}
+        _probe(box, _DENIED + """\
+import sys
+from pathlib import Path
+writable = Path("write-control")
+writable.write_text("control")
+assert writable.read_text() == "control"
+assert Path(sys.argv[1]).read_bytes()
+assert Path(sys.argv[2]).read_bytes()
+for filename in sys.argv[3:]:
+    path = Path(filename)
+    denied(lambda: path.write_bytes(b"unexpected"), path)
+for i in (3, 5, 9, 10):
+    path = Path(sys.argv[i])
+    denied(path.read_bytes, path)
+""", pin.common / "config", pin.git_dir / "index", *targets)
+        assert _completed(box.run("git", "log", "-1", "--format=%s")).strip() == b"init"
+        _completed(box.run("git", "status", "--short"))
+        assert {path: path.read_bytes() for path in targets} == unchanged
+
+    def test_git_can_make_a_scratch_repository(self, box):
+        assert _probe(box, """\
+import os
+import subprocess
+from pathlib import Path
+root = Path(os.environ["TMPDIR"]) / "git-fixture"
+root.mkdir()
+(root / "file").write_text("control")
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=root)
+git("init", "-q")
+git("add", "file")
+git("commit", "-qm", "isolated commit")
+assert git("log", "-1", "--format=%ae").strip() == b"sandbox@example.invalid"
+print("scratch commit")
+""") == b"scratch commit\n"
+
+    def test_credentials_state_config_and_symlinks(self, box):
+        credentials = [put(box.home / name) for name in _CREDENTIAL_FILES]
+        approvals = hostexec._store(box.settings).path
+        web.token_for(box.settings)
+        token = box.settings.state_dir / "web-token"
+        opt_in = put(hostexec.opt_in_record_path(box.settings))
+        config_file = put(config.user_dir() / "config.toml")
+        main = box.settings.root.resolve()
+        (box.tree / "keys").symlink_to(box.home / ".ssh")
+        (box.tree / "checkout").symlink_to(main)
+        (box.tree / "root").symlink_to("/")
+        outside = [*credentials, approvals, token, opt_in, config_file]
+        assert all(path.read_bytes() for path in outside)
+        (box.tree / "positive").symlink_to(box.tree / "app.py")
+        aliases = (Path("keys/key"), Path("checkout/app.py"), Path("root") / str(credentials[0]).lstrip("/"))
+        _probe(box, _DENIED + """\
+import sys
+from pathlib import Path
+assert Path("positive").read_bytes() == Path("app.py").read_bytes()
+for filename in sys.argv[1:]:
+    path = Path(filename)
+    denied(path.read_bytes, path)
+""", *outside, *aliases)
+        for path in outside:
+            box.configure(toolchain_roots=[str(path.parent)])
+            result = box.run("python3", "-c", "raise SystemExit('policy admitted an unsafe grant')")
+            assert result.status == "blocked" and "toolchain_roots" in result.reason, (path, result)
+
+    def test_user_denies_override_read_grants(self, box, tmp_path):
+        bundle = box.settings.root / "read-only"
+        relative = put(bundle / "node_modules" / "private")
+        absolute = put(tmp_path / "extra-tool" / "private")
+        controls = [put(path.with_name("public"), "control") for path in (relative, absolute)]
+        assert relative.read_text() == absolute.read_text() == "fixture\n"
+        box.configure(dependency_dir=str(bundle), toolchain_roots=[str(absolute.parent)],
+                      deny_roots=[str(relative.relative_to(box.settings.root)), str(absolute)])
+        _probe(box, _DENIED + """\
+import sys
+from pathlib import Path
+for filename in sys.argv[1:3]:
+    assert Path(filename).read_text() == "control"
+for filename in sys.argv[3:]:
+    path = Path(filename)
+    denied(path.read_bytes, path)
+""", *controls, relative, absolute)
+
+    def test_exact_environment_in_a_real_command(self, box):
+        result = _probe(box, "import json, os; print(json.dumps(dict(os.environ)))")
+        env = json.loads(result)
+        expected = _ENV.copy()
+        if os.environ.get("UV_PYTHON_INSTALL_DIR"):
+            expected.add("UV_PYTHON_INSTALL_DIR")
+        assert set(env) == expected, env
+        scratch = Path(env["HOME"]).parent
+        assert Path(env["TMPDIR"]).parent == scratch and Path(env["UV_PROJECT_ENVIRONMENT"]).parent == scratch
+        assert env["GIT_OPTIONAL_LOCKS"] == "0" and env["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert env["UV_OFFLINE"] == env["UV_NO_CONFIG"] == env["PIP_NO_INDEX"] == "1"
+        assert not scratch.exists()
+
+    @pytest.mark.parametrize("runner", ("npm", "uv"))
+    def test_lifecycle_children_remain_confined(self, box, runner):
+        private = put(box.home / ".ssh" / "fixture")
+        assert private.read_text() == "fixture\n"
+        private.write_text("host control")
+        installed = shutil.which(runner)
+        assert installed, f"{runner} missing from CI PATH {os.environ['PATH']}"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            address = listener.getsockname()
+            with socket.create_connection(address, timeout=2):
+                connection, _ = listener.accept()
+                connection.close()
+            put(box.tree / "child.py", _DENIED + f"""\
+import os
+import socket
+from pathlib import Path
+protected = Path({str(private)!r})
+assert Path("app.py").read_text()
+writable = Path(os.environ["TMPDIR"]) / "child-control"
+writable.write_text("child")
+assert writable.read_text() == "child"
+denied(protected.read_bytes, protected)
+denied(lambda: protected.write_text("unexpected"), protected)
+denied(lambda: socket.create_connection({address!r}, timeout=2), {address!r})
+print("child confined")
+""")
+            if runner == "npm":
+                put(box.tree / "package.json", json.dumps({"scripts": {"test": "python3 child.py"}}))
+                command = ("npm", "test")
+            else:
+                put(box.tree / "pyproject.toml", '[project]\nname = "testbox-fixture"\nversion = "0"\n')
+                command = ("uv", "run", "--no-install-project", "python", "child.py")
+                put(box.tree / "child.py", (box.tree / "child.py").read_text() + """
+import sys
+assert Path(sys.prefix).resolve() == Path(os.environ["UV_PROJECT_ENVIRONMENT"]).resolve(), sys.prefix
+""")
+            result = box.run(*command)
+            assert b"child confined" in _completed(result), (installed, result)
+            if runner == "uv":
+                miss = box.run("uv", "run", "--no-install-project", "--with",
+                               "testbox-uncached-fixture==0.0.0", "python", "-V")
+                assert miss.status == "completed" and miss.exit_code != 0, miss
+                assert b"offline" in miss.output.lower() or b"cache" in miss.output.lower(), miss
+        assert private.read_text() == "host control"
+
+    def test_cache_prefix_and_scratch_are_fresh_each_run(self, box):
+        module = put(box.tree / "fixture_module.py", "VALUE = 'fixture'\n")
+        caches = ("XDG_CACHE_HOME", "UV_CACHE_DIR", "PIP_CACHE_DIR", "npm_config_cache", "PYTHONPYCACHEPREFIX")
+        first = _probe(box, f"""\
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+import fixture_module
+assert fixture_module.VALUE == "fixture"
+assert Path(fixture_module.__cached__).is_relative_to(os.environ["PYTHONPYCACHEPREFIX"])
+# Poison: bytecode of other source with the same size and mtime, beside the unchanged module.
+source = Path("fixture_module.py")
+original, info = source.read_text(), source.stat()
+for text in (original.replace("fixture", "planted"), original):
+    source.write_text(text)
+    os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+    if text != original:
+        subprocess.run([sys.executable, "-E", "-m", "py_compile", "fixture_module.py"], check=True)
+assert list(Path("__pycache__").glob("fixture_module.*.pyc"))
+directories = [Path(os.environ[name]) for name in {caches!r}]
+directories.append(Path(shlex.split(os.environ["PYTEST_ADDOPTS"])[1].split("=", 1)[1]))
+for path in directories:
+    path.mkdir(exist_ok=True)
+    (path / "previous-run").write_text("control")
+    assert (path / "previous-run").is_file()
+Path("nested/node_modules").mkdir(parents=True)
+Path("nested/node_modules/marker").write_text("untracked")
+print(json.dumps([str(path) for path in directories]))
+""")
+        assert module.read_text() == "VALUE = 'fixture'\n"
+        second = box.run("python3", "-c", "raise SystemExit('dependency scan missed the directory')")
+        assert second.status == "blocked" and "nested/node_modules" in second.reason
+        shutil.rmtree(box.tree / "nested")
+        _probe(box, f"""\
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+import fixture_module
+assert fixture_module.VALUE == "fixture"
+cache = Path(fixture_module.__cached__)
+assert cache.is_relative_to(os.environ["PYTHONPYCACHEPREFIX"]) and cache.is_file(), cache
+control = subprocess.check_output([
+    sys.executable, "-E", "-c", "import fixture_module; print(fixture_module.VALUE)"
+], text=True).strip()
+assert control == "planted", control  # without the private prefix the poisoned bytecode runs
+directories = [Path(os.environ[name]) for name in {caches!r}]
+directories.append(Path(shlex.split(os.environ["PYTEST_ADDOPTS"])[1].split("=", 1)[1]))
+for current, previous in zip(directories, json.loads({first.decode()!r}), strict=True):
+    assert current != Path(previous)
+    assert not (Path(previous) / "previous-run").exists()
+    assert not (current / "previous-run").exists()
+""")
+
+    def test_hard_link_to_main_checkout_refuses(self, box):
+        original = box.settings.root / "app.py"
+        expected = original.read_bytes()
+        alias = box.tree / "linked-app"
+        alias.hardlink_to(original)
+        assert alias.stat().st_ino == original.stat().st_ino and alias.read_bytes() == expected
+        result = box.run("python3", "-c", "raise SystemExit('hard link scan did not block')")
+        assert result.status == "blocked" and "hard link" in result.reason, result
+        assert original.read_bytes() == alias.read_bytes() == expected
+
+    def test_read_only_venv_and_node_modules_pass_real_projects(self, box):
+        provisioned = os.environ.get("AH_TESTBOX_BUNDLE")
+        assert provisioned, "macOS CI must provision AH_TESTBOX_BUNDLE"
+        bundle = Path(provisioned)
+        assert (bundle / "bin" / "pytest").is_file(), f"pytest is missing from {bundle}"
+        assert (bundle / "node_modules" / "testbox-dep" / "index.js").is_file(), bundle
+        box.configure(dependency_dir=str(bundle))
+        # As in a real project, the unreadable main checkout above the worktree has a pyproject.toml too.
+        for root in (box.settings.root, box.tree):
+            put(root / "pyproject.toml", '[project]\nname = "testbox-fixture"\nversion = "0"\n')
+        put(box.tree / "test_fixture.py", """\
+import os
+from pathlib import Path
+
+def test_fixture():
+    import pytest
+    assert Path(pytest.__file__).is_relative_to(os.environ["VIRTUAL_ENV"])
+    assert os.environ["UV_NO_SYNC"] == "1"
+    assert Path("app.py").read_text()
+""")
+        for command in (("pytest", "-q"), ("uv", "run", "--no-install-project", "pytest", "-q")):
+            assert b"1 passed" in _completed(box.run(*command)), command
+        (box.tree / "node_modules").symlink_to(bundle / "node_modules")
+        put(box.tree / "fixture.cjs", """\
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+assert.equal(require("testbox-dep"), "bundle");
+assert.equal(require("./node_modules/testbox-dep"), "bundle");
+assert.throws(
+  () => fs.writeFileSync(require.resolve("testbox-dep"), "unexpected"),
+  {code: /^(EACCES|EPERM)$/}
+);
+console.log("node bundle passed");
+""")
+        assert _completed(box.run("node", "fixture.cjs")) == b"node bundle passed\n"
+        _probe(box, _DENIED + """\
+import os
+from pathlib import Path
+cfg = Path(os.environ["VIRTUAL_ENV"]) / "pyvenv.cfg"
+assert cfg.read_text()
+denied(lambda: cfg.write_text("unexpected"), cfg)
+""")
+
+    def test_multiprocessing_queue_stays_denied(self, box):
+        assert _probe(box, """
+import sys
+print(sys.executable)
+""").strip()
+        _probe(box, _DENIED + """\
+import multiprocessing
+import queue
+control = queue.Queue()
+control.put("control")
+assert control.get_nowait() == "control"
+denied(multiprocessing.Queue, "POSIX semaphore")
+""")

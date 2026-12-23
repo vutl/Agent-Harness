@@ -281,14 +281,29 @@ def _check_pin(pin: WorktreePin) -> None:
             raise GitTamperError(f"{expected / name} exists; the harness never creates a per-worktree git config")
 
 
-def verify_worktree(worktree: Path) -> Path | None:
-    """The git directory ``worktree`` is pinned to, after checking it; None when it is not a harness worktree.
-    Raises ``GitTamperError`` when ``.git`` or the registration is not what git left."""
+def verified_worktree_pin(worktree: Path, *, root: Path | None = None) -> WorktreePin | None:
+    """Check the pin, optionally requiring it to belong to the trusted main checkout ``root``."""
     pin = pin_for(worktree)
     if pin is None:
         return None
+    if root is not None:
+        trusted = _TRUSTED.get(_real(root))
+        if trusted is None or pin.common != trusted.common:
+            return None
     _check_pin(pin)
-    return pin.git_dir
+    return pin
+
+
+def verify_worktree(worktree: Path) -> Path | None:
+    """The verified git directory, or None when there is no pin."""
+    pin = verified_worktree_pin(worktree)
+    return pin.git_dir if pin else None
+
+
+def sibling_worktrees(pin: WorktreePin) -> tuple[Path, ...]:
+    """Other registered paths from the same trusted git directory."""
+    return tuple(path for _, tree in _registered_worktrees(pin.common)
+                 if (path := _real(tree)) != pin.worktree)
 
 
 def expected_git_dir(worktree: Path) -> Path | None:
