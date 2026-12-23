@@ -8,6 +8,11 @@ child ``git status`` inside ``sub/`` that follows ``sub/.git`` (a file a worker 
 ``filter.*`` of the git directory it points at. They go through ``GIT_CONFIG_COUNT`` / ``GIT_CONFIG_KEY_n`` /
 ``GIT_CONFIG_VALUE_n``, which beat every config file, so a program that runs git for us (``gh``, a chat session's
 shell) gets them too.
+
+They do not beat a ``submodule.<name>.ignore`` in the work tree's ``.gitmodules`` (``ignore = none`` makes
+``git status`` and ``git diff`` look inside the submodule whatever ``diff.ignoreSubmodules`` says); only
+``--ignore-submodules`` on the command line does. So a worktree with a populated gitlink is never given to such a
+program (``gitops.git_environment`` raises).
 """
 
 from __future__ import annotations
@@ -17,6 +22,8 @@ GIT_SAFE_CONFIG = (
     ("diff.ignoreSubmodules", "all"), ("submodule.recurse", "false"), ("status.submoduleSummary", "false"),
     ("core.fsmonitor", ""), ("core.hooksPath", "/dev/null"),
     ("push.recurseSubmodules", "no"), ("fetch.recurseSubmodules", "no"),
+    # git never discovers a bare repository a worker wrote into a subdirectory (``cd sub && git status``).
+    ("safe.bareRepository", "explicit"),
 )
 
 

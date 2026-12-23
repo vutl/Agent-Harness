@@ -269,6 +269,7 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
         return _halt_node(ctx, node, g.NEEDS_HUMAN, f"history_unverifiable:{node_id}", unverifiable)
     if _merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified:
         raise NeedsHuman("integration worktree is not at the verified head; run recovery first")
+    gitops.block_populated_gitlinks(ctx.worktree)  # a planted ``.git`` under a gitlink: removed, the node is blocked
 
     store.record_effect(fence, key, "started", node=node_id, kind="merge")
     merge = gitops.git_process("merge", "--no-ff", "--no-commit", "--no-verify", child, cwd=ctx.worktree)
@@ -316,6 +317,7 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     ctx.log_dir.mkdir(parents=True, exist_ok=True)
     log = ctx.log_dir / f"integrate.{node_id}.a{attempt['n']}.log"
     result: TestOutcome = run_tests_outcome(settings, ctx.worktree, log)
+    gitops.block_populated_gitlinks(ctx.worktree)  # the tests ran code: no ``.git`` under a gitlink may be left
     drift = _drift(ctx, tree, head)
     if drift:
         _restore(ctx, verified)

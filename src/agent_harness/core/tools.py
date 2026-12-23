@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .. import gitsafe
+from .. import gitops, gitsafe
 from . import shell_policy
 from .providers import ToolCall, ToolSpec
 
@@ -294,9 +294,23 @@ def git_safe_env(env: dict[str, str]) -> dict[str, str]:
     return gitsafe.git_config_env(env)
 
 
+def bash_environment(root: Path) -> dict[str, str]:
+    """The environment of a chat session's shell in ``root``: the one the harness gives ``gh``
+    (``gitops.git_environment``: in a harness worktree the pinned git directory, literal pathspecs and
+    ``GIT_SAFE_CONFIG``), without secrets. The scrub comes first: ``GIT_CONFIG_KEY_n`` looks like a credential to it,
+    and the config is added afterwards.
+
+    A tampered worktree (``.git`` replaced, a populated gitlink, no pin) raises ``ToolError``: the shell does not
+    run unpinned, because the ``git status`` / ``git diff`` a model starts unasked would follow a planted ``.git``."""
+    try:
+        return git_safe_env(scrub_env(gitops.git_environment(root)))
+    except gitops.GitError as error:
+        raise ToolError(f"not running a command in this worktree: {error}") from None
+
+
 def tool_bash(ctx: Context, command: str, timeout: int | None = None) -> str:
     seconds = min(int(timeout or ctx.bash_timeout), 600)
-    env = git_safe_env(scrub_env(dict(os.environ)))
+    env = bash_environment(ctx.root)
     process = subprocess.Popen(command, shell=True, cwd=ctx.root, env=env, stdout=subprocess.PIPE,  # noqa: S602
                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
                                start_new_session=True)

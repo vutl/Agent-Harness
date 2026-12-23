@@ -133,6 +133,54 @@ def test_ordinary_git_is_not_caught_by_the_abbreviation_rule(command, root):
     assert decide(command, root) == "allow", command
 
 
+# Round 4: an abbreviation counts from two characters after ``--`` (``--op`` is ``--open-files-in-pager`` in
+# ``git grep``, ``--ou`` is ``--output``), and ``-O`` bundled with other short options of ``git grep`` is the
+# same pager.
+SHORT_ABBREVIATIONS = [
+    "git grep --op less x", "git grep --ope=less x", "git grep --open-files-in-pager=less x", "git log --ou=x",
+    "git diff --ou x", "git status --ig=none", "git status --su", "git log --re", "git grep -lOsh x",
+    "git grep -Osh x", "git grep -nO less x", "git grep -iIOl x", "git --no-pager grep -lOsh x",
+]
+
+
+@pytest.mark.parametrize("command", SHORT_ABBREVIATIONS)
+def test_two_character_abbreviations_and_a_bundled_pager_option_are_asked_never_allowed(command, root):
+    assert decide(command, root) in ("ask", "deny"), command
+    policy = {**t.DEFAULT_POLICY, "bash(git *)": "allow"}  # even when the whole git family is allowed
+    assert decide(command, root, policy) in ("ask", "deny"), command
+
+
+def test_the_option_helpers_for_round_4():
+    assert sp.git_option_risky("--op") and sp.git_option_risky("--ou") and sp.git_option_risky("--ou=x")
+    assert not sp.git_option_risky("--o") and not sp.git_option_risky("--oneline")  # too short / not a prefix
+    assert sp.git_grep_opens_pager(["-lOsh", "x"]) and sp.git_grep_opens_pager(["-O"])
+    assert not sp.git_grep_opens_pager(["-n", "x"]) and not sp.git_grep_opens_pager(["-l", "--", "-lOsh"])
+    assert not sp.git_grep_opens_pager(["x", "--count", "--", "-O"])
+
+
+@pytest.mark.parametrize("command", ["git grep -n pattern", "git grep -l --count pattern", "git grep -i -e pattern",
+                                     "git grep -nI pattern -- src"])
+def test_ordinary_git_grep_is_still_allowed_when_a_user_allows_it(command, root):
+    policy = {**t.DEFAULT_POLICY, "bash(git grep*)": "allow"}
+    assert decide(command, root, policy) == "allow", command
+
+
+@pytest.mark.parametrize("command", ["git status", "git diff --stat HEAD~1", "git log --oneline --reverse -3",
+                                     "git show --stat HEAD", "git diff --name-only", "git log --graph --decorate"])
+def test_ordinary_read_only_git_is_allowed_with_two_character_abbreviations_checked(command, root):
+    assert decide(command, root) == "allow", command
+
+
+def test_gitmodules_is_a_protected_write_that_needs_a_terminal(root):
+    assert ".gitmodules" in sp.PROTECTED_WRITE
+    for path in (".gitmodules", ".GitModules"):  # at the root, like every other entry of ``PROTECTED_WRITE``
+        for tool, arguments in (("write", {"path": path, "content": "x"}),
+                                ("edit", {"path": path, "old_string": "a", "new_string": "b"})):
+            call = ToolCall("1", tool, arguments)
+            assert t.decide(dict(t.DEFAULT_POLICY), call, root) == "ask", (tool, path)
+            assert t.needs_terminal(call, root), (tool, path)
+
+
 def test_the_refresh_rule_looks_only_at_options_of_add_and_commit(root):
     for argv in (["git", "commit", "-m", "fix a bug"], ["git", "commit", "--amend", "-m", "x"],
                  ["git", "add", "app.py"], ["git", "add", "--", "-u"], ["git", "status", "-uno"],

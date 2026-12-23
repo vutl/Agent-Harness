@@ -61,8 +61,9 @@ GIT_RISKY = re.compile(r"^(--output(=|$)|--ext-diff$|--textconv$|-c$|-C$|--confi
                        r"|--receive-pack|--git-dir|--work-tree|--open-files-in-pager|-O"
                        r"|--ignore-su|--rec|--sub)")
 # git accepts any unambiguous abbreviation of a long option on a parse-options command (``status``, ``add``,
-# ``commit``, ``rm``, ``stash``, ``clean`` ...): ``--ignore-=none`` is ``--ignore-submodules=none``. So a long option
-# whose name (the part before ``=``) is a prefix, three characters or longer after ``--``, of one of these is risky.
+# ``commit``, ``rm``, ``stash``, ``clean``, ``grep`` ...): ``--ignore-=none`` is ``--ignore-submodules=none`` and
+# ``--op`` is ``--open-files-in-pager`` in ``git grep``. So a long option whose name (the part before ``=``) is a
+# prefix, two characters or longer after ``--``, of one of these is risky.
 GIT_RISKY_LONG = ("--ignore-submodules", "--recurse-submodules", "--submodule", "--output", "--ext-diff",
                   "--textconv", "--config-env", "--exec-path", "--upload-pack", "--receive-pack", "--git-dir",
                   "--work-tree", "--open-files-in-pager")
@@ -78,7 +79,18 @@ def git_option_risky(arg: str) -> bool:
     if not arg.startswith("--"):
         return False
     name = arg.split("=", 1)[0]
-    return len(name) >= 5 and any(option.startswith(name) for option in GIT_RISKY_LONG)
+    return len(name) >= 4 and any(option.startswith(name) for option in GIT_RISKY_LONG)
+
+
+def git_grep_opens_pager(args: list[str]) -> bool:
+    """``git grep -O`` / ``--open-files-in-pager`` runs a program on the matching files. The long form is caught by
+    ``git_option_risky``; this is the short one bundled with others (``-lOsh``). Only arguments before ``--`` count."""
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("-") and not arg.startswith("--") and "O" in arg[1:]:
+            return True
+    return False
 
 
 def git_refreshes_gitlinks(args: list[str], sub: str) -> bool:
@@ -112,8 +124,8 @@ CREDENTIAL_STORES = (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".c
 # Paths inside the working directory that change what runs later or what is permitted. Compared
 # case-insensitively (macOS and Windows file systems are); a ".git" component at any depth counts.
 PROTECTED_WRITE = (".agent-harness", ".claude", ".codex", ".github/workflows", ".github/actions", ".envrc",
-                   ".mcp.json", ".vscode/tasks.json", ".vscode/settings.json", ".husky", ".pre-commit-config.yaml",
-                   "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS")
+                   ".gitmodules", ".mcp.json", ".vscode/tasks.json", ".vscode/settings.json", ".husky",
+                   ".pre-commit-config.yaml", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS")
 # Test runners execute code from the repository. Before the session edits anything that is the user's
 # code; after an edit it is code the agent wrote, so the allow rule turns into ask (``tests_after_edit``).
 TEST_RUNNERS = ("python -m pytest", "pytest", "uv run pytest", "npm test", "go test", "cargo test")
@@ -367,6 +379,8 @@ def guard_arguments(argv: list[str], root: Path | None) -> tuple[str, str]:
         sub = next((arg for arg in args if not arg.startswith("-")), "")
         if git_refreshes_gitlinks(args[args.index(sub) + 1:] if sub else [], sub):
             return "ask", f"git {sub} that refreshes every tracked submodule"
+        if sub == "grep" and git_grep_opens_pager(args[args.index(sub) + 1:]):
+            return "ask", "git grep -O runs a program on the matching files"
         if sub == "branch":
             rest = args[args.index("branch") + 1:]
             if any(not GIT_BRANCH_LIST_FLAGS.match(arg) for arg in rest):

@@ -11,6 +11,7 @@ plain git (the control), then shown not to work through the harness.
 import ast
 import os
 import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -21,7 +22,7 @@ import pytest
 from agent_harness import cli, config, engines, gitops, gitsafe, pipeline, ship
 from agent_harness.core import tools as t
 from agent_harness.core.providers import ToolCall
-from conftest import git, tamper_git_dir
+from conftest import TAMPER_MODES, git, tamper_git_dir
 
 # A commit made with these is the same commit everywhere: the gitlink in the base and the repository planted in a
 # worktree must name one hash, or git sees a changed submodule.
@@ -179,13 +180,21 @@ def test_a_nested_repository_below_a_tracked_directory_is_refused_too(settings, 
 # --- route B: the repository has a submodule ----------------------------------------------------------------
 
 
-def test_a_worker_planted_submodule_directory_is_listed_as_refused_and_nothing_runs(
+def test_a_worker_planted_submodule_directory_blocks_the_round_and_nothing_runs(
         repo, settings, route_b, sentinel, tmp_path):
     victim = route_b
     assert not any(path.startswith("sub") for _status, path in gitops.changed_paths(victim.path))
+    assert gitops.populated_gitlinks(victim.path) == ["sub"]
+    # Round 4: a populated gitlink is no longer only refused. The planted ``.git`` is removed and the run is blocked
+    # before anything is staged.
+    with pytest.raises(gitops.NestedRepositoryError, match="sub"):
+        gitops.stage_safely(settings, victim.path)
+    assert not os.path.lexists(victim.path / "sub" / ".git") and gitops.populated_gitlinks(victim.path) == []
+    assert gitops.git("diff", "--cached", "--name-only", cwd=victim.path) == ""  # nothing was staged
+    assert not sentinel.exists()
+    # the next round goes on from there: the gitlink is what the base had, and nothing is refused any more
     staged = gitops.stage_safely(settings, victim.path)
-    assert staged.staged == ["new.txt"]
-    assert staged.refused == [("sub", gitops.NESTED_REASON)]  # reported, although git sees no change there
+    assert staged.staged == ["new.txt"] and staged.refused == []
     assert not sentinel.exists()
     assert gitops.unsafe_staged(settings, victim.path) == []
     assert gitops.drop_staged_gitlinks(victim.path) == []
@@ -194,7 +203,7 @@ def test_a_worker_planted_submodule_directory_is_listed_as_refused_and_nothing_r
 
     touch(victim.path / "sub" / "f.txt")
     (victim.path / "second.txt").write_text("two\n")
-    assert stage_and_commit(settings, victim, "round 2") == [f"sub ({gitops.NESTED_REASON})"]
+    assert stage_and_commit(settings, victim, "round 2") == []
     every_read_path(settings, victim, tmp_path)
     assert not sentinel.exists()
     # the gitlink is exactly what the base had; the worker's changes inside the submodule are in no commit
@@ -211,7 +220,9 @@ def test_merge_abort_reset_clean_and_removal_run_nothing_in_a_populated_submodul
     (other / "other.txt").write_text("other\n")
     gitops.stage_safely(settings, other)
     assert gitops.commit_if_staged(other, "other", settings=settings)
-    gitops.stage_safely(settings, victim.path)
+    # not ``stage_safely``: it would end the run on the populated gitlink (round 4). These are the operations a git
+    # that is not the harness's staging runs there, so the one file is added by hand, exactly as ``stage_safely`` did.
+    gitops.git("add", "--", "new.txt", cwd=victim.path)
     gitops.commit_if_staged(victim.path, "mine", settings=settings)
 
     merge = gitops.git_process("merge", "--no-ff", "--no-commit", "--no-verify", other_branch, cwd=victim.path)
@@ -269,6 +280,11 @@ def test_a_gitlink_in_the_index_blocks_the_round_and_is_removed_with_update_inde
     assert "sub" not in gitops.git("ls-files", "-s", cwd=victim.path)
     assert git(repo, "rev-parse", victim.branch) == victim.base  # nothing was committed
     assert not sentinel.exists()
+    assert not os.path.lexists(victim.path / "sub" / ".git")  # round 4: the planted ``.git`` is removed as well
+    # With that ``.git`` gone, ``sub/`` is an ordinary directory of untracked files, and a later round would stage them
+    # (the dropped gitlink is in neither the index nor HEAD any more). The test clears it so that the next round is
+    # about ``new.txt`` alone, as it was before round 4, when ``sub/`` stayed a refused nested repository.
+    shutil.rmtree(victim.path / "sub")
     # the next round finds it gone and goes on
     pipeline.stage_and_commit(settings, victim.path, "round", SimpleNamespace(log=logs.append))
     assert git(repo, "rev-list", "--count", f"{victim.base}..{victim.branch}") == "1"
@@ -323,7 +339,8 @@ def test_the_chat_tools_git_is_given_the_same_settings_through_the_environment(t
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "none")
     ctx = t.Context(root=tmp_path)
     for key, value in (("diff.ignoreSubmodules", "all"), ("submodule.recurse", "false"),
-                       ("status.submoduleSummary", "false"), ("core.hooksPath", "/dev/null")):
+                       ("status.submoduleSummary", "false"), ("core.hooksPath", "/dev/null"),
+                       ("safe.bareRepository", "explicit")):
         assert t.tool_bash(ctx, f"git config --get {key}").strip() == value
     assert t.tool_bash(ctx, "git config --get core.fsmonitor").strip() == ""
     env = t.git_safe_env({"PATH": "/bin", "GIT_CONFIG_COUNT": "9", "GIT_CONFIG_KEY_8": "x", "GIT_CONFIG_VALUE_8": "y"})
@@ -331,10 +348,24 @@ def test_the_chat_tools_git_is_given_the_same_settings_through_the_environment(t
     assert env["PATH"] == "/bin"
 
 
+CHAT_GIT = ("git status", "git status --short", "git diff", "git diff HEAD", "git log --stat -1",
+            "git show --stat HEAD")
+
+
 def test_chat_tool_git_in_a_session_worktree_runs_nothing_in_a_populated_submodule(route_b, sentinel):
+    """Round 4: with a populated gitlink the shell is not started at all (an error result), whatever ``.gitmodules``
+    says; once the planted ``.git`` is gone the same commands run, pinned, and still run nothing."""
+    write_gitmodules(route_b.path)
     ctx = t.Context(root=route_b.path)
-    for command in ("git status", "git status --short", "git diff", "git diff HEAD", "git log --stat -1",
-                    "git show --stat HEAD"):
+    for command in CHAT_GIT + ("ls",):  # ``ls`` is allowed by the policy too: nothing runs, not even that
+        out, is_error = t.run_tool(ctx, ToolCall("b", "bash", {"command": command}), t.tool_set("edit"))
+        assert is_error and "populated" in out and "app.py" not in out, command
+        assert not sentinel.exists(), command
+    with pytest.raises(t.ToolError, match="populated"):
+        t.tool_bash(ctx, "touch ran.txt")
+    assert not (route_b.path / "ran.txt").exists() and not sentinel.exists()
+    (route_b.path / "sub" / ".git").unlink()
+    for command in CHAT_GIT:
         _out, is_error = t.run_tool(ctx, ToolCall("b", "bash", {"command": command}), t.tool_set("edit"))
         assert not is_error, command
         assert not sentinel.exists(), command
@@ -473,6 +504,11 @@ def test_files_named_like_patterns_are_staged_as_literal_paths_and_never_touch_t
         (victim.path / name).write_text(f"{name}\n")
     tracked = set(filter(None, gitops.git("ls-files", "-z", cwd=victim.path).split("\0")))
     link_before = gitops.git("ls-files", "-s", "--", "sub", cwd=victim.path)
+    if route == "route_b":  # round 4: a populated gitlink blocks the round (and loses its ``.git``) before any staging
+        with pytest.raises(gitops.NestedRepositoryError):
+            gitops.stage_safely(settings, victim.path)
+        assert not os.path.lexists(victim.path / "sub" / ".git") and not sentinel.exists()
+        assert set(filter(None, gitops.git("ls-files", "-z", cwd=victim.path).split("\0"))) == tracked
     result = gitops.stage_safely(settings, victim.path)
     assert not sentinel.exists()
     # every odd name is accounted for, the same way in both routes: staged as itself, or refused
@@ -490,6 +526,9 @@ def test_files_named_like_patterns_are_staged_as_literal_paths_and_never_touch_t
 def test_a_deleted_tracked_file_named_like_a_pattern_is_removed_alone(settings, route_b, sentinel):
     victim = route_b
     (victim.path / "s*").write_text("star\n")
+    with pytest.raises(gitops.NestedRepositoryError):  # round 4: the populated gitlink blocks the first round
+        gitops.stage_safely(settings, victim.path)
+    assert not os.path.lexists(victim.path / "sub" / ".git") and not sentinel.exists()
     assert gitops.stage_safely(settings, victim.path).staged == ["new.txt", "s*"]
     assert gitops.commit_if_staged(victim.path, "add s*", settings=settings)
     (victim.path / "s*").unlink()
@@ -505,15 +544,17 @@ def test_the_environment_for_gh_has_the_pin_the_submodule_settings_and_literal_p
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "diff.ignoreSubmodules")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "none")
     monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'diff.ignoreSubmodules=none'")
+    (route_b.path / "sub" / ".git").unlink()  # round 4: with a populated gitlink there is no environment at all
     wanted = {("diff.ignoreSubmodules", "all"), ("submodule.recurse", "false"), ("status.submoduleSummary", "false"),
               ("core.fsmonitor", ""), ("core.hooksPath", "/dev/null"), ("push.recurseSubmodules", "no"),
-              ("fetch.recurseSubmodules", "no")}
+              ("fetch.recurseSubmodules", "no"), ("safe.bareRepository", "explicit")}
     for cwd in (route_b.path, repo):
         env = gitops.git_environment(cwd)
         pairs = [(env[f"GIT_CONFIG_KEY_{index}"], env[f"GIT_CONFIG_VALUE_{index}"])
                  for index in range(int(env["GIT_CONFIG_COUNT"]))]
         assert tuple(pairs) == gitsafe.GIT_SAFE_CONFIG and wanted <= set(pairs)
-        assert "GIT_CONFIG_KEY_7" not in env and "GIT_CONFIG_PARAMETERS" not in env
+        # (was ``GIT_CONFIG_KEY_7``: the list has one more entry now, ``safe.bareRepository``)
+        assert f"GIT_CONFIG_KEY_{len(gitsafe.GIT_SAFE_CONFIG)}" not in env and "GIT_CONFIG_PARAMETERS" not in env
         assert env["GIT_LITERAL_PATHSPECS"] == "1"
     assert gitops.git_environment(route_b.path)["GIT_DIR"] == str(gitops.expected_git_dir(route_b.path))
     assert gitops.git_environment(route_b.path)["GIT_WORK_TREE"] == str(route_b.path.resolve())
@@ -521,6 +562,7 @@ def test_the_environment_for_gh_has_the_pin_the_submodule_settings_and_literal_p
 
 FAKE_GH = """#!/bin/sh
 # what ``gh`` does: it runs git in its working directory (remotes, branch, status of the checkout)
+echo started >> "$(dirname "$0")/gh-started"
 git status --porcelain >/dev/null 2>&1
 git diff --stat >/dev/null 2>&1
 git config --get diff.ignoreSubmodules
@@ -544,9 +586,19 @@ def test_control_a_gh_started_in_the_worktrees_own_environment_runs_the_planted_
 
 
 def test_a_gh_that_runs_git_in_a_worktree_with_a_submodule_runs_nothing(route_b, sentinel, fake_gh):
+    """Round 4: ``gh`` is not started at all in a worktree with a populated gitlink (its git would follow the planted
+    ``.git`` when ``.gitmodules`` says ``ignore = none``); once that ``.git`` is gone it runs, with the settings."""
+    write_gitmodules(route_b.path)
+    started = fake_gh.parent / "gh-started"
+    with pytest.raises(gitops.NestedRepositoryError, match="sub"):
+        ship.gh("pr", "list", cwd=route_b.path)
+    with pytest.raises(gitops.NestedRepositoryError):
+        ship.gh_ready(route_b.path)
+    assert not started.exists() and not sentinel.exists()
+    (route_b.path / "sub" / ".git").unlink()
     done = ship.gh("pr", "list", cwd=route_b.path)
     assert done.stdout.strip() == "all"  # the settings reached the git that ``gh`` started
-    assert not sentinel.exists()
+    assert started.exists() and not sentinel.exists()
     assert ship.gh_ready(route_b.path)[0] is True
     assert not sentinel.exists()
 
@@ -621,3 +673,159 @@ def test_project_root_from_inside_a_harness_worktree_needs_no_trust_and_never_ru
     assert config.load(worktree).root == repo
     assert gitops._TRUSTED  # and the registry is there again
     assert not sentinel.exists()
+
+
+# --- round 4: ``.gitmodules`` ``ignore``, a populated gitlink blocks, the chat tool's git is pinned ---------
+
+
+def write_gitmodules(path: Path) -> None:
+    """What decides, per submodule, whether git looks inside it: ``ignore = none`` beats ``diff.ignoreSubmodules``."""
+    (path / ".gitmodules").write_text('[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n')
+
+
+@pytest.mark.parametrize("how", ["environment", "dash-c"])
+def test_control_gitmodules_ignore_none_beats_the_ignore_submodules_default(route_b, sentinel, how):
+    """The attack of round 4: the settings of ``GIT_SAFE_CONFIG`` (through ``GIT_CONFIG_COUNT`` or ``-c``) do not stop
+    ``git status`` from looking inside a submodule that ``.gitmodules`` marks ``ignore = none``."""
+    write_gitmodules(route_b.path)
+    argv, env = ["git"], dict(os.environ)
+    if how == "environment":
+        env = gitsafe.git_config_env(env)
+    else:
+        argv += ["-c", "diff.ignoreSubmodules=all"]
+    subprocess.run([*argv, "status", "--porcelain"], cwd=route_b.path, env=env, capture_output=True, check=False)
+    assert sentinel.exists()
+
+
+def test_control_the_command_line_option_beats_gitmodules(route_b, sentinel):
+    """What the harness's own calls pass: the two forms stay safe next to ``ignore = none``."""
+    write_gitmodules(route_b.path)
+    for argv in (["status", "--porcelain", gitops.SUBMODULES_SKIP],
+                 ["diff", "--cached", "--raw", gitops.SUBMODULES_SEE, "HEAD"]):
+        subprocess.run(["git", *argv], cwd=route_b.path, capture_output=True, check=False)
+    assert not sentinel.exists()
+
+
+@pytest.mark.parametrize("mode", ["file", "directory", "symlink"])
+def test_stage_and_commit_blocks_on_a_populated_gitlink_and_removes_the_planted_git(
+        repo, settings, route_b, sentinel, tmp_path, mode):
+    victim = route_b
+    write_gitmodules(victim.path)
+    dotgit = victim.path / "sub" / ".git"
+    keep = tmp_path / "keep"  # what a symlinked ``.git`` points at: it must still be there afterwards
+    keep.mkdir()
+    (keep / "x.txt").write_text("x\n")
+    if mode == "directory":
+        dotgit.unlink()
+        dotgit.mkdir()
+        (dotgit / "config").write_text("[core]\n")
+    elif mode == "symlink":
+        dotgit.unlink()
+        dotgit.symlink_to(keep)
+    assert os.path.lexists(dotgit) and gitops.populated_gitlinks(victim.path) == ["sub"]
+    logs = []
+    with pytest.raises(gitops.NestedRepositoryError, match="sub") as caught:
+        pipeline.stage_and_commit(settings, victim.path, "round", SimpleNamespace(log=logs.append))
+    assert caught.value.blocked_by == "nested_repository"
+    assert not os.path.lexists(dotgit) and gitops.populated_gitlinks(victim.path) == []
+    assert (keep / "x.txt").read_text() == "x\n"  # a link is removed as a link, never followed
+    assert gitops.git("diff", "--cached", "--name-only", cwd=victim.path) == ""  # nothing was staged
+    assert git(repo, "rev-parse", victim.branch) == victim.base  # nothing was committed
+    assert not sentinel.exists()
+
+
+def test_a_symlink_in_place_of_the_gitlink_directory_is_removed_as_a_link(route_b, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".git").write_text("gitdir: nowhere\n")
+    shutil.rmtree(route_b.path / "sub")
+    (route_b.path / "sub").symlink_to(other)
+    assert gitops.populated_gitlinks(route_b.path) == ["sub"]
+    assert gitops.remove_planted_git(route_b.path, "sub") is True
+    assert not os.path.lexists(route_b.path / "sub") and (other / ".git").exists()  # the target is untouched
+    assert gitops.populated_gitlinks(route_b.path) == []
+
+
+def test_the_environment_for_gh_is_refused_in_a_worktree_with_a_populated_gitlink(repo, route_b):
+    write_gitmodules(route_b.path)
+    for cwd in (route_b.path, route_b.path / "sub"):
+        with pytest.raises(gitops.NestedRepositoryError, match="sub"):
+            gitops.git_environment(cwd)
+    assert gitops.git_environment(repo)["GIT_LITERAL_PATHSPECS"] == "1"  # the main checkout is no worktree
+    (route_b.path / "sub" / ".git").unlink()
+    assert gitops.git_environment(route_b.path / "sub")["GIT_WORK_TREE"] == str(route_b.path.resolve())
+
+
+def test_a_run_whose_executor_plants_a_git_under_a_submodule_of_the_base_ends_blocked(
+        repo, settings, monkeypatch, sentinel, capsys, foreground, tmp_path):
+    sha = plant_nested_repo(tmp_path / "scratch" / "sub", sentinel)
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},sub")
+    git(repo, "commit", "-q", "-m", "add the submodule")
+    (repo / "sub").mkdir()  # the main checkout has the (empty) submodule directory, as after a clone
+    seen = []
+    approve = '{"verdict": "approve", "issues": []}'
+
+    def run_role(settings, role, prompt, *, cwd=None, schema=None, **kwargs):
+        seen.append(role)
+        if role == "executor":
+            assert plant_nested_repo(Path(cwd) / "sub", sentinel) == sha
+            write_gitmodules(Path(cwd))
+            (Path(cwd) / "new.txt").write_text("change\n")
+        text = {"planner": "# Plan\nadd new.txt", "plan_review": approve, "reviewer": approve}.get(role, "done")
+        return engines.CallResult(ok=True, text=text, role=role, model="fake", account="t", seconds=0, log_path=None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    args = cli.build_parser().parse_args(["do", "--run-id", "populated", "task"])
+    assert cli.cmd_do(args, settings) == 1
+    meta = pipeline.load_run(settings, "populated")
+    assert meta["status"] == "blocked" and meta["blocked_by"] == "nested_repository" and "sub" in meta["reason"]
+    assert not sentinel.exists() and "reviewer" not in seen
+    assert git(settings.root, "rev-parse", meta["branch"]) == meta["base"]  # nothing was committed
+    assert not os.path.lexists(Path(meta["worktree"]) / "sub" / ".git")
+    assert "blocked:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", TAMPER_MODES)
+def test_the_chat_tool_runs_nothing_in_a_worktree_with_a_tampered_git(repo, settings, sentinel, mode):
+    worktree, _base, _branch = gitops.create_worktree(settings, "chat-tamper")
+    tamper_git_dir(worktree, sentinel, mode)
+    out, is_error = t.run_tool(t.Context(root=worktree), ToolCall("b", "bash", {"command": "git status"}),
+                               t.tool_set("edit"))
+    assert is_error and "not running a command in this worktree" in out
+    assert not sentinel.exists()
+
+
+def test_the_chat_tool_runs_git_pinned_to_the_registered_git_directory_without_secrets(repo, settings, monkeypatch):
+    monkeypatch.setenv("MY_API_KEY", "secret-value")
+    worktree, _base, _branch = gitops.create_worktree(settings, "chat-pin")
+    ctx = t.Context(root=worktree)
+    out = t.tool_bash(ctx, "git rev-parse --absolute-git-dir")
+    assert Path(out.strip()).resolve() == gitops.expected_git_dir(worktree).resolve()
+    env = t.bash_environment(worktree)
+    assert "MY_API_KEY" not in env and env["GIT_LITERAL_PATHSPECS"] == "1"
+    assert env["GIT_CONFIG_COUNT"] == str(len(gitsafe.GIT_SAFE_CONFIG)) and env["GIT_CONFIG_KEY_0"]
+    assert t.tool_bash(ctx, "echo $MY_API_KEY").strip() == ""
+
+
+def test_gitmodules_is_a_protected_path_and_is_never_staged(repo, settings):
+    from agent_harness.core import shell_policy
+
+    worktree, _base, _branch = gitops.create_worktree(settings, "gm")
+    write_gitmodules(worktree)
+    (worktree / "x.txt").write_text("x\n")
+    result = gitops.stage_safely(settings, worktree)
+    assert result.staged == ["x.txt"] and (".gitmodules", "protected path") in result.refused
+    assert ".gitmodules" in settings.protect() and ".gitmodules" in shell_policy.PROTECTED_WRITE
+    assert gitops.git("diff", "--cached", "--name-only", cwd=worktree) == "x.txt"
+
+
+def test_safe_bare_repository_explicit_makes_git_ignore_a_bare_repository_in_a_directory(tmp_path):
+    """A worker may write a bare repository into a subdirectory; with ``explicit`` git does not discover it."""
+    bare = tmp_path / "trap"
+    run(["git", "init", "-q", "--bare", str(bare)], tmp_path)
+    assert gitsafe.GIT_SAFE_CONFIG[-1] == ("safe.bareRepository", "explicit")
+    control = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=bare, capture_output=True, text=True)
+    assert control.returncode == 0  # control: plain git finds the repository
+    guarded = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=bare, capture_output=True, text=True,
+                             env=gitsafe.git_config_env(dict(os.environ)))
+    assert guarded.returncode != 0 and "bare repository" in guarded.stderr

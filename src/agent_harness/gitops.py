@@ -34,6 +34,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -324,12 +325,23 @@ def _environment(cwd: Path, pin: WorktreePin | None) -> dict[str, str]:
 
 
 def git_environment(cwd: Path) -> dict[str, str]:
-    """The environment for any program that starts git in ``cwd`` (``gh`` reads remotes and the branch through it):
-    the pinned one when ``cwd`` is a harness worktree, after the same check ``git_process`` makes, and the settings
-    that stop git from looking inside a submodule or running a hook (``gitsafe.GIT_SAFE_CONFIG``, through
-    ``GIT_CONFIG_COUNT``: such a program cannot be given ``-c``), with literal pathspecs. Any ``GIT_CONFIG_*`` the
-    caller exported is replaced."""
-    return gitsafe.git_config_env(_environment(cwd, _checked_pin(cwd)))
+    """The environment for any program that starts git in ``cwd`` (``gh`` reads remotes and the branch through it, the
+    chat tool's shell runs git through it): the pinned one when ``cwd`` is a harness worktree, after the same check
+    ``git_process`` makes, and the settings that stop git from looking inside a submodule or running a hook
+    (``gitsafe.GIT_SAFE_CONFIG``, through ``GIT_CONFIG_COUNT``: such a program cannot be given ``-c``), with literal
+    pathspecs. Any ``GIT_CONFIG_*`` the caller exported is replaced.
+
+    A harness worktree with a populated gitlink (``populated_gitlinks``) gets no environment:
+    ``NestedRepositoryError``. A ``submodule.<name>.ignore`` in the worktree's ``.gitmodules`` beats the
+    ``diff.ignoreSubmodules`` of the environment, so a program that runs ``git status`` or ``git diff`` there starts a
+    child git that follows the planted ``.git``. Only the harness's own calls (``--ignore-submodules=all`` on the
+    command line) are safe in such a worktree."""
+    pin = _checked_pin(cwd)
+    if pin is not None:
+        populated = populated_gitlinks(pin.worktree)
+        if populated:
+            raise NestedRepositoryError(_populated_message(populated, "not running git, gh or a shell through it"))
+    return gitsafe.git_config_env(_environment(cwd, pin))
 
 
 def _checked_pin(cwd: Path) -> WorktreePin | None:
@@ -655,6 +667,62 @@ def gitlink_paths(cwd: Path) -> set[str]:
     return found
 
 
+def populated_gitlinks(cwd: Path) -> list[str]:
+    """Gitlink paths (index or HEAD) whose work-tree directory has a ``.git`` (a file, a directory or a symlink).
+
+    In that state git starts a child ``git status`` inside the directory. ``git worktree add`` never populates a
+    submodule, so in a harness worktree it is something a worker did. ``cwd`` is the root of the work tree."""
+    return sorted(link for link in gitlink_paths(cwd) if os.path.lexists(cwd / link / ".git"))
+
+
+def _populated_message(paths: list[str], outcome: str) -> str:
+    return f"a submodule or nested repository is populated in the worktree ({', '.join(paths[:10])}); {outcome}"
+
+
+def remove_planted_git(cwd: Path, link: str) -> bool:
+    """Take the ``.git`` of the gitlink ``link`` out of the work tree without following a link; True when it is gone.
+
+    A real directory goes with ``shutil.rmtree`` (which unlinks, never follows, a link inside it), a file or a symlink
+    with ``os.unlink``: a symlinked ``.git`` is removed as a link and its target is not touched. When ``link`` or a
+    directory above it is itself a symlink (git would follow it into another directory's ``.git``), that link is the
+    thing removed. Nothing is resolved."""
+    dotgit = cwd.joinpath(*link.split("/"), ".git")
+    try:
+        current = cwd
+        for part in link.split("/"):
+            current = current / part
+            if current.is_symlink():
+                os.unlink(current)
+                return True
+        if stat.S_ISDIR(os.lstat(dotgit).st_mode):
+            shutil.rmtree(dotgit)
+        else:
+            os.unlink(dotgit)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return not os.path.lexists(dotgit)
+
+
+def block_populated_gitlinks(cwd: Path) -> None:
+    """Return when no gitlink of ``cwd`` (the root of the work tree) is populated. Otherwise remove each planted
+    ``.git`` (``remove_planted_git``), take a gitlink that the index has and HEAD does not out of the index
+    (``drop_staged_gitlinks``) and raise ``NestedRepositoryError``: the run ends ``blocked``, nothing is staged or
+    committed from the worktree, and no later role, test or ``gh`` call starts in it."""
+    populated = populated_gitlinks(cwd)
+    if not populated:
+        return
+    stuck = [link for link in populated if not remove_planted_git(cwd, link)]
+    dropped = drop_staged_gitlinks(cwd)
+    outcome = "its .git was removed from the work tree"
+    if stuck:
+        outcome = f"its .git could NOT be removed from {', '.join(stuck[:10])}; remove it before using git there"
+    if dropped:
+        outcome += f"; a gitlink was removed from the index ({', '.join(dropped[:10])})"
+    raise NestedRepositoryError(_populated_message(populated, outcome + "; nothing is committed from this worktree"))
+
+
 def _nested(cwd: Path, path: str, status: str, gitlinks: set[str]) -> bool:
     """True when ``path`` (as ``changed_paths`` lists it) is, is inside, or has above it a nested repository or a
     gitlink. Such a path is never given to ``git add`` / ``git rm``: with a populated ``.git`` git would run a child
@@ -672,18 +740,15 @@ def _nested(cwd: Path, path: str, status: str, gitlinks: set[str]) -> bool:
 def stage_safely(settings: Settings, cwd: Path) -> StageResult:
     """Stage the agent's changes path by path; refuse anything unsafe.
 
-    A nested repository or a gitlink (the work-tree path is a directory, has a ``.git``, or is a gitlink in the index
-    or in HEAD) is refused with ``NESTED_REASON`` and given to no git command that could look inside it. A gitlink
-    of the base whose directory now has a ``.git`` (a worker planted one) is listed as refused as well, although git
-    reports no change there: harness git never inspects a submodule's work tree, so nothing a worker does inside one
-    is staged."""
+    A gitlink (in the index or in HEAD) whose directory has a ``.git`` (a worker planted one) ends the run first:
+    ``block_populated_gitlinks`` removes the ``.git`` and raises ``NestedRepositoryError``, and nothing is staged.
+    Any other nested repository or gitlink (the work-tree path is a directory, has a ``.git``, or is a gitlink in the
+    index or in HEAD) is refused with ``NESTED_REASON`` and given to no git command that could look inside it."""
     protect = settings.protect() + list(settings.section("worktree").get("link") or [])
     max_bytes = int(float(settings.section("safety").get("max_file_mb", 5)) * 1024 * 1024)
     result = StageResult()
+    block_populated_gitlinks(cwd)
     gitlinks = gitlink_paths(cwd)
-    for link in sorted(gitlinks):
-        if os.path.lexists(cwd / link / ".git"):
-            result.refused.append((link, NESTED_REASON))
     for status, path in changed_paths(cwd):
         full = cwd / path
         reason = None

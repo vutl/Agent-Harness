@@ -309,7 +309,7 @@ Agents never stage files themselves. After each round the harness stages the
 changed files path by path and refuses:
 
 - symlinks, protected paths (`.env`, keys, `node_modules`, agent and tool configuration (`.claude`,
-  `.codex`, `.mcp.json`, `.envrc`), your extra list) and files over `max_file_mb`;
+  `.codex`, `.mcp.json`, `.envrc`), `.gitmodules`, your extra list) and files over `max_file_mb`;
 - branches that commit a symlink, a submodule or a protected path (no push, no merge);
 - local merges that would overwrite untracked or **ignored** files in your
   checkout. Git silently deletes an ignored directory when a merged branch adds
@@ -374,7 +374,7 @@ kept. So it only runs when you allow it:
   **defence in depth, not a guarantee**: it is a list of program names, and no list recognises every program that runs
   code (a binary the repository ships, `find -exec`, a git alias). What stops those is that every other command still
   needs your approval at a terminal. So can an
-  edit of a protected path (`.claude`, `.codex`, `.mcp.json`, `.envrc`, `.github/workflows`, `.github/actions`,
+  edit of a protected path (`.claude`, `.codex`, `.mcp.json`, `.envrc`, `.gitmodules`, `.github/workflows`, `.github/actions`,
   `CODEOWNERS`, `.husky`, `.pre-commit-config.yaml`, `.vscode/settings.json`, `.agent-harness`, `.git`,
   secret-looking files; any letter case). An approval shows the tool and the **whole command** (or the path and a
   preview of the text; `ah approve` shows an `edit` or `write` of a protected path in full), never the model's account

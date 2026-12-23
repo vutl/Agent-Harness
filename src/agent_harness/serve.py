@@ -258,6 +258,7 @@ class Service:
             self.tell("outcome", f"PR #{pr}: the fix added agent/shell configuration; not offered",
                       "\n".join(changed[:20]), session=session)
             return "unsafe"
+        gitops.block_populated_gitlinks(worktree)  # a ``.git`` the fixer planted under a gitlink: blocked, not run
         # The service never holds a host-test grant (only `ah do` does): without the user-layer opt-in the
         # tests are blocked and this reports `tests: blocked`.
         result = run_tests(self.settings, worktree, run.dir / "tests.log")
