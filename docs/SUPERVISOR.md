@@ -1011,7 +1011,8 @@ Deviations from the design above:
   symlinks, so link targets are never touched. Residual risk: a kept directory can still be poisoned by
   the tests until they run sandboxed (S3). Tests themselves are `blocked` in every unattended path, with
   or without the user-layer opt-in (see "Tests outside the sandbox").
-- **History that cannot be checked.** Raw diff and log calls pass `--ignore-submodules=none`, git runs
+- **History that cannot be checked.** Raw diff and log calls between trees or against the index pass
+  `--ignore-submodules=none` (never a comparison with the work tree: those pass `=all`, see DESIGN "Submodules"), git runs
   with `GIT_NO_REPLACE_OBJECTS=1`, and a node is `needs_human` (`history_unverifiable:<node>`) when the
   repository is shallow or has `info/grafts`.
 - **Recovery.** `recover()` aborts any merge, moves a branch ref that is ahead of `verified_head` back

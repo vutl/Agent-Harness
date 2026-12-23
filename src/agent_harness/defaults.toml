@@ -56,11 +56,12 @@ link = []
 # Agent and tool configuration (.claude, .codex, .mcp.json, .envrc) is here too: a file there decides what runs
 # later on your machine (hooks, MCP servers, shell startup), so a worker must not commit one. The same goes for
 # what decides who reviews or what runs in CI and on commit (`.github/actions`, CODEOWNERS, `.husky`,
-# `.pre-commit-config.yaml`, `.vscode/settings.json`). All of
+# `.pre-commit-config.yaml`, `.vscode/settings.json`) and `.gitmodules` (its `ignore` setting decides whether git
+# looks inside a submodule, whatever the config says). All of
 # `.agent-harness` is here (its config, memory and state): a repository's own config can add entries but never
 # remove these. Matching ignores case on every platform (`.Claude/`, `.ENVRC` and `.Env` are protected too).
 protect = [".env", "*.env", "*.pem", "*.key", "*.p12", "id_rsa*", "node_modules", ".agent-harness",
-           ".claude", ".codex", ".mcp.json", ".envrc", ".github/actions", "CODEOWNERS", ".husky",
+           ".claude", ".codex", ".mcp.json", ".envrc", ".gitmodules", ".github/actions", "CODEOWNERS", ".husky",
            ".pre-commit-config.yaml", ".vscode/settings.json"]
 # Files larger than this are not staged automatically.
 max_file_mb = 5

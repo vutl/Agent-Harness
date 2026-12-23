@@ -1,10 +1,11 @@
 import json
 import os
+from pathlib import Path
 
 import pytest
 
 from agent_harness import cli, config, engines, gitops, pipeline
-from conftest import git
+from conftest import TAMPER_MODES, git, tamper_git_dir
 
 # These tests run test commands through ``execute``/``run_tests``/``pipeline``, which production allows only in a
 # foreground ``ah do`` (see ``conftest.foreground``); the gate itself is tested in ``test_host_gate.py``.
@@ -53,6 +54,42 @@ def test_run_is_blocked_before_any_model_call_when_codex_would_load_a_project_co
     settings.data["codex"]["ignore_user_config"] = True
     _run, status = pipeline.pipeline(settings, "task", plan_text="plan")
     assert status == "ready" and seen == ["executor", "reviewer"]
+
+
+@pytest.mark.parametrize("mode", TAMPER_MODES)
+def test_an_executor_that_rewrites_dot_git_ends_the_run_blocked_and_nothing_is_committed(
+        settings, monkeypatch, tmp_path, capsys, mode):
+    """B2: the executor points the worktree's ``.git`` at a crafted git directory whose config runs a command from a
+    clean filter. The harness's next git call (staging) refuses: status ``blocked``, never ``ready``; the crafted
+    command does not run, the branch has no new commit and no reviewer is called."""
+    sentinel = tmp_path / "ran"
+
+    def hostile_executor(path):
+        tamper_git_dir(path, sentinel, mode)
+        (path / "new").write_text("change")
+
+    seen = fake_roles(monkeypatch, executor_writes=hostile_executor)
+    args = cli.build_parser().parse_args(["do", "--run-id", "tampered", "task"])
+    assert cli.cmd_do(args, settings) == 1
+    meta = pipeline.load_run(settings, "tampered")
+    assert meta["status"] == "blocked" and meta["blocked_by"] == "worktree_git_dir"
+    assert ".git" in meta["reason"] and meta["git_dir"] == str(gitops.expected_git_dir(Path(meta["worktree"])))
+    assert not sentinel.exists()
+    assert git(settings.root, "rev-parse", meta["branch"]) == meta["base"]  # no commit
+    assert "reviewer" not in seen
+    out = capsys.readouterr().out
+    assert "blocked:" in out and "host tests" not in out
+    assert meta["reason"] in (settings.state_dir / "runs" / "tampered" / "report.md").read_text()
+
+
+def test_a_run_records_its_git_directory_and_a_resume_checks_it(settings, monkeypatch, tmp_path):
+    fake_roles(monkeypatch, executor_writes=lambda path: (path / "new").write_text("change"))
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan")
+    meta = pipeline.load_run(settings, run.id)
+    assert status == "ready" and meta["git_dir"] == str(gitops.expected_git_dir(Path(meta["worktree"])))
+    gitops.check_recorded_git_dir(Path(meta["worktree"]), meta["git_dir"])
+    with pytest.raises(gitops.GitTamperError):
+        gitops.check_recorded_git_dir(Path(meta["worktree"]), str(tmp_path / "somewhere" / "else"))
 
 
 def test_generated_run_retries_occupied_worktree_names(settings, monkeypatch):

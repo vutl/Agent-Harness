@@ -8,28 +8,65 @@ in the main checkout: git would replace that local directory and its contents
 would be lost.
 A worktree with uncommitted changes or commits not on the base branch or a remote
 branch is not removed without force.
+
+A linked worktree's ``.git`` is a file inside a directory a worker may write, so no git call of the harness
+trusts it. Every call whose working directory is a worktree of a trusted repository (``trust_repository``) runs
+with ``GIT_DIR`` / ``GIT_COMMON_DIR`` / ``GIT_WORK_TREE`` pinned to the directory git itself registered under
+``<common>/worktrees/<name>`` (``pin_for``), and first checks that ``.git`` is still the plain pointer file git
+wrote there (``GitTamperError`` otherwise). A rewritten pointer, a replacement directory or a symlink can then
+neither be read nor run: the configuration of a crafted git directory (``filter.*``, ``diff.*``,
+``core.sshCommand``, ``include`` ...) is never loaded.
+
+Submodules are the other way in. When the index or HEAD has a gitlink at ``sub/`` and ``sub/.git`` exists, git starts
+a child ``git status`` inside ``sub/`` with the repository variables stripped; the child follows ``sub/.git`` (a file
+the worker wrote) to a git directory the worker wrote and runs its ``filter.*``. So harness git never asks git to
+look inside a submodule: every call passes ``diff.ignoreSubmodules=all`` and friends (``_SUBMODULE_CONFIG``), a
+comparison with the work tree names ``SUBMODULES_SKIP``, ``SUBMODULES_SEE`` is used only where git compares trees
+or the index with a tree (it is needed there to see a gitlink and runs nothing), and a nested repository or gitlink
+is never added or removed with ``git add`` / ``git rm`` (``stage_safely`` refuses it). Every path argument is
+literal (``GIT_LITERAL_PATHSPECS=1``): without it a file a worker names ``*`` or ``s*`` is a pattern that matches a
+populated gitlink, and ``git add -- '*'`` would refresh it. ``gh`` runs git too: ``git_environment`` gives it the pin,
+the same settings (``gitsafe.GIT_SAFE_CONFIG``, through ``GIT_CONFIG_COUNT``) and literal pathspecs.
 """
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import hashlib
 import os
+import secrets
+import shutil
 import stat
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from . import gitsafe
 
 if TYPE_CHECKING:
     from .config import Settings
 
 SYMLINK_MODE = "120000"
 GITLINK_MODE = "160000"
-# ``diff.ignoreSubmodules = all`` (or ``submodule.<name>.ignore``) in a repository's config would hide a gitlink
-# from every raw diff below; the explicit option wins over both.
-IGNORE_SUBMODULES = "--ignore-submodules=none"
+# Where git compares trees with trees, or the index with a tree (``diff --cached``, ``diff A B``, ``log --raw``), a
+# gitlink is only a name, a mode and a hash: nothing is opened, so ``SUBMODULES_SEE`` is safe and needed, because
+# ``diff.ignoreSubmodules = all`` (every harness call sets it, and so may a repository) would hide the gitlink; the
+# explicit option wins over both. NEVER use it where git compares with the WORK TREE (``status``, ``diff <rev>``
+# without ``--cached``, ``diff`` with no rev): there git starts a child ``git status`` inside a populated submodule,
+# which runs the configuration of a git directory a worker wrote. Those calls use ``SUBMODULES_SKIP``.
+SUBMODULES_SEE = "--ignore-submodules=none"
+SUBMODULES_SKIP = "--ignore-submodules=all"
+# Passed to every harness git call, whatever it runs: the settings that stop git from looking inside a submodule.
+_SUBMODULE_CONFIG = ("-c", "diff.ignoreSubmodules=all", "-c", "submodule.recurse=false",
+                     "-c", "status.submoduleSummary=false", "-c", "push.recurseSubmodules=no",
+                     "-c", "fetch.recurseSubmodules=no")
+NESTED_REASON = "nested repository or submodule"
+# ``<PROJECT_DIR>/state/wt`` (``config.PROJECT_DIR``): where ``Settings.state_dir`` puts the worktrees of a checkout.
+_WORKTREE_DIRS = (".agent-harness", "state", "wt")
 
 
 class GitError(RuntimeError):
@@ -44,17 +81,300 @@ class GitFingerprintError(GitError):
     pass
 
 
+class GitTamperError(GitError):
+    """The git directory of a harness worktree is not the one git registered for it.
+
+    Raised before any git process starts in that worktree. A caller that reaches a run's end turns it into status
+    ``blocked``; nothing is staged, committed, pushed or merged. It is a ``GitError``, so a handler that fails
+    closed on ``GitError`` also fails closed here."""
+
+    blocked_by = "worktree_git_dir"
+
+
+class NestedRepositoryError(GitTamperError):
+    """A gitlink the run's base does not have reached the index (``drop_staged_gitlinks`` removed it again).
+
+    A ``GitTamperError``, so every caller that ends a run ``blocked`` for a changed worktree does so here too: the
+    worker is not asked to fix it, nothing is committed from the round."""
+
+    blocked_by = "nested_repository"
+
+
+# Variables that choose which repository, index or object store git uses. The harness sets the ones it wants; what
+# the calling process (a git hook, a wrapper script) exported must not choose the repository.
+_REPOSITORY_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CEILING_DIRECTORIES",
+)
+
+
+@dataclass(frozen=True)
+class _Trusted:
+    root: Path        # the main checkout (resolved)
+    common: Path      # its common git directory (resolved); ``worktrees/<name>`` entries live in it
+    worktrees: Path   # ``<state>/wt``: everything below it is a harness worktree and must be a registered one
+
+
+@dataclass(frozen=True)
+class WorktreePin:
+    """Where git itself says a linked worktree lives, read from the main repository and never from the worktree."""
+    worktree: Path    # resolved
+    git_dir: Path     # ``<common>/worktrees/<name>``
+    common: Path
+
+
+_TRUSTED: dict[Path, _Trusted] = {}
+# Roots with a worktree outside the checkout (a resumed run's): for these every path is looked up in the registry.
+# For the others only a path inside the checkout can be in one of their worktrees, which keeps a call cheap.
+_EXTERNAL: set[Path] = set()
+
+
+def _real(path: str | Path) -> Path:
+    return Path(os.path.realpath(path))
+
+
+def _fold(path: Path) -> str:
+    """A comparable spelling: normalised, and case-folded on macOS where ``.GIT`` and ``.git`` are one directory."""
+    text = os.path.normpath(str(path))
+    return text.casefold() if sys.platform == "darwin" else text
+
+
+def _under(path: Path, parent: Path) -> bool:
+    child, base = _fold(path), _fold(parent)
+    return child == base or child.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def _spots(cwd: Path) -> list[Path]:
+    """The two spellings of ``cwd`` that matter: as written (a symlink inside a worktree is not followed out of it)
+    and fully resolved."""
+    path = Path(cwd)
+    return [Path(os.path.abspath(path)), _real(path)]
+
+
+def harness_checkout(path: str | Path) -> Path | None:
+    """``X`` when ``path`` is ``X/.agent-harness/state/wt/<name>`` or below it, as written or fully resolved; else None.
+
+    Where a harness worktree lives, whether or not a trusted repository is known (``pin_for`` needs one). The
+    leftmost match counts: a worker may create a ``.agent-harness/state/wt`` of its own inside its worktree."""
+    wanted = [_fold(Path(part)) for part in _WORKTREE_DIRS]
+    for spot in _spots(Path(path)):
+        parts = spot.parts
+        for index in range(len(parts) - len(wanted)):
+            if [_fold(Path(part)) for part in parts[index:index + len(wanted)]] == wanted:
+                return Path(*parts[:index]) if index else Path(parts[0])
+    return None
+
+
+def trust_repository(root: Path, state_dir: Path) -> None:
+    """Treat the main checkout ``root`` as the source of truth for its linked worktrees.
+
+    Called when the configuration is loaded and again by ``_root``; idempotent. From then on every ``git_process``
+    whose working directory lies in a worktree registered in that repository is pinned to the git directory git
+    created for it, and a path below ``<state_dir>/wt`` that git did not register is refused (``GitTamperError``)."""
+    resolved = _real(root)
+    worktrees = _real(state_dir) / "wt"
+    known = _TRUSTED.get(resolved)
+    if known is not None and known.worktrees == worktrees:
+        return
+    done = git_process("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=resolved)
+    out = done.stdout.strip()
+    if done.returncode != 0 or not out or not Path(out).is_absolute():
+        return
+    _TRUSTED[resolved] = _Trusted(resolved, _real(out), worktrees)
+
+
+def _registered_worktrees(common: Path) -> list[tuple[Path, Path]]:
+    """``(git dir, worktree)`` of every linked worktree git registered, read from ``<common>/worktrees/*/gitdir``.
+
+    That file sits next to the repository's own data, outside every worktree, and is where ``git worktree add``
+    wrote the location of the worktree's ``.git`` pointer."""
+    base = common / "worktrees"
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        entry = base / name
+        try:
+            with open(entry / "gitdir", encoding="utf-8") as handle:
+                pointer = handle.read(4096).rstrip("\n")
+        except (OSError, ValueError):
+            continue
+        if not pointer:
+            continue
+        path = Path(pointer)
+        if not path.is_absolute():
+            path = entry / path
+        found.append((entry, Path(os.path.normpath(path)).parent))
+    return found
+
+
+def pin_for(cwd: Path) -> WorktreePin | None:
+    """The pin of the registered worktree that contains ``cwd``; None when ``cwd`` is in no harness worktree.
+
+    Raises ``GitTamperError`` for a path below the state directory's ``wt`` that git has no worktree entry for
+    (a directory made to look like one), and when two entries claim the same place."""
+    if not _TRUSTED:
+        return None
+    spots = _spots(cwd)
+    for trusted in list(_TRUSTED.values()):
+        if trusted.root not in _EXTERNAL and not any(_under(spot, trusted.root) for spot in spots):
+            continue
+        found = []
+        for entry, worktree in _registered_worktrees(trusted.common):
+            homes = (worktree, _real(worktree))
+            if any(_under(spot, home) for spot in spots for home in homes):
+                found.append(WorktreePin(_real(worktree), entry, trusted.common))
+        if len(found) > 1:
+            raise GitTamperError(f"{cwd}: more than one registered worktree claims this path")
+        if found:
+            return found[0]
+        if any(_under(spot, trusted.worktrees) and _fold(spot) != _fold(trusted.worktrees) for spot in spots):
+            raise GitTamperError(f"{cwd} is below {trusted.worktrees} but is not a worktree of {trusted.root}; "
+                                 "not running git there")
+    return None
+
+
+def _check_pin(pin: WorktreePin) -> None:
+    """Fail unless the worktree's ``.git`` is still the pointer file git wrote, and the registration is intact."""
+    dotgit, expected = pin.worktree / ".git", pin.git_dir
+    try:
+        info = os.lstat(dotgit)
+    except FileNotFoundError:
+        if not pin.worktree.is_dir():
+            return  # nothing to run in: starting the process fails as it always did
+        raise GitTamperError(f"{dotgit} is missing; git would fall back to a repository above {pin.worktree}") from None
+    except OSError as exc:
+        raise GitTamperError(f"cannot inspect {dotgit}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise GitTamperError(f"{dotgit} is a symbolic link; it must be the file 'gitdir: {expected}'")
+    if stat.S_ISDIR(info.st_mode):
+        raise GitTamperError(f"{dotgit} is a directory (a repository of its own); it must be the file "
+                             f"'gitdir: {expected}'")
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+        raise GitTamperError(f"{dotgit} is not the small regular file 'gitdir: {expected}'")
+    try:
+        descriptor = os.open(dotgit, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            text = os.read(descriptor, 4097).decode("utf-8")
+        finally:
+            os.close(descriptor)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GitTamperError(f"cannot read {dotgit}: {exc}") from exc
+    line = text[:-1] if text.endswith("\n") else text
+    spellings = {str(expected), str(_real(expected)), os.path.relpath(expected, pin.worktree)}
+    if line not in {f"gitdir: {spelling}" for spelling in spellings}:
+        raise GitTamperError(f"{dotgit} points somewhere else than {expected}: {line[:200]!r}")
+    # Outside the worktree, so a worker cannot reach them; checked anyway.
+    try:
+        commondir = (expected / "commondir").read_text(encoding="utf-8").strip()
+        back = (expected / "gitdir").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError) as exc:
+        raise GitTamperError(f"{expected}: cannot read commondir or gitdir: {exc}") from exc
+    if not commondir or _real(expected / commondir) != pin.common:
+        raise GitTamperError(f"{expected}/commondir does not point at the repository {pin.common}")
+    if not back or _real(expected / back) != _real(dotgit):
+        raise GitTamperError(f"{expected}/gitdir does not point back at {dotgit}")
+    for name in ("config.worktree", "config"):
+        if os.path.lexists(expected / name):
+            raise GitTamperError(f"{expected / name} exists; the harness never creates a per-worktree git config")
+
+
+def verify_worktree(worktree: Path) -> Path | None:
+    """The git directory ``worktree`` is pinned to, after checking it; None when it is not a harness worktree.
+    Raises ``GitTamperError`` when ``.git`` or the registration is not what git left."""
+    pin = pin_for(worktree)
+    if pin is None:
+        return None
+    _check_pin(pin)
+    return pin.git_dir
+
+
+def expected_git_dir(worktree: Path) -> Path | None:
+    """``<common>/worktrees/<name>`` for a registered worktree, read from the main repository (no check of ``.git``)."""
+    pin = pin_for(worktree)
+    return pin.git_dir if pin else None
+
+
+def check_recorded_git_dir(worktree: Path, recorded: str | None) -> None:
+    """A run that recorded its worktree's git directory (``run.json``) must find the same one registered now."""
+    expected = expected_git_dir(worktree)
+    if recorded and expected is not None and _fold(Path(recorded)) != _fold(expected):
+        raise GitTamperError(f"{worktree} is registered with git directory {expected}, but the run recorded {recorded}")
+
+
+def _environment(cwd: Path, pin: WorktreePin | None) -> dict[str, str]:
+    # GIT_NO_REPLACE_OBJECTS: a ``refs/replace`` ref (it travels with the object store) must not let a checked
+    # commit look different from the one that a merge or a push really brings in.
+    env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    # Every path argument is a file name, never a pattern: ``git add -- '*'`` (a file the worker named ``*``) would
+    # otherwise match a populated gitlink and make git look inside it.
+    env["GIT_LITERAL_PATHSPECS"] = "1"
+    if pin is not None:
+        # git never looks at the worktree's ``.git``: the repository, its shared config and the work tree are named.
+        env.update(GIT_DIR=str(pin.git_dir), GIT_COMMON_DIR=str(pin.common), GIT_WORK_TREE=str(pin.worktree),
+                   GIT_CEILING_DIRECTORIES=str(pin.worktree.parent))
+        return env
+    spots = _spots(cwd)
+    for trusted in list(_TRUSTED.values()):
+        if trusted.root.parent != trusted.root and any(_under(spot, trusted.root) for spot in spots):
+            env["GIT_CEILING_DIRECTORIES"] = str(trusted.root.parent)  # discovery never climbs above the checkout
+            break
+    return env
+
+
+def git_environment(cwd: Path) -> dict[str, str]:
+    """The environment for any program that starts git in ``cwd`` (``gh`` reads remotes and the branch through it, the
+    chat tool's shell runs git through it): the pinned one when ``cwd`` is a harness worktree, after the same check
+    ``git_process`` makes, and the settings that stop git from looking inside a submodule or running a hook
+    (``gitsafe.GIT_SAFE_CONFIG``, through ``GIT_CONFIG_COUNT``: such a program cannot be given ``-c``), with literal
+    pathspecs. Any ``GIT_CONFIG_*`` the caller exported is replaced.
+
+    A harness worktree with a populated gitlink (``populated_gitlinks``) gets no environment:
+    ``NestedRepositoryError``. A ``submodule.<name>.ignore`` in the worktree's ``.gitmodules`` beats the
+    ``diff.ignoreSubmodules`` of the environment, so a program that runs ``git status`` or ``git diff`` there starts a
+    child git that follows the planted ``.git``. Only the harness's own calls (``--ignore-submodules=all`` on the
+    command line) are safe in such a worktree."""
+    pin = _checked_pin(cwd)
+    if pin is not None:
+        populated = populated_gitlinks(pin.worktree)
+        if populated:
+            raise NestedRepositoryError(_populated_message(populated, "not running git, gh or a shell through it"))
+    return gitsafe.git_config_env(_environment(cwd, pin))
+
+
+def _checked_pin(cwd: Path) -> WorktreePin | None:
+    """``pin_for(cwd)``, checked (``_check_pin``). Fails closed: a path in a harness worktree directory
+    (``<checkout>/.agent-harness/state/wt/<name>``) that no trusted repository covers has no pin, and git there would
+    follow the worktree's own ``.git`` (the ``trust_repository`` call that should have made one failed or never ran:
+    ``config.load`` ignores an ``OSError``, ``trust_repository`` returns when ``rev-parse`` fails)."""
+    pin = pin_for(cwd)
+    if pin is not None:
+        _check_pin(pin)
+        return pin
+    checkout = harness_checkout(cwd)
+    if checkout is not None:
+        raise GitTamperError(f"{cwd} is in a harness worktree directory of {checkout}, but git's own registry for "
+                             "that repository could not be read; not running git there without a pin")
+    return None
+
+
 def git_process(*args: str, cwd: Path, check: bool = False,
                 errors: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run git. ``errors="replace"`` decodes the output as UTF-8 with replacement characters, for text that only
-    goes into a prompt (a non-UTF-8 file in a diff must not crash a run); path lists keep the strict default."""
-    # GIT_NO_REPLACE_OBJECTS: a ``refs/replace`` ref (it travels with the object store) must not let a checked
-    # commit look different from the one that a merge or a push really brings in.
+    goes into a prompt (a non-UTF-8 file in a diff must not crash a run); path lists keep the strict default.
+
+    In a harness worktree the call is pinned to the git directory git registered for it and refused with
+    ``GitTamperError`` when the worktree's ``.git`` is no longer the pointer git wrote (see the module docstring).
+    Every other call is a main-checkout call: user configuration applies, discovery stops at the checkout."""
+    pin = _checked_pin(cwd)
     decoding: dict[str, Any] = {"encoding": "utf-8", "errors": errors} if errors else {"text": True}
     return subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *args],
-        cwd=cwd, capture_output=True, check=check, **decoding,
-        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1"},
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *_SUBMODULE_CONFIG, *args],
+        cwd=cwd, capture_output=True, check=check, **decoding, env=_environment(cwd, pin),
     )
 
 
@@ -150,6 +470,10 @@ def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD", *,
                     branch: str | None = None) -> tuple[Path, str, str]:
     """New branch ``branch`` (or ``<prefix><run>``) in ``state/wt/<run>``; links the configured runtime inputs."""
     root = _root(settings)
+    if _real(root) not in _TRUSTED:
+        # No registry to pin against: a worktree made now would run unpinned git calls. Fail before it exists.
+        raise GitTamperError(f"cannot read the git directory of {root}; not creating a worktree whose git calls "
+                             "could not be pinned")
     base = git("rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}", cwd=root)
     worktree, target_branch = worktree_names(settings, run, branch=branch)
     if not target_branch:
@@ -172,6 +496,12 @@ def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD", *,
         except GitError:
             raise error from None
         raise
+    # The expected git directory comes from the main repository's registry, not from the new worktree: from here on
+    # every git call in it is pinned to this directory (``git_process``), and a run records it (``run.json``).
+    pin = pin_for(worktree)
+    if pin is None:
+        raise GitError(f"git did not register the new worktree {worktree}")
+    _check_pin(pin)
     for relative in settings.section("worktree").get("link") or []:
         source, target = root / relative, worktree / relative
         if source.exists() and not target.exists() and not target.is_symlink():
@@ -216,6 +546,8 @@ def validate_resume_worktree(settings: Settings, worktree: Path, expected_branch
         raise GitError(f"resume worktree is not a directory: {resolved_wt}")
     if resolved_wt == resolved_root:
         raise GitError(f"cannot resume in main checkout: {resolved_wt}")
+    if not _under(resolved_wt, resolved_root):
+        _EXTERNAL.add(resolved_root)  # git calls there are pinned too (``pin_for`` looks at every path)
 
     entries = _worktree_entries(root)
     match = next((entry for entry in entries if Path(entry["path"]).resolve() == resolved_wt), None)
@@ -310,7 +642,7 @@ def changed_paths(cwd: Path, *, untracked: bool = True) -> list[tuple[str, str]]
     ``untracked=False`` lists tracked changes only (staged or not).
     """
     mode = "--untracked-files=all" if untracked else "--untracked-files=no"
-    raw = git_process("status", "--porcelain=v1", "-z", mode, cwd=cwd, check=True).stdout
+    raw = git_process("status", "--porcelain=v1", "-z", mode, SUBMODULES_SKIP, cwd=cwd, check=True).stdout
     entries = raw.split("\0")
     result = []
     index = 0
@@ -326,11 +658,191 @@ def changed_paths(cwd: Path, *, untracked: bool = True) -> list[tuple[str, str]]
     return result
 
 
+def _unborn_head(cwd: Path) -> bool:
+    """True when HEAD names a branch that has no commit yet. A HEAD that is broken in any other way (a detached
+    hash with no object, garbage) is not unborn: the caller then goes on to ``ls-tree`` and gets a ``GitError``."""
+    if git_process("rev-parse", "--verify", "-q", "HEAD", cwd=cwd).returncode == 0:
+        return False
+    return git_process("symbolic-ref", "-q", "HEAD", cwd=cwd).returncode == 0
+
+
+def gitlink_paths(cwd: Path) -> set[str]:
+    """Paths that are a gitlink (mode 160000) in the index or in HEAD, exactly as git lists them.
+
+    It can only list git's own data and says nothing about the paths: a tree entry may be named ``..`` (``git mktree``
+    accepts it), so a caller validates every path (``_unsafe_gitlink_path``) before it uses one on the file system or
+    gives one to git. With no commit yet (HEAD names a branch that has no commit) only the index is listed; any
+    other failure (a HEAD that cannot be resolved and is not an unborn branch, a failing ``ls-tree``) raises
+    ``GitError``."""
+    found: set[str] = set()
+    listings = [git("ls-files", "-s", "-z", cwd=cwd)]
+    if not _unborn_head(cwd):
+        listings.append(git("ls-tree", "-r", "-z", "HEAD", cwd=cwd))
+    for listing in listings:
+        for entry in listing.split("\0"):
+            meta, _, path = entry.partition("\t")
+            if path and meta.startswith(GITLINK_MODE + " "):
+                found.add(path)
+    return found
+
+
+def _unsafe_gitlink_path(path: str) -> bool:
+    """True for a gitlink path that could leave the work tree or name git's own directory: an absolute path, an empty
+    component, a ``.`` or ``..`` component, a backslash, a NUL, or a component that is ``.git`` in any case."""
+    if not path or path.startswith("/") or "\\" in path or "\0" in path:
+        return True
+    return any(part in ("", ".", "..") or part.lower() == ".git" for part in path.split("/"))
+
+
+def populated_gitlinks(cwd: Path) -> list[str]:
+    """Gitlink paths (index or HEAD) whose work-tree directory has a ``.git`` (a file, a directory or a symlink).
+
+    In that state git starts a child ``git status`` inside the directory. ``git worktree add`` never populates a
+    submodule, so in a harness worktree it is something a worker did. ``cwd`` is the root of the work tree.
+    A path that is unsafe (``_unsafe_gitlink_path``) is always reported and the file system is not touched for it:
+    it fails closed, the run is blocked."""
+    return sorted(link for link in gitlink_paths(cwd)
+                  if _unsafe_gitlink_path(link) or os.path.lexists(cwd / link / ".git"))
+
+
+def _populated_message(paths: list[str], outcome: str) -> str:
+    return f"a submodule or nested repository is populated in the worktree ({', '.join(paths[:10])}); {outcome}"
+
+
+def remove_planted_git(cwd: Path, link: str) -> bool:
+    """Take the ``.git`` of the gitlink ``link`` out of the work tree without following a link; True when it is gone.
+
+    No path is resolved after it was checked: the work-tree root is opened once and each component of ``link`` is
+    opened with ``O_NOFOLLOW`` relative to the directory above it, so a process that swaps a directory for a symlink
+    while this runs cannot redirect the removal (it keeps working on the directory it opened). A component that is a
+    symlink (git would follow it into another directory's ``.git``) is itself the thing removed with ``unlink``; a
+    missing one means nothing was planted. In the gitlink directory a ``.git`` file or symlink is unlinked (a link's
+    target is not touched); a ``.git`` directory is first renamed to ``.git.ah-removed-<random>``, so it cannot be
+    entered by its old name, and then removed with ``shutil.rmtree(..., dir_fd=...)``. Where ``rmtree`` cannot avoid
+    symlink attacks nothing is removed and the result is False. True only when ``.git`` no longer exists in the
+    opened directory; any other ``OSError`` gives False. An unsafe ``link`` (``_unsafe_gitlink_path``: ``..``, an
+    absolute path, ...) gives False at once and touches nothing.
+
+    ``_remove_planted_git`` is the same with a second result, for the message of a run that stays blocked."""
+    return _remove_planted_git(cwd, link)[0]
+
+
+def _remove_planted_git(cwd: Path, link: str) -> tuple[bool, str | None]:
+    """``(removed, moved_to)``. ``moved_to`` is the work-tree path of the ``.git.ah-removed-<random>`` directory that
+    ``.git`` was renamed to and that could not be deleted afterwards (it stays there: delete it by hand), else None."""
+    if _unsafe_gitlink_path(link):
+        return False, None
+    moved_to: str | None = None
+    fds: list[int] = []
+    try:
+        fd = os.open(cwd, os.O_RDONLY | os.O_DIRECTORY)
+        fds.append(fd)
+        for part in link.split("/"):
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                return True, None
+            except OSError as error:
+                if error.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise
+                if stat.S_ISLNK(os.lstat(part, dir_fd=fd).st_mode):
+                    os.unlink(part, dir_fd=fd)
+                return True, None  # a link was unlinked; otherwise a plain file: no ``.git`` can be below it
+            fds.append(child)
+            fd = child
+        try:
+            mode = os.lstat(".git", dir_fd=fd).st_mode
+        except FileNotFoundError:
+            return True, None
+        if stat.S_ISDIR(mode):
+            if not shutil.rmtree.avoids_symlink_attacks:
+                return False, None
+            quarantine = f".git.ah-removed-{secrets.token_hex(8)}"
+            os.rename(".git", quarantine, src_dir_fd=fd, dst_dir_fd=fd)
+            moved_to = f"{link}/{quarantine}"
+            if stat.S_ISDIR(os.lstat(quarantine, dir_fd=fd).st_mode):
+                shutil.rmtree(quarantine, dir_fd=fd)
+            else:  # swapped for a link or file between the check and the rename: it is moved aside, unlink it
+                os.unlink(quarantine, dir_fd=fd)
+            moved_to = None
+        else:
+            os.unlink(".git", dir_fd=fd)
+        try:
+            os.lstat(".git", dir_fd=fd)
+        except FileNotFoundError:
+            return True, None
+        return False, moved_to
+    except OSError:
+        return False, moved_to
+    finally:
+        for opened in fds:
+            try:
+                os.close(opened)
+            except OSError:
+                pass
+
+
+def block_populated_gitlinks(cwd: Path) -> None:
+    """Return when no gitlink of ``cwd`` (the root of the work tree) is populated. Otherwise remove each planted
+    ``.git`` (``remove_planted_git``), take a gitlink that the index has and HEAD does not out of the index
+    (``drop_staged_gitlinks``) and raise ``NestedRepositoryError``: the run ends ``blocked``, nothing is staged or
+    committed from the worktree, and no later role, test or ``gh`` call starts in it."""
+    populated = populated_gitlinks(cwd)
+    if not populated:
+        return
+    stuck: list[str] = []
+    moved: list[str] = []
+    for link in populated:
+        removed, moved_to = _remove_planted_git(cwd, link)
+        if moved_to:
+            moved.append(moved_to)
+        elif not removed:
+            stuck.append(link)
+    dropped = drop_staged_gitlinks(cwd)
+    outcome = "its .git was removed from the work tree"
+    if stuck or moved:
+        parts = []
+        if stuck:
+            parts.append(f"its .git could NOT be removed from {', '.join(stuck[:10])}; "
+                         "remove it before using git there")
+        if moved:
+            parts.append(f"the planted .git was moved to {', '.join(moved[:10])} and could not be deleted; "
+                         "delete that directory by hand")
+        outcome = "; ".join(parts)
+    if dropped:
+        outcome += f"; a gitlink was removed from the index ({', '.join(dropped[:10])})"
+    raise NestedRepositoryError(_populated_message(populated, outcome + "; nothing is committed from this worktree"))
+
+
+def _nested(cwd: Path, path: str, status: str, gitlinks: set[str]) -> bool:
+    """True when ``path`` (as ``changed_paths`` lists it) is, is inside, or has above it a nested repository or a
+    gitlink. Such a path is never given to ``git add`` / ``git rm``: with a populated ``.git`` git would run a child
+    ``git status`` inside it. A gitlink path that is unsafe (``_unsafe_gitlink_path``) is never used to look at the
+    file system or given to git: it is only a name to compare with, and ``stage_safely`` has already blocked the run
+    for it."""
+    clean = path.strip("/")
+    gitlinks = {link for link in gitlinks if not _unsafe_gitlink_path(link)}
+    if not clean or clean in gitlinks or any(clean.startswith(link + "/") for link in gitlinks):
+        return True
+    full = cwd / clean
+    if path.endswith("/") or (full.is_dir() and not full.is_symlink() and status.strip() != "D"):
+        return True
+    parts = clean.split("/")
+    return any(os.path.lexists(cwd.joinpath(*parts[:depth], ".git")) for depth in range(1, len(parts) + 1))
+
+
 def stage_safely(settings: Settings, cwd: Path) -> StageResult:
-    """Stage the agent's changes path by path; refuse anything unsafe."""
+    """Stage the agent's changes path by path; refuse anything unsafe.
+
+    A gitlink (in the index or in HEAD) whose directory has a ``.git`` (a worker planted one) ends the run first:
+    ``block_populated_gitlinks`` removes the ``.git`` and raises ``NestedRepositoryError``, and nothing is staged.
+    Any other nested repository or gitlink (the work-tree path is a directory, has a ``.git``, or is a gitlink in the
+    index or in HEAD) is refused with ``NESTED_REASON`` and given to no git command that could look inside it."""
     protect = settings.protect() + list(settings.section("worktree").get("link") or [])
     max_bytes = int(float(settings.section("safety").get("max_file_mb", 5)) * 1024 * 1024)
     result = StageResult()
+    block_populated_gitlinks(cwd)
+    gitlinks = gitlink_paths(cwd)
     for status, path in changed_paths(cwd):
         full = cwd / path
         reason = None
@@ -338,10 +850,13 @@ def stage_safely(settings: Settings, cwd: Path) -> StageResult:
             reason = "protected path"
         elif full.is_symlink():
             reason = "symlink"
+        elif _nested(cwd, path, status, gitlinks):
+            reason = NESTED_REASON
         elif full.is_file() and full.stat().st_size > max_bytes:
             reason = f"larger than {max_bytes // (1024 * 1024)} MB"
         if reason:
-            result.refused.append((path, reason))
+            if (path.rstrip("/"), reason) not in result.refused and (path, reason) not in result.refused:
+                result.refused.append((path, reason))
             continue
         if status.strip() == "D" or not full.exists():
             git("rm", "-q", "--cached", "--ignore-unmatch", "--", path, cwd=cwd)
@@ -351,19 +866,46 @@ def stage_safely(settings: Settings, cwd: Path) -> StageResult:
     return result
 
 
-def unsafe_staged(settings: Settings, cwd: Path) -> list[str]:
-    """Reasons currently staged index entries must not be committed."""
-    protect = settings.protect() + list(settings.section("worktree").get("link") or [])
-    max_bytes = int(float(settings.section("safety").get("max_file_mb", 5)) * 1024 * 1024)
-    raw = git_process("diff", "--cached", "--raw", "-z", "--no-renames", IGNORE_SUBMODULES, "HEAD", cwd=cwd,
-                       check=True).stdout
+def _staged_entries(cwd: Path) -> list[tuple[str, str, str, str, str]]:
+    """``(old mode, new mode, new sha, status, path)`` of what the index changes against HEAD. Index against a tree:
+    nothing is opened, and ``SUBMODULES_SEE`` keeps a gitlink in the list."""
+    raw = git_process("diff", "--cached", "--raw", "-z", "--no-renames", SUBMODULES_SEE, "HEAD", cwd=cwd,
+                      check=True).stdout
     fields = raw.split("\0")
-    problems: list[str] = []
+    entries = []
     for index in range(0, len(fields) - 1, 2):
         meta, path = fields[index], fields[index + 1]
         if not meta.startswith(":"):
             continue
-        _old_mode, new_mode, _old_sha, new_sha, status = meta[1:].split()
+        old_mode, new_mode, _old_sha, new_sha, status = meta[1:].split()
+        entries.append((old_mode, new_mode, new_sha, status, path))
+    return entries
+
+
+def drop_staged_gitlinks(cwd: Path) -> list[str]:
+    """Take every gitlink the index has and HEAD does not have (or has differently) out of the index; return the paths.
+
+    Never ``git rm --cached`` (git runs a child ``git status`` in a populated submodule to check it): an added
+    entry goes with ``update-index --force-remove``, a changed one is put back with ``reset``. The work tree is not
+    touched. The caller ends the run ``blocked`` (``NestedRepositoryError``): a worker is not asked to fix this."""
+    dropped = []
+    for _old_mode, new_mode, _sha, status, path in _staged_entries(cwd):
+        if new_mode != GITLINK_MODE or _unsafe_gitlink_path(path):
+            continue  # an unsafe path goes to no git command; ``populated_gitlinks`` already blocks the run for it
+        if status == "A":
+            git("update-index", "--force-remove", "--", path, cwd=cwd)
+        else:
+            git("reset", "-q", "--", path, cwd=cwd)
+        dropped.append(path)
+    return dropped
+
+
+def unsafe_staged(settings: Settings, cwd: Path) -> list[str]:
+    """Reasons currently staged index entries must not be committed."""
+    protect = settings.protect() + list(settings.section("worktree").get("link") or [])
+    max_bytes = int(float(settings.section("safety").get("max_file_mb", 5)) * 1024 * 1024)
+    problems: list[str] = []
+    for _old_mode, new_mode, new_sha, status, path in _staged_entries(cwd):
         if status == "D":
             continue
         if new_mode == SYMLINK_MODE:
@@ -384,7 +926,7 @@ def commit_if_staged(cwd: Path, message: str, settings: Settings | None = None) 
         problems = unsafe_staged(settings, cwd)
         if problems:
             raise GitError("refusing to commit unsafe staged changes:\n  " + "\n  ".join(problems))
-    if not git("diff", "--cached", "--name-only", cwd=cwd):
+    if not git("diff", "--cached", "--name-only", SUBMODULES_SEE, cwd=cwd):
         return False
     git("commit", "--no-verify", "-q", "-m", message, cwd=cwd)
     return True
@@ -403,8 +945,8 @@ class DiffEntry:
 def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
     for ref in (base, head):
         check_ref(ref, "diff ref")
-    raw = git_process("diff", "--raw", "-z", "--no-renames", IGNORE_SUBMODULES, f"{base}..{head}", cwd=cwd,
-                       check=True).stdout
+    raw = git_process("diff", "--raw", "-z", "--no-renames", SUBMODULES_SEE, f"{base}..{head}", cwd=cwd,
+                      check=True).stdout  # tree against tree
     fields = raw.split("\0")
     entries = []
     for index in range(0, len(fields) - 1, 2):
@@ -421,11 +963,11 @@ def diff_text(cwd: Path, base: str, head: str = "HEAD", *, stat: bool = False, t
 
     Computed by the harness with the hardened ``git_process``: ``--no-ext-diff`` and ``--no-textconv`` so a
     repository's ``diff.*`` / ``textconv`` drivers (programs the repository names) never run, no colour, and
-    ``IGNORE_SUBMODULES`` so a gitlink cannot hide. A Claude reviewer has no shell (``engines.claude_base_tools``),
-    so it cannot run git itself."""
+    ``SUBMODULES_SEE`` so a gitlink cannot hide (``base`` and ``head`` are commits: tree against tree, nothing is
+    opened). A Claude reviewer has no shell (``engines.claude_base_tools``), so it cannot run git itself."""
     for ref in (base, head):
         check_ref(ref, "diff ref")
-    args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", IGNORE_SUBMODULES]
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", SUBMODULES_SEE]
     if stat:
         args.append("--stat")
     spec = f"{base}{'...' if three_dot else '..'}{head}"
@@ -516,7 +1058,7 @@ def history_problems(settings: Settings, cwd: Path, base: str, head: str) -> lis
     the full protected set (``protected_violations``). Merge commits are compared with each parent.
     """
     raw = git_process("log", "-z", "--diff-merges=separate", "--raw", "--no-renames", "--no-ext-diff",
-                      IGNORE_SUBMODULES, "--format=", f"{base}..{head}", cwd=cwd, check=True).stdout
+                      SUBMODULES_SEE, "--format=", f"{base}..{head}", cwd=cwd, check=True).stdout
     fields = raw.split("\0")
     problems: list[str] = []
     paths: list[str] = []
@@ -667,7 +1209,7 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
     current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
     if current != target:
         raise GitError(f"main checkout is on {current!r}, not {target!r}")
-    if git("status", "--porcelain", "--untracked-files=no", cwd=root):
+    if git("status", "--porcelain", "--untracked-files=no", SUBMODULES_SKIP, cwd=root):
         raise GitError("main checkout has uncommitted changes to tracked files")
     merge_base = git("merge-base", "--end-of-options", target, branch, cwd=root)
     problems = unsafe_changes(settings, root, merge_base, branch)
@@ -676,7 +1218,7 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
         problems += [f"{path}: exists locally (untracked/ignored); the merge would overwrite it" for path in risky]
     if problems:
         raise GitError("refusing to merge:\n  " + "\n  ".join(problems))
-    git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", branch, cwd=root)
+    git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options", branch, cwd=root)
     return git("rev-parse", "--short", "HEAD", cwd=root)
 
 
@@ -754,6 +1296,10 @@ def git_fingerprint(cwd: Path, base: str) -> str:
 def _root(settings: Settings) -> Path:
     if settings.root is None:
         raise GitError("not inside a git repository")
+    try:
+        trust_repository(settings.root, settings.state_dir)
+    except OSError as exc:  # git itself is missing: the call that follows reports it
+        raise GitError(f"cannot run git: {exc}") from exc
     return settings.root
 
 

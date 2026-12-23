@@ -78,6 +78,118 @@ def test_anything_beyond_a_plain_allowed_command_is_asked(command, root):
     assert decide(command, root) in ("ask", "deny"), command
 
 
+# Options that move git's protection against submodules (``tools.GIT_SAFE_CONFIG``): a status or diff that looks
+# inside a populated submodule runs the config of a git directory a worker may have written.
+SUBMODULE_GIT = [
+    "git status --ignore-submodules=none", "git status --ignore-submodules", "git status --ignore-sub=untracked",
+    "git diff --ignore-submodules=dirty", "git diff HEAD --ignore-submodules=none", "git log --recurse-submodules",
+    "git log --recurse=yes", "git diff --recurse-submodules=on-demand", "git diff --submodule=log",
+    "git diff --sub", "git show --submodule", "git submodule status", "git submodule foreach id",
+    "git log -- vendor/submodule/x.c", "git status -C", "git -C sub status", "git -C sub log",
+    "git -c diff.ignoreSubmodules=none status", "git -c core.fsmonitor=evil status", "git --config-env=a=B status",
+    "git --git-dir=sub/.git status", "git --git-dir sub/.meta log", "git --work-tree=sub status",
+    "git --exec-path=x status", "git diff --git-dir=x", "git log --work-tree=x",
+]
+
+
+@pytest.mark.parametrize("command", SUBMODULE_GIT)
+def test_git_that_could_look_inside_a_submodule_or_change_how_is_asked_never_allowed(command, root):
+    assert decide(command, root) in ("ask", "deny"), command
+    # even with a blanket allow for the whole git command family
+    policy = {**t.DEFAULT_POLICY, "bash(git *)": "allow"}
+    assert decide(command, root, policy) in ("ask", "deny"), command
+
+
+@pytest.mark.parametrize("command", ["git status", "git status --short --branch", "git diff --stat --summary",
+                                     "git diff --cached", "git log --oneline --reverse -3", "git log --stat HEAD~2",
+                                     "git show --stat HEAD", "git diff --ignore-space-change HEAD~1"])
+def test_ordinary_read_only_git_is_still_allowed(command, root):
+    assert decide(command, root) == "allow", command
+
+
+# git accepts any unambiguous abbreviation of a long option, so ``--ignore-=none`` is ``--ignore-submodules=none``; and
+# ``add -u`` / ``commit -a`` refresh every tracked gitlink, which starts the child ``git status`` inside a submodule.
+ABBREVIATED_GIT = [
+    "git status --ignore-=none", "git status --ignore-s=none", "git status --igno=all", "git status --ign=none",
+    "git status --recurse-sub", "git status --sub", "git status --work-t=x", "git status --git-d=x",
+    "git status --git-dir", "git diff --ext-d", "git diff --textc", "git log --outp=x", "git log --upload-p=x",
+    "git stash push --ignore-s=none", "git clean --recurse-s", "git rm --ignore-sub=none x",
+    "git add -u", "git add --update", "git add --upd", "git add -vu", "git commit -a", "git commit -am msg",
+    "git commit --all -m msg", "git commit --al -m msg",
+]
+
+
+@pytest.mark.parametrize("command", ABBREVIATED_GIT)
+def test_abbreviated_git_options_and_refreshing_commands_are_asked_never_allowed(command, root):
+    assert decide(command, root) in ("ask", "deny"), command
+    policy = {**t.DEFAULT_POLICY, "bash(git *)": "allow"}
+    assert decide(command, root, policy) in ("ask", "deny"), command
+
+
+@pytest.mark.parametrize("command", ["git status", "git status --short", "git log --oneline", "git diff --stat",
+                                     "git log --oneline --graph --decorate -5", "git diff --name-only HEAD~1",
+                                     "git show --stat --format=%s HEAD", "git status --untracked-files=no"])
+def test_ordinary_git_is_not_caught_by_the_abbreviation_rule(command, root):
+    assert decide(command, root) == "allow", command
+
+
+# Round 4: an abbreviation counts from two characters after ``--`` (``--op`` is ``--open-files-in-pager`` in
+# ``git grep``, ``--ou`` is ``--output``), and ``-O`` bundled with other short options of ``git grep`` is the
+# same pager.
+SHORT_ABBREVIATIONS = [
+    "git grep --op less x", "git grep --ope=less x", "git grep --open-files-in-pager=less x", "git log --ou=x",
+    "git diff --ou x", "git status --ig=none", "git status --su", "git log --re", "git grep -lOsh x",
+    "git grep -Osh x", "git grep -nO less x", "git grep -iIOl x", "git --no-pager grep -lOsh x",
+]
+
+
+@pytest.mark.parametrize("command", SHORT_ABBREVIATIONS)
+def test_two_character_abbreviations_and_a_bundled_pager_option_are_asked_never_allowed(command, root):
+    assert decide(command, root) in ("ask", "deny"), command
+    policy = {**t.DEFAULT_POLICY, "bash(git *)": "allow"}  # even when the whole git family is allowed
+    assert decide(command, root, policy) in ("ask", "deny"), command
+
+
+def test_the_option_helpers_for_round_4():
+    assert sp.git_option_risky("--op") and sp.git_option_risky("--ou") and sp.git_option_risky("--ou=x")
+    assert not sp.git_option_risky("--o") and not sp.git_option_risky("--oneline")  # too short / not a prefix
+    assert sp.git_grep_opens_pager(["-lOsh", "x"]) and sp.git_grep_opens_pager(["-O"])
+    assert not sp.git_grep_opens_pager(["-n", "x"]) and not sp.git_grep_opens_pager(["-l", "--", "-lOsh"])
+    assert not sp.git_grep_opens_pager(["x", "--count", "--", "-O"])
+
+
+@pytest.mark.parametrize("command", ["git grep -n pattern", "git grep -l --count pattern", "git grep -i -e pattern",
+                                     "git grep -nI pattern -- src"])
+def test_ordinary_git_grep_is_still_allowed_when_a_user_allows_it(command, root):
+    policy = {**t.DEFAULT_POLICY, "bash(git grep*)": "allow"}
+    assert decide(command, root, policy) == "allow", command
+
+
+@pytest.mark.parametrize("command", ["git status", "git diff --stat HEAD~1", "git log --oneline --reverse -3",
+                                     "git show --stat HEAD", "git diff --name-only", "git log --graph --decorate"])
+def test_ordinary_read_only_git_is_allowed_with_two_character_abbreviations_checked(command, root):
+    assert decide(command, root) == "allow", command
+
+
+def test_gitmodules_is_a_protected_write_that_needs_a_terminal(root):
+    assert ".gitmodules" in sp.PROTECTED_WRITE
+    for path in (".gitmodules", ".GitModules"):  # at the root, like every other entry of ``PROTECTED_WRITE``
+        for tool, arguments in (("write", {"path": path, "content": "x"}),
+                                ("edit", {"path": path, "old_string": "a", "new_string": "b"})):
+            call = ToolCall("1", tool, arguments)
+            assert t.decide(dict(t.DEFAULT_POLICY), call, root) == "ask", (tool, path)
+            assert t.needs_terminal(call, root), (tool, path)
+
+
+def test_the_refresh_rule_looks_only_at_options_of_add_and_commit(root):
+    for argv in (["git", "commit", "-m", "fix a bug"], ["git", "commit", "--amend", "-m", "x"],
+                 ["git", "add", "app.py"], ["git", "add", "--", "-u"], ["git", "status", "-uno"],
+                 ["git", "log", "--all", "--oneline"]):
+        assert sp.guard_arguments(argv, None)[0] == "allow", argv
+    for argv in (["git", "add", "-u"], ["git", "commit", "-a"], ["git", "commit", "-qam", "x"]):
+        assert sp.guard_arguments(argv, None)[0] == "ask", argv
+
+
 def test_credential_stores_are_denied_even_with_a_blanket_allow(root):
     home = Path.home()
     assert decide("cat ~/.ssh/id_rsa", root) == "deny"

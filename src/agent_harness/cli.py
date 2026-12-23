@@ -510,7 +510,14 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
                            tests_override=args.tests)
     print(f"run {run.id}: {status}; report {run.dir / 'report.md'}")
     if status == "blocked":
-        print(f"host tests: {hostexec.POLICY_LINE}")
+        try:
+            meta = load_run(settings, run.id)
+        except (FileNotFoundError, ValueError):
+            meta = {}
+        if meta.get("blocked_by") in ("worktree_git_dir", "nested_repository"):  # GitTamperError, not host tests
+            print(f"blocked: {meta.get('reason')}")
+        else:
+            print(f"host tests: {hostexec.POLICY_LINE}")
     if status == "ready" and args.ship:
         return cmd_ship(argparse.Namespace(run=run.id, executor=args.executor, merge=None), settings)
     return 0 if status == "ready" else 1
@@ -657,7 +664,7 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
             base = gitops.check_ref(args.base, "--base") if args.base else gitops.configured_base(settings)
             diff = (gitops.diff_text(root, base, "HEAD", three_dot=True) + "\n"
                     + gitops.git_process("diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                                         gitops.IGNORE_SUBMODULES, "HEAD", cwd=root, errors="replace").stdout)
+                                         gitops.SUBMODULES_SKIP, "HEAD", cwd=root, errors="replace").stdout)
         except gitops.GitError as exc:
             print(f"ah review: {exc}", file=sys.stderr)
             return 1

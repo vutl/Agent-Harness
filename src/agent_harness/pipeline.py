@@ -508,9 +508,22 @@ def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
 
 
 def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run) -> list[str]:
-    """Stage what the agent changed (safely) and commit; returns refusal notes."""
+    """Stage what the agent changed (safely) and commit; returns refusal notes.
+
+    A populated gitlink (its directory has a ``.git`` a worker planted) is cleaned up first by ``gitops.stage_safely``
+    (the ``.git`` is removed, never followed) and ends the run ``blocked`` (``gitops.NestedRepositoryError``) before
+    anything is staged. A gitlink the base does not have that reached the index anyway (the worker ran ``git add`` or
+    ``update-index`` itself) is taken out of the index and ends the run ``blocked`` the same way: the worker is not
+    asked to fix it, and nothing is committed from this round."""
     staged = gitops.stage_safely(settings, worktree)
     notes = [f"{path} ({reason})" for path, reason in staged.refused]
+    dropped = gitops.drop_staged_gitlinks(worktree)
+    if dropped:
+        if notes:
+            run.log("not staged: " + ", ".join(notes))
+        raise gitops.NestedRepositoryError(
+            f"a submodule or nested repository reached the index ({', '.join(dropped[:10])}); removed from the "
+            "index with update-index; nothing is committed from this worktree")
     unsafe = gitops.unsafe_staged(settings, worktree)
     if unsafe:
         notes.extend(unsafe)
@@ -545,6 +558,13 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     if resume_worktree is not None:
         resolved_branch = branch or gitops.worktree_names(settings, run.id)[1]
         worktree = gitops.validate_resume_worktree(settings, resume_worktree, resolved_branch)
+        # The registration must still be the one this run recorded when it started.
+        gitops.check_recorded_git_dir(worktree, existing_meta.get("git_dir"))
+        gitops.block_populated_gitlinks(worktree)  # a planted ``.git`` under a gitlink: removed, the run is blocked
+        if dropped := gitops.drop_staged_gitlinks(worktree):
+            raise gitops.NestedRepositoryError(
+                f"refusing to resume: a submodule or nested repository is in the index ({', '.join(dropped[:10])}); "
+                "removed from the index with update-index")
         staged_problems = gitops.unsafe_staged(settings, worktree)
         if staged_problems:
             raise gitops.GitError("refusing to resume with unsafe staged changes:\n  " + "\n  ".join(staged_problems))
@@ -559,7 +579,9 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         start_round = 1
     baseline_sha = (gitops.git("rev-parse", "--verify", "--end-of-options", f"{baseline_ref}^{{commit}}", cwd=root)
                     if baseline_ref is not None else None)
-    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000])
+    git_dir = gitops.expected_git_dir(worktree)  # from the main repository's registry, never from the worktree
+    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000],
+             **({"git_dir": str(git_dir)} if git_dir is not None else {}))
     # What a worker or the shell reads when it starts here (.claude/, .codex/, .mcp.json, .envrc): recorded now, and
     # checked before every agent call. If it appeared or changed, the run stops: nothing the agent wrote there runs.
     config_before = gitops.agent_config_fingerprint(worktree)
@@ -836,11 +858,14 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
             outcome = execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
                               tests_override=tests_override, base_ref=base)
         return run, outcome.status
-    except (BudgetExhausted, QuotaExhausted, WorkerBlocked, gitops.WorktreeCollision) as exc:
+    except (BudgetExhausted, QuotaExhausted, WorkerBlocked, gitops.WorktreeCollision, gitops.GitTamperError) as exc:
+        # A worktree whose ``.git`` a worker changed is ``blocked`` (never ``ready``): nothing more is staged,
+        # committed or pushed from it. ``GitTamperError`` is a ``GitError``, but no other ``GitError`` ends here.
         status = {BudgetExhausted: "budget", QuotaExhausted: "quota", WorkerBlocked: "blocked",
-                  gitops.WorktreeCollision: "collision"}
+                  gitops.WorktreeCollision: "collision", gitops.GitTamperError: "blocked"}
         terminal = next(value for kind, value in status.items() if isinstance(exc, kind))
-        run.meta(status=terminal, reason=str(exc))
+        run.meta(status=terminal, reason=str(exc),
+                 **({"blocked_by": exc.blocked_by} if isinstance(exc, gitops.GitTamperError) else {}))
         run.log(f"stopped: {exc}")
         run.finish()
         return run, terminal

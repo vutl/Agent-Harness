@@ -309,7 +309,7 @@ Agents never stage files themselves. After each round the harness stages the
 changed files path by path and refuses:
 
 - symlinks, protected paths (`.env`, keys, `node_modules`, agent and tool configuration (`.claude`,
-  `.codex`, `.mcp.json`, `.envrc`), your extra list) and files over `max_file_mb`;
+  `.codex`, `.mcp.json`, `.envrc`), `.gitmodules`, your extra list) and files over `max_file_mb`;
 - branches that commit a symlink, a submodule or a protected path (no push, no merge);
 - local merges that would overwrite untracked or **ignored** files in your
   checkout. Git silently deletes an ignored directory when a merged branch adds
@@ -374,7 +374,7 @@ kept. So it only runs when you allow it:
   **defence in depth, not a guarantee**: it is a list of program names, and no list recognises every program that runs
   code (a binary the repository ships, `find -exec`, a git alias). What stops those is that every other command still
   needs your approval at a terminal. So can an
-  edit of a protected path (`.claude`, `.codex`, `.mcp.json`, `.envrc`, `.github/workflows`, `.github/actions`,
+  edit of a protected path (`.claude`, `.codex`, `.mcp.json`, `.envrc`, `.gitmodules`, `.github/workflows`, `.github/actions`,
   `CODEOWNERS`, `.husky`, `.pre-commit-config.yaml`, `.vscode/settings.json`, `.agent-harness`, `.git`,
   secret-looking files; any letter case). An approval shows the tool and the **whole command** (or the path and a
   preview of the text; `ah approve` shows an `edit` or `write` of a protected path in full), never the model's account
@@ -446,10 +446,14 @@ git would read it as an option (`--output=x` writes a file), so it is refused wi
 (limits and timeouts) must be finite: a repository's `nan` or `inf` is ignored with a warning, and one in your own
 config is an error.
 
+**A worker cannot redirect the harness's git.** A linked worktree's `.git` is a file the worker may rewrite, so the
+harness never follows it: every git call in a worktree runs against the git directory git registered in your main
+repository, and stops with the run `blocked` if `.git` is anything but the plain pointer to it (rewritten, replaced by
+a directory or a symlink). A crafted `filter.*`, `diff.*`, `core.sshCommand` or `include` in a git directory of the
+worker's own is never read. Your main checkout's git config is still yours and is trusted.
+
 **What is still open.** This is a hotfix, not a sandbox. Not closed:
 
-- **B2.** A worker that rewrites a worktree's `.git` pointer file can aim the harness's own `git add` at a crafted git
-  directory whose `filter.*` config runs on your machine. The guards narrow it; they do not close it.
 - **Same-user processes.** A program running as you (an agent with a shell, a pty it drives) can edit the approval
   store (`serve.db`) or your user config. The typed confirmation is same-user trust, not proof that a person approved.
 - **Approved tests are unsandboxed** until S3: a test command you approve runs with your privileges, and it runs code

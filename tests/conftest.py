@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,17 @@ def isolated_home(tmp_path, monkeypatch):
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         monkeypatch.delenv(key, raising=False)
     return home
+
+
+@pytest.fixture(autouse=True)
+def fresh_git_trust():
+    """Each test starts with no trusted repository (``gitops.trust_repository`` runs again when it loads its
+    settings), so the registry does not grow with every tmp repository of the session."""
+    gitops._TRUSTED.clear()
+    gitops._EXTERNAL.clear()
+    yield
+    gitops._TRUSTED.clear()
+    gitops._EXTERNAL.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -89,6 +101,48 @@ def commit(worktree, filename):
     (worktree / filename).write_text(f"content of {filename}\n")
     git(worktree, "add", "--", filename)
     git(worktree, "commit", "-q", "-m", f"add {filename}")
+
+
+TAMPER_MODES = ("pointer", "directory", "symlink")
+
+
+def tamper_git_dir(worktree, sentinel, mode="pointer"):
+    """What a worker that may write ``worktree`` can do to its ``.git``, aimed at a git directory of its own.
+
+    ``pointer`` rewrites the ``gitdir:`` file to ``<worktree>/.x``, ``directory`` replaces ``.git`` with a whole
+    repository, ``symlink`` makes it a link to one. The crafted configuration runs a script from a clean filter, a diff
+    driver, a textconv, ``core.sshCommand`` and an ``include``/``includeIf``; the script only appends a line to
+    ``sentinel`` (a file in the test's tmp directory), so "the attacker's command ran" is "``sentinel`` exists".
+    Returns the crafted git directory."""
+    worktree, sentinel = Path(worktree), Path(sentinel)
+    script = sentinel.parent / f"{sentinel.name}.sh"
+    script.write_text(f"#!/bin/sh\necho ran >> {shlex.quote(str(sentinel))}\n"
+                      'if [ "$#" -eq 0 ]; then cat; elif [ "$#" -eq 1 ]; then cat "$1"; fi\n')
+    script.chmod(0o755)
+    extra = sentinel.parent / f"{sentinel.name}.include"
+    extra.write_text(f"[crafted]\n\tmarker = included\n[core]\n\tsshCommand = {script}\n")
+    crafted = (f"[core]\n\tbare = false\n\tsshCommand = {script}\n"
+               f"[filter \"a\"]\n\tclean = {script}\n\tsmudge = cat\n"
+               f"[diff \"d\"]\n\tcommand = {script}\n\ttextconv = {script}\n"
+               f"[include]\n\tpath = {extra}\n"
+               f"[includeIf \"gitdir:/\"]\n\tpath = {extra}\n")
+    (worktree / ".gitattributes").write_text("* filter=a diff=d\n")
+    dotgit = worktree / ".git"
+    if mode == "directory":
+        dotgit.unlink()
+        subprocess.run(["git", "init", "-q", str(worktree)], check=True, capture_output=True)
+        evil = dotgit
+    else:
+        evil = worktree / ".x" if mode == "pointer" else sentinel.parent / f"{sentinel.name}.evil.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(evil)], check=True, capture_output=True)
+        dotgit.unlink()
+        if mode == "pointer":
+            dotgit.write_text(f"gitdir: {evil}\n")
+        else:
+            os.symlink(evil, dotgit)
+    with (evil / "config").open("a", encoding="utf-8") as handle:
+        handle.write(crafted)
+    return evil
 
 
 @pytest.fixture

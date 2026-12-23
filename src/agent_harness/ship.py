@@ -34,7 +34,10 @@ class ShipError(RuntimeError):
 def gh(*args: str, cwd: Path, check: bool = True, timeout: int = 600) -> subprocess.CompletedProcess[str]:
     if not shutil.which("gh"):
         raise ShipError("GitHub CLI `gh` is not installed (brew install gh; gh auth login)")
-    completed = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    # ``gh`` starts git in ``cwd`` to read remotes and the branch: in a worktree it gets the pinned environment, never
+    # the worktree's own ``.git`` pointer (gitops.git_environment; a tampered worktree raises GitTamperError).
+    completed = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                               env=gitops.git_environment(cwd))
     if check and completed.returncode != 0:
         raise ShipError(f"gh {' '.join(args)}: {completed.stderr.strip() or completed.stdout.strip()}")
     return completed
@@ -43,7 +46,8 @@ def gh(*args: str, cwd: Path, check: bool = True, timeout: int = 600) -> subproc
 def gh_ready(cwd: Path) -> tuple[bool, str]:
     if not shutil.which("gh"):
         return False, "gh not installed (brew install gh; gh auth login)"
-    completed = subprocess.run(["gh", "auth", "status"], cwd=cwd, capture_output=True, text=True)
+    completed = subprocess.run(["gh", "auth", "status"], cwd=cwd, capture_output=True, text=True,
+                               env=gitops.git_environment(cwd))
     lines = [line.strip() for line in (completed.stdout + completed.stderr).splitlines() if line.strip()]
     return completed.returncode == 0, " ".join(lines[1:3]) if len(lines) > 1 else "".join(lines)
 
@@ -146,6 +150,8 @@ def ci_diff(worktree: Path, bases: list[str]) -> str:
     for base in bases:
         try:
             diff = gitops.diff_text(worktree, base, "HEAD")
+        except gitops.GitTamperError:
+            raise  # not "this base does not resolve": the worktree itself cannot be trusted
         except gitops.GitError:
             continue
         return clip_diff(diff, CI_DIFF_LIMIT) if diff.strip() else "(no changes against the base)"
@@ -189,7 +195,22 @@ def format_review(verdict: dict[str, Any]) -> str:
 
 def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "executor",
          merge: str | None = None) -> str:
-    """Push, PR, CI (with fix rounds), review, and merge per policy. Returns the PR URL."""
+    """Push, PR, CI (with fix rounds), review, and merge per policy. Returns the PR URL.
+
+    A worktree whose ``.git`` was changed (``gitops.GitTamperError``) ends the run ``blocked``: nothing more is
+    staged, committed, pushed or merged, and the run's status is no longer ``ready``."""
+    try:
+        return _ship(settings, run_meta, executor=executor, merge=merge)
+    except gitops.GitTamperError as exc:
+        reason = (f"the worktree's git directory was changed: {exc}" if exc.blocked_by == "worktree_git_dir"
+                  else str(exc))
+        run = Run(settings, run_meta["id"], settings.state_dir / "runs" / run_meta["id"], [])
+        run.meta(status="blocked", reason=reason)
+        run.log(f"BLOCKED — {reason}; nothing further is committed, pushed or merged")
+        raise ShipError(reason) from exc
+
+
+def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge: str | None) -> str:
     worktree, base, branch = Path(run_meta["worktree"]), run_meta["base"], run_meta["branch"]
     run = Run(settings, run_meta["id"], settings.state_dir / "runs" / run_meta["id"], [])
     policy = merge or settings.section("git").get("merge", "manual")

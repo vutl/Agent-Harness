@@ -17,7 +17,7 @@ from agent_harness.core import tools as core_tools
 from agent_harness.core.events import human_only
 from agent_harness.core.providers import Reply, ToolCall, Usage
 from agent_harness.core.tools import ApprovalNeeded, Context, call_hash, run_tool, tool_set
-from conftest import git
+from conftest import TAMPER_MODES, git, tamper_git_dir
 
 
 @pytest.fixture
@@ -1292,6 +1292,35 @@ def test_a_declined_call_is_still_reported_as_declined(settings):
     messages, state = svc.sessions.load("chat-declined")
     [result] = bash_results(messages)
     assert result.is_error and result.content.startswith("the user declined") and state["denied"] == ["b1"]
+@pytest.mark.parametrize("mode", TAMPER_MODES)
+def test_ci_fix_in_a_worktree_with_a_rewritten_git_pointer_is_blocked(service, remote, tmp_path, mode):
+    """B2: the fixer changes the worktree's ``.git``. The service stages nothing, asks no approval, pushes nothing and
+    says so; the crafted filter never runs."""
+    sentinel = tmp_path / "ran"
+
+    def fixer(worktree, task):
+        (worktree / "app.py").write_text("VALUE = 2\n")
+        tamper_git_dir(worktree, sentinel, mode)
+        return "fixed it"
+
+    service.fixer = fixer
+    before = remote_sha(remote)
+    assert service.poll_github() == 1 and service.tick()
+    assert service.store.approvals() == [] and remote_sha(remote) == before
+    assert not sentinel.exists()
+    [note] = [n for n in service.store.notifications() if n["kind"] == "outcome"]
+    assert "Blocked" in note["title"] and "git directory" in note["body"]
+    assert not service.tick()  # the event is finished (a retry would find the same thing), not left to be retried
+
+
+def test_the_diff_view_of_a_tampered_session_worktree_says_it_is_not_shown(settings, remote, tmp_path):
+    svc = serve.Service(settings, desktop=None, log=lambda _: None)
+    state = {}
+    worktree = svc.workspace("chat-diff", state)  # fills in worktree, branch and base
+    tamper_git_dir(worktree, tmp_path / "ran", "pointer")
+    svc.sessions.save("chat-diff", [], state)
+    assert "not shown" in svc.session_diff("chat-diff")
+    assert not (tmp_path / "ran").exists()
 
 
 def test_ci_fix_that_leaves_agent_config_is_not_offered(service, remote):

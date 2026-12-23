@@ -237,7 +237,16 @@ def _names(raw: str) -> list[str]:
 
 def merge_node(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> MergeResult:
     with integrator_lock(ctx.settings, ctx.goal):
-        return _merge_locked(ctx, node, attempt)
+        try:
+            return _merge_locked(ctx, node, attempt)
+        except gitops.GitTamperError as exc:
+            # The integration worktree's ``.git`` is not what git wrote. Nothing is restored or committed through
+            # it (``_restore`` would run git there): the node is blocked and the goal halts for a person.
+            reason = f"integration worktree git directory changed: {exc}"
+            with ctx.store.transaction(ctx.fence) as tx:
+                tx.set_node(node["id"], g.ENV_BLOCKED, expect=g.MERGING, result={"reason": reason[:500]},
+                            ended=tx.now)
+            return MergeResult("halt", detail=reason, goal_status=f"blocked:worktree_tampered:{node['id']}")
 
 
 def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> MergeResult:
@@ -260,11 +269,15 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
         return _halt_node(ctx, node, g.NEEDS_HUMAN, f"history_unverifiable:{node_id}", unverifiable)
     if _merging(ctx) or _dirty(ctx) or _git(ctx, "rev-parse", "HEAD") != verified:
         raise NeedsHuman("integration worktree is not at the verified head; run recovery first")
+    gitops.block_populated_gitlinks(ctx.worktree)  # a planted ``.git`` under a gitlink: removed, the node is blocked
 
     store.record_effect(fence, key, "started", node=node_id, kind="merge")
     merge = gitops.git_process("merge", "--no-ff", "--no-commit", "--no-verify", child, cwd=ctx.worktree)
     if merge.returncode != 0:
         detail = (merge.stdout.strip() or merge.stderr.strip()).splitlines()
+        # A conflicted merge may have put a gitlink in the index too: it goes first (as below), so ``merge --abort``
+        # and ``reset --hard`` never meet it next to a populated directory.
+        gitops.drop_staged_gitlinks(ctx.worktree)
         _restore(ctx, verified)
         return _halt_node(ctx, node, g.NEEDS_HUMAN, f"conflict:{node_id}",
                           "merge conflict: " + (detail[0] if detail else "merge failed"))
@@ -277,11 +290,12 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     # What the child introduced (against the merge-base, so later merges are not reported as reversed
     # changes) and what the merge staged against HEAD (= verified_head, since nothing is committed yet).
     fork = gitops.merge_base(ctx.worktree, verified, child)
-    ignore = gitops.IGNORE_SUBMODULES
-    changed = _names(gitops.git("diff", "--name-only", "-z", "--no-renames", ignore, f"{fork}..{child}",
-                                cwd=ctx.worktree))
-    staged = _names(gitops.git("diff", "--cached", "--name-only", "-z", "--no-renames", ignore, "HEAD",
-                               cwd=ctx.worktree))
+    # Both comparisons are tree against tree (fork..child) or index against a tree (--cached): ``SUBMODULES_SEE`` is
+    # safe there and shows a gitlink. Nothing here compares with the work tree.
+    changed = _names(gitops.git("diff", "--name-only", "-z", "--no-renames", gitops.SUBMODULES_SEE,
+                                f"{fork}..{child}", cwd=ctx.worktree))
+    staged = _names(gitops.git("diff", "--cached", "--name-only", "-z", "--no-renames", gitops.SUBMODULES_SEE,
+                               "HEAD", cwd=ctx.worktree))
     problems = (gitops.history_problems(settings, ctx.worktree, fork, child)
                 + gitops.unsafe_changes(settings, ctx.worktree, fork, child)
                 + gitops.unsafe_staged(settings, ctx.worktree)
@@ -290,6 +304,9 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
                    for path in gitops.local_paths_at_risk(settings, child, fork)])
     problems = list(dict.fromkeys(problems))
     if problems:
+        # A gitlink the merge put in the index goes first, with ``update-index`` (never ``git rm --cached``), so
+        # nothing that follows (the abort, the reset) meets it in the index next to a populated directory.
+        gitops.drop_staged_gitlinks(ctx.worktree)
         _restore(ctx, verified)
         return _integration_failed(ctx, node, attempt, "unsafe merge: " + "; ".join(problems[:10]))
 
@@ -300,6 +317,7 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     ctx.log_dir.mkdir(parents=True, exist_ok=True)
     log = ctx.log_dir / f"integrate.{node_id}.a{attempt['n']}.log"
     result: TestOutcome = run_tests_outcome(settings, ctx.worktree, log)
+    gitops.block_populated_gitlinks(ctx.worktree)  # the tests ran code: no ``.git`` under a gitlink may be left
     drift = _drift(ctx, tree, head)
     if drift:
         _restore(ctx, verified)

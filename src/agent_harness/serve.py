@@ -160,8 +160,23 @@ class Service:
     # --- the worker ------------------------------------------------------------------
 
     def handlers(self) -> dict[str, Callable[[list[Event]], str]]:
-        return {"ci_failed": self.on_ci_failed, "message": self.on_message,
-                "approval": self.on_approval, "ship": self.on_ship}
+        table = {"ci_failed": self.on_ci_failed, "message": self.on_message,
+                 "approval": self.on_approval, "ship": self.on_ship}
+        return {kind: self._blocked_on_tamper(handler) for kind, handler in table.items()}
+
+    def _blocked_on_tamper(self, handler: Callable[[list[Event]], str]) -> Callable[[list[Event]], str]:
+        """A handler that reaches a worktree whose ``.git`` is not what git wrote ends ``blocked``: the person is told,
+        nothing more is committed or pushed from it, and the event is finished (a retry would find the same thing)."""
+        def run(events: list[Event]) -> str:
+            try:
+                return handler(events)
+            except gitops.GitTamperError as exc:
+                reason = f"a worktree's git directory was changed: {exc}"
+                self.tell("outcome", "Blocked: worktree git directory changed", reason[:1500],
+                          session=events[-1].session)
+                self.log(f"{events[0].kind} blocked: {reason}")
+                return f"blocked: {reason}"[:300]
+        return run
 
     def tick(self) -> bool:
         """Fire due timers and handle one batch of events. True if anything was handled."""
@@ -243,6 +258,7 @@ class Service:
             self.tell("outcome", f"PR #{pr}: the fix added agent/shell configuration; not offered",
                       "\n".join(changed[:20]), session=session)
             return "unsafe"
+        gitops.block_populated_gitlinks(worktree)  # a ``.git`` the fixer planted under a gitlink: blocked, not run
         # The service never holds a host-test grant (only `ah do` does): without the user-layer opt-in the
         # tests are blocked and this reports `tests: blocked`.
         result = run_tests(self.settings, worktree, run.dir / "tests.log")
@@ -257,7 +273,7 @@ class Service:
                       f"{checks}\n\n{summary.strip()[:1500]}", session=session)
             return "no change"
         problems = gitops.unsafe_changes(self.settings, worktree, base)
-        stat = self._git("diff", "--stat", f"{base}..HEAD", cwd=worktree)
+        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{base}..HEAD", cwd=worktree)
         if problems:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
             self.tell("outcome", f"PR #{pr}: the fix touched protected paths; not offered", "\n".join(problems),
@@ -441,11 +457,29 @@ class Service:
         worktree = Path(state.get("worktree") or "")
         if not state.get("base") or not worktree.exists():
             return ""
-        diff = gitops.git("diff", state["base"], cwd=worktree, check=False)
-        # New files the agent has not committed yet (the index is left alone).
-        for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree, check=False).splitlines():
-            added = gitops.git_process("diff", "--no-index", "--", "/dev/null", path, cwd=worktree)
-            diff += ("\n" if diff else "") + added.stdout.strip()
+        try:
+            # Against the work tree: ``SUBMODULES_SKIP`` (git must not look inside a submodule the session's worker
+            # wrote). A gitlink the session committed is listed below instead (commit against commit is safe).
+            diff = gitops.git("diff", gitops.SUBMODULES_SKIP, state["base"], cwd=worktree, check=False)
+            try:
+                links = [entry.path for entry in gitops.branch_diff(worktree, state["base"], "HEAD")
+                         if gitops.GITLINK_MODE in (entry.old_mode, entry.new_mode)]
+            except gitops.GitTamperError:
+                raise
+            except (gitops.GitError, subprocess.CalledProcessError):  # a base that does not resolve: no note
+                links = []
+            if links:
+                note = "(submodule/gitlink changes, not shown as text: " + ", ".join(links) + ")"
+                diff += ("\n" if diff else "") + note
+            # New files the agent has not committed yet (the index is left alone).
+            for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree,
+                                   check=False).splitlines():
+                if path.endswith("/") or (worktree / path).is_dir():  # a nested repository: never opened
+                    continue
+                added = gitops.git_process("diff", "--no-index", "--", "/dev/null", path, cwd=worktree)
+                diff += ("\n" if diff else "") + added.stdout.strip()
+        except gitops.GitTamperError as exc:  # blocked: git is not run in a worktree whose .git was changed
+            return f"(diff not shown: the session's worktree git directory was changed: {exc})"
         return diff
 
     def on_ship(self, events: list[Event]) -> str:
@@ -476,7 +510,7 @@ class Service:
         tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
-        stat = self._git("diff", "--stat", f"{state['base']}..HEAD", cwd=worktree)
+        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{state['base']}..HEAD", cwd=worktree)
         replies = [m.content for m in messages if m.role == "assistant" and m.content.strip()]
         body = ((replies[-1].strip()[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
                 + (f"\n\nNot staged: {', '.join(refused)}" if refused else ""))
