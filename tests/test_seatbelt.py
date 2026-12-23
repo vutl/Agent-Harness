@@ -170,6 +170,18 @@ link.write_bytes(b"changed")
 
 
 def test_shell_and_python_children_and_exact_environment(world):
+    allowed, forbidden = world.tree / "allowed", world.outside / "forbidden"
+    for path in allowed, forbidden:
+        path.write_bytes(b"control\n")
+        assert path.read_bytes() == b"control\n"
+    python_probe = _DENIAL + """\
+import sys
+from pathlib import Path
+allowed, forbidden = map(Path, sys.argv[1:])
+assert allowed.read_bytes() == b"control\\n"
+denied(forbidden.read_bytes)
+print("python ran")
+"""
     output = world.probe(r"""
 import os
 import subprocess
@@ -177,13 +189,19 @@ import sys
 
 expected = {"LC_ALL": "C", "TEST_VALUE": '$(echo no) "quote"\nsecond line'}
 assert dict(os.environ) == expected, dict(os.environ)
-assert subprocess.check_output(["/bin/sh", "-c", 'printf "%s" "$1"', "sh", "sh ran"]) == b"sh ran"
-assert subprocess.check_output([sys.argv[1], "-I", "-S", "-c", "print('python ran')"]) == b"python ran\n"
+python, allowed, forbidden, python_probe = sys.argv[1:]
+shell_probe = '''
+IFS= read -r value < "$2" && [ "$value" = control ] || exit 1
+if { IFS= read -r value < "$3"; } 2>/dev/null; then exit 1; fi
+printf "%s" "$1"
+'''
+assert subprocess.check_output(["/bin/sh", "-c", shell_probe, "sh", "sh ran", allowed, forbidden]) == b"sh ran"
+assert subprocess.check_output([python, "-I", "-S", "-c", python_probe, allowed, forbidden]) == b"python ran\n"
 assert open("/dev/urandom", "rb").read(8)
 with open("/dev/null", "wb") as null:
     assert null.write(b"control") == 7
 print("children ran")
-""", _PYTHON, env={"LC_ALL": "C", "TEST_VALUE": '$(echo no) "quote"\nsecond line'})
+""", _PYTHON, allowed, forbidden, python_probe, env={"LC_ALL": "C", "TEST_VALUE": '$(echo no) "quote"\nsecond line'})
     assert output == b"children ran\n"
 
 
@@ -262,15 +280,19 @@ with socket.socket() as client:
             pass
 
 
-_PROCARGS = """\
+_SYSCTL = """\
 import ctypes as c
 import sys
 
-pid = int(sys.argv[1])
-token = sys.argv[2].encode()
 call = c.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).sysctl
 call.argtypes = (c.POINTER(c.c_int), c.c_uint, c.c_void_p, c.POINTER(c.c_size_t), c.c_void_p, c.c_size_t)
 call.restype = c.c_int
+"""
+
+
+_PROCARGS = _SYSCTL + """\
+pid = int(sys.argv[1])
+token = sys.argv[2].encode()
 mib = (c.c_int * 3)(1, int(sys.argv[3]), pid)  # CTL_KERN, KERN_PROCARGS or KERN_PROCARGS2, own fixture PID
 buf = c.create_string_buffer(1024 * 1024)
 size = c.c_size_t(len(buf))
@@ -279,6 +301,28 @@ print("token-visible" if rc == 0 and token in buf.raw[:size.value] else "token-h
 if rc == 0 and pid != __import__("os").getpid() and token not in buf.raw[:size.value]:
     raise AssertionError("fixture environment read succeeded without the expected control token")
 """
+
+
+_PROC_ALL = _SYSCTL + """\
+import errno
+mib = (c.c_int * 3)(1, 14, 0)  # CTL_KERN, KERN_PROC, KERN_PROC_ALL
+size = c.c_size_t()
+rc = call(mib, len(mib), None, c.byref(size), None, 0)
+if rc == 0:
+    data = c.create_string_buffer(max(size.value * 2, 1024 * 1024))
+    size.value = len(data)
+    rc = call(mib, len(mib), data, c.byref(size), None, 0)
+if sys.argv[1] == "control":
+    assert rc == 0 and size.value > 0, (rc, c.get_errno(), size.value)
+else:
+    assert rc == -1 and c.get_errno() in (errno.EPERM, errno.EACCES), (rc, c.get_errno(), size.value)
+print("process list probe ran")
+"""
+
+
+def test_outside_process_list_is_hidden(world):
+    assert host(_PYTHON, "-I", "-S", "-c", _PROC_ALL, "control").stdout == b"process list probe ran\n"
+    assert world.probe(_PROC_ALL, "deny") == b"process list probe ran\n"
 
 
 @pytest.mark.parametrize("name", [38, 49], ids=["procargs", "procargs2"])
@@ -331,33 +375,44 @@ def test_descriptors_and_controlling_terminal(world):
         fd = fcntl.fcntl(file, fcntl.F_DUPFD, 64)
         try:
             os.set_inheritable(fd, True)
-            control = """\
-import fcntl
-import os
-import pty
-import sys
-import termios
-assert os.read(int(sys.argv[1]), 10) == b"fd control"
-master, slave = pty.openpty()
-os.setsid()
-fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-os.close(os.open("/dev/tty", os.O_RDWR))
-print("tty and descriptor controls worked")
-"""
-            assert host(_PYTHON, "-I", "-S", "-c", control, fd, pass_fds=(fd,)).stdout.startswith(b"tty")
-            world.probe(_DENIAL + """\
+            probe = _DENIAL + """\
 import os
 import sys
 assert os.read(0, 10) == b""
 denied(lambda: os.fstat(int(sys.argv[1])), errno.EBADF)
 denied(lambda: os.open("/dev/tty", os.O_RDWR), errno.ENXIO, errno.ENODEV, errno.EPERM, errno.EACCES)
 print("descriptor probe ran")
-""", fd)
+"""
+            control = """\
+import fcntl
+import os
+import pty
+import sys
+import termios
+from pathlib import Path
+assert os.read(int(sys.argv[1]), 10) == b"fd control"
+master, slave = pty.openpty()
+os.setsid()
+fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+os.close(os.open("/dev/tty", os.O_RDWR))
+print("tty and descriptor controls worked")
+sys.path.insert(0, sys.argv[2])
+from agent_harness.core import sandbox
+tree, records = map(Path, sys.argv[3:5])
+python, probe = sys.argv[5:]
+request = sandbox.ExecRequest((python, "-I", "-S", "-c", probe, sys.argv[1]), tree,
+                              sandbox.ExecPolicy(write_roots=(tree,)), "tty", records)
+result = sandbox.run(request)
+assert result.status == "completed" and result.exit_code == 0 and not result.quarantined, result
+assert result.output == b"descriptor probe ran\\n", result
+"""
+            assert host(_PYTHON, "-I", "-S", "-c", control, fd, _SOURCE, world.tree, world.records,
+                        _PYTHON, probe, pass_fds=(fd,)).stdout.startswith(b"tty")
         finally:
             os.close(fd)
 
 
-def test_launchd_bootstrap_kickstart_and_bootout(world):
+def test_launchd_bootstrap_kickstart_and_bootout(world, monkeypatch):
     uid = os.getuid()
     label = f"org.agent-harness.seatbelt-test.{uuid.uuid4().hex}"
     marker = world.tree / "started"
@@ -383,25 +438,40 @@ def test_launchd_bootstrap_kickstart_and_bootout(world):
                 continue
             assert command("print", service).returncode == 0
             kickstart = sandbox.run(world.request((ctl, "kickstart", service)))
-            assert kickstart.status == "completed" and kickstart.exit_code not in (0, None), kickstart
+            assert (kickstart.status == "completed" and kickstart.exit_code is not None
+                    and kickstart.exit_code > 0), kickstart
+            assert any(message in kickstart.output.lower() for message in (
+                b"could not kickstart", b"kickstart failed", b"could not find service",
+            )), kickstart
             assert command("print", service).returncode == 0
             assert not marker.exists()
             assert command("kickstart", service).returncode == 0
             assert eventually(marker.exists)
 
             bootout = sandbox.run(world.request((ctl, "bootout", service)))
-            assert bootout.status == "completed" and bootout.exit_code not in (0, None), bootout
+            assert bootout.status == "completed" and bootout.exit_code is not None and bootout.exit_code > 0, bootout
+            assert b"boot-out failed" in bootout.output.lower(), bootout
             assert command("print", service).returncode == 0
             assert command("bootout", service).returncode == 0
             assert eventually(lambda target=service: command("print", target).returncode != 0)
 
             sandbox_bootstrap = sandbox.run(world.request((ctl, "bootstrap", domain, plist)))
-            assert sandbox_bootstrap.status == "completed" and sandbox_bootstrap.exit_code not in (
-                0, None
-            ), sandbox_bootstrap
+            assert (sandbox_bootstrap.status == "completed" and sandbox_bootstrap.exit_code is not None
+                    and sandbox_bootstrap.exit_code > 0), sandbox_bootstrap
+            assert b"bootstrap failed" in sandbox_bootstrap.output.lower(), sandbox_bootstrap
             assert command("print", service).returncode != 0
             assert command("bootstrap", domain, plist).returncode == 0
             assert command("print", service).returncode == 0
+
+            marker.unlink()
+            launcher = seatbelt._LAUNCHER.replace(
+                'if not task.value or lib.task_set_special_port(task, 4, 0) != 0:\n'
+                '    raise SystemExit("could not clear the task bootstrap port")\n', "", 1,
+            )
+            assert launcher != seatbelt._LAUNCHER
+            monkeypatch.setattr(seatbelt, "_LAUNCHER", launcher)
+            completed(sandbox.run(world.request((ctl, "kickstart", service))))
+            assert eventually(marker.exists)
             return
         finally:
             command("bootout", service)
@@ -498,7 +568,7 @@ def test_detached_children_are_reaped_without_signalling_unrelated_process(world
             unrelated.terminate()
 
 
-@pytest.mark.parametrize("fault", ["permissive", "broken", "no-ack", "unreadable-root"])
+@pytest.mark.parametrize("fault", ["permissive", "allow-default", "broken", "no-ack", "unreadable-root"])
 def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
     sentinel = world.tree / "sentinel"
     request = world.python("import sys; from pathlib import Path; Path(sys.argv[1]).touch()", sentinel)
@@ -507,6 +577,11 @@ def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
     sentinel.unlink()
     if fault == "permissive":
         monkeypatch.setattr(seatbelt, "render_profile", lambda *args: "(version 1)(allow default)")
+    elif fault == "allow-default":
+        render = seatbelt.render_profile
+        monkeypatch.setattr(seatbelt, "render_profile", lambda *args: render(*args).replace(
+            "(deny default)", "(allow default)", 1,
+        ))
     elif fault == "broken":
         monkeypatch.setattr(seatbelt, "render_profile", lambda *args: "(version 1)(broken form")
     elif fault == "unreadable-root":
@@ -520,6 +595,8 @@ def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
     result = sandbox.run(replace(request, execution_id=uuid.uuid4().hex))
     assert result.status == "blocked" and result.exit_code is None, result
     assert not sentinel.exists()
+    if fault == "allow-default":
+        assert "sandbox marker check failed" in result.reason, result
 
 
 def test_cancel_before_release_never_runs_the_command(world, monkeypatch):
@@ -542,6 +619,54 @@ def test_exit_65_exec_failure_and_forged_ack(world):
     result = sandbox.run(world.request((world.tree / "missing-executable",)))
     assert result.status == "blocked" and result.exit_code is None, result
     assert completed(sandbox.run(world.request(("/bin/sh", "-c", "printf A; exit 65"))), 65) == b"A"
+
+
+def test_ignored_sigchld_does_not_turn_a_failed_command_into_success(world):
+    helper = """\
+import signal
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from agent_harness.core import sandbox, seatbelt
+tree, records = map(Path, sys.argv[2:])
+assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+policy = sandbox.ExecPolicy(write_roots=(tree,))
+control = sandbox.run(sandbox.ExecRequest(("/usr/bin/false",), tree, policy, "control", records))
+assert control.status == "completed" and control.exit_code == 1, control
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+result = sandbox.run(sandbox.ExecRequest(("/usr/bin/false",), tree, policy, "ignored", records))
+assert result.status == "blocked" and result.exit_code is None and "exit status was lost" in result.reason, result
+print("lost exit status blocked")
+"""
+    assert host(_PYTHON, "-I", "-S", "-c", helper, _SOURCE, world.tree, world.records).stdout == (
+        b"lost exit status blocked\n"
+    )
+
+
+def test_cleanup_kills_direct_child_when_every_scan_fails(world, monkeypatch):
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+
+    def fail_scan(markers, deadline):
+        raise OSError("injected process scan failure")
+
+    monkeypatch.setattr(seatbelt, "_scan", fail_scan)
+    monkeypatch.setattr(seatbelt, "_CLEANUP_SECONDS", 0.6)
+    result = sandbox.run(world.python("""\
+import os
+import signal
+import time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path("direct.pid").write_text(str(os.getpid()))
+time.sleep(10)
+""", timeout=2))
+    assert result.status == "blocked" and result.quarantined, result
+    assert "injected process scan failure" in result.reason, result
+    assert result.exit_code == -signal.SIGKILL, result
+    pid = int((world.tree / "direct.pid").read_text())
+    assert not _alive(pid)
+    record, = quarantine.check(world.records, world.tree)
+    assert record.state == "quarantined"
 
 
 def test_output_is_drained_and_bounded(world):
@@ -624,10 +749,8 @@ raise AssertionError(result)
             if marker.exists() and marker.stat().st_size:
                 pid = int(marker.read_text())
                 if _alive(pid):
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    for directory in world.records.glob(".markers-*"):
+                        seatbelt._signal(pid, signal.SIGKILL, (directory / "allow", directory / "deny"))
 
 
 _POSIX_IPC = """\
@@ -736,8 +859,16 @@ def test_throwaway_keychain_read_is_denied(world):
         argv = (security, "find-generic-password", "-a", "test", "-s", service, "-w", keychain)
         assert host(*argv).stdout.strip() == value.encode()
         result = sandbox.run(world.request(argv, read_roots=(keychain,)))
-        assert result.status == "completed" and result.exit_code not in (None, 0), result
+        assert result.status == "completed" and result.exit_code is not None and result.exit_code > 0, result
+        assert any(operation in result.output for operation in (
+            b"SecKeychainSearchCopyNext:", b"SecKeychainSearchCreateFromAttributes:",
+            b"SecKeychainFindGenericPassword:", b"SecItemCopyMatching:", b"SecKeychainOpen ",
+        )), result
         assert value.encode() not in result.output
+        help_argv = (security, "help", "find-generic-password")
+        control = host(*help_argv)
+        assert b"find-generic-password" in control.stdout + control.stderr
+        assert b"find-generic-password" in completed(sandbox.run(world.request(help_argv)))
     finally:
         host(security, "delete-keychain", keychain)
 

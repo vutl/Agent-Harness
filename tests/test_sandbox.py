@@ -1,8 +1,11 @@
 import ast
+import errno
+import fcntl
 import json
 import os
 import stat
 import sys
+import threading
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -71,7 +74,7 @@ def test_profile_invariants(tmp_path):
     assert '(allow file-read-metadata (literal "/private"))' in lines
     assert '(allow file-read* file-write-data (literal "/dev/null"))' in lines
     assert lines.index("(allow process-fork process-exec* sysctl-read)") < lines.index(
-        '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
+        '(deny sysctl-read (sysctl-name-prefix "kern.proc"))'
     )
     assert lines.index("(deny process-info*)") < lines.index("(allow process-info* (target self))")
     assert [line for line in lines if "allow signal" in line] == ["(allow signal (target same-sandbox))"]
@@ -80,7 +83,7 @@ def test_profile_invariants(tmp_path):
     with pytest.raises(ValueError, match="network"):
         seatbelt.render_profile(replace(policy, network="allow"), markers)
     assert f'(allow file-read-data (literal "{markers[0]}"))' in lines
-    assert f'(deny file-read-data (literal "{markers[1]}"))' in lines
+    assert not any(f'"{markers[1]}"' in line for line in lines)
     assert lines[-1] == '(deny file-read* file-write* file-map-executable (subpath "/usr/share/ungranted"))'
 
 
@@ -91,6 +94,32 @@ def test_capture_counts_and_keeps_head_and_tail(cap, expected):
     for chunk in (b"a", b"bcdefgh", b"ij"):
         capture.add(chunk)
     assert capture.result() == {"output": expected, "bytes_seen": 10, "truncated": cap < 10}
+
+
+def test_capture_is_blocked_when_a_pipe_stays_open(monkeypatch):
+    monkeypatch.setattr(seatbelt, "_OUTPUT_SECONDS", 0.05)
+    capture = seatbelt._Output(100)
+    received = threading.Event()
+    add = capture.add
+
+    def receive(chunk):
+        add(chunk)
+        received.set()
+
+    monkeypatch.setattr(capture, "add", receive)
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            capture.start(read_fd)
+        finally:
+            os.close(read_fd)
+        os.write(write_fd, b"control")
+        assert received.wait(1)
+        result = capture.finish(sandbox.ExecResult("completed", exit_code=0))
+        assert result.status == "blocked" and result.truncated and "EOF" in result.reason, result
+        assert result.output == b"control" and result.bytes_seen == 7
+    finally:
+        os.close(write_fd)
 
 
 def test_policy_is_frozen_and_environment_is_exact():
@@ -127,6 +156,48 @@ def test_hard_link_scan_is_per_root_and_bounded(tmp_path, monkeypatch):
         seatbelt._scan_write_roots((first,))
 
 
+def test_hard_link_scan_counts_special_files(tmp_path):
+    root = tmp_path.resolve()
+    tree = root / "tree"
+    tree.mkdir()
+    fifo = tree / "fifo"
+    os.mkfifo(fifo)
+    (tree / "internal").hardlink_to(fifo)
+    seatbelt._scan_write_roots((tree,))
+    (root / "external").hardlink_to(fifo)
+    with pytest.raises(ValueError, match="outside a write root"):
+        seatbelt._scan_write_roots((tree,))
+
+
+@pytest.mark.parametrize("asset", ["invoked", "resolved", "prefix", "runtime", "package"])
+def test_write_root_cannot_overlap_launcher_assets(tmp_path, monkeypatch, asset):
+    root = tmp_path.resolve()
+    tree = root / "tree"
+    tree.mkdir()
+    path = tree / "protected"
+    write_root = tree
+    monkeypatch.setattr(seatbelt, "available", lambda: True)
+    monkeypatch.setattr(seatbelt, "_runtime", lambda: ())
+    if asset == "invoked":
+        path.symlink_to(seatbelt._PYTHON)
+        monkeypatch.setattr(seatbelt, "_INVOKED_PYTHON", path)
+    elif asset == "resolved":
+        monkeypatch.setattr(seatbelt, "_PYTHON", path)
+    elif asset == "prefix":
+        monkeypatch.setattr(sys, "prefix", str(path))
+    elif asset == "runtime":
+        monkeypatch.setattr(seatbelt, "_runtime", lambda: (path,))
+        write_root = path / "child"
+        write_root.mkdir(parents=True)
+    else:
+        monkeypatch.setattr(seatbelt, "_PACKAGE", path)
+    request = sandbox.ExecRequest(("/usr/bin/false",), tree, sandbox.ExecPolicy(write_roots=(write_root,)),
+                                  "one", root / "records")
+    result = seatbelt.run(request)
+    assert result.status == "blocked" and "trusted launcher" in result.reason, result
+    assert not request.record_directory.exists()
+
+
 def test_unavailable_backend_never_runs_command(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     directory = root / "records"
@@ -150,15 +221,27 @@ def test_unavailable_backend_never_runs_command(tmp_path, monkeypatch):
 
 def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monkeypatch):
     markers = tmp_path / "allow", tmp_path / "deny"
-    starts = iter(("original", "reused"))
+    version = 1
     sent = []
-    monkeypatch.setattr(quarantine, "process_start", lambda pid: next(starts))
-    monkeypatch.setattr(seatbelt, "_marker_pair", lambda pid, paths: (0, 1))
-    monkeypatch.setattr(seatbelt.os, "kill", lambda *args: sent.append(args))
-    with pytest.raises(OSError, match="doubtful identity"):
-        seatbelt._signal(123, "original", 15, markers)
+    monkeypatch.setattr(quarantine, "_darwin_idversion", lambda pid: version)
+
+    def marker_pair(pid, paths):
+        nonlocal version
+        version = 2  # The process generation changes after the marker observation.
+        return 0, 1
+
+    def audit_signal(token, sig):
+        assert token[5] == 123 and token[7] == 1
+        if token[7] != version:
+            return errno.ESRCH
+        sent.append((token[5], sig))
+        return 0
+
+    monkeypatch.setattr(seatbelt, "_marker_pair", marker_pair)
+    monkeypatch.setattr(seatbelt, "_audit_signal", lambda: audit_signal)
+    seatbelt._signal(123, 15, markers)
     assert sent == []
-    scans = iter((None, {}, {}))
+    scans = iter((None, [], []))
 
     def scan(paths, deadline):
         result = next(scans)
@@ -167,12 +250,14 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
         return result
 
     monkeypatch.setattr(seatbelt, "_scan", scan)
-    assert seatbelt._cleanup(SimpleNamespace(poll=lambda: 0), markers, True) == "injected scan failure"
+    child = seatbelt._Child(SimpleNamespace(pid=123, returncode=0))
+    assert seatbelt._cleanup(child, markers) == "injected scan failure"
 
 
 def test_quarantine_states_and_scopes(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     state, tree = root / "records", root / "worktree"
+    tree.mkdir()
     record = quarantine.begin(state, tree, "one", _DIGEST)
     assert stat.S_IMODE(state.stat().st_mode) == 0o700
     assert stat.S_IMODE(record.path.stat().st_mode) == 0o600
@@ -196,6 +281,7 @@ def test_quarantine_states_and_scopes(tmp_path, monkeypatch):
 def test_quarantine_failures_are_durable_and_malformed_records_block_globally(tmp_path):
     root = tmp_path.resolve()
     state, tree = root / "records", root / "worktree"
+    tree.mkdir()
     record = quarantine.begin(state, tree, "one", _DIGEST)
     quarantine.finish(record, reason="scan failed")
     blocked, = quarantine.check(state, tree)
@@ -214,7 +300,9 @@ def test_quarantine_failures_are_durable_and_malformed_records_block_globally(tm
 def test_quarantine_atomic_replace_and_fsync(tmp_path, monkeypatch):
     root = tmp_path.resolve()
     state = root / "records"
-    record = quarantine.begin(state, root / "tree", "one", _DIGEST)
+    tree = root / "tree"
+    tree.mkdir()
+    record = quarantine.begin(state, tree, "one", _DIGEST)
     original = record.path.read_bytes()
     replace_file, fsync = os.replace, os.fsync
     steps = []
@@ -224,6 +312,8 @@ def test_quarantine_atomic_replace_and_fsync(tmp_path, monkeypatch):
         return fsync(fd)
 
     def fail_replace(source, target):
+        if json.loads(Path(source).read_bytes())["state"] == "quarantined":
+            return replace_file(source, target)
         assert record.path.read_bytes() == original
         assert json.loads(Path(source).read_bytes())["state"] == "clean"
         raise OSError("injected rename failure")
@@ -232,18 +322,113 @@ def test_quarantine_atomic_replace_and_fsync(tmp_path, monkeypatch):
     monkeypatch.setattr(quarantine.os, "fsync", record_fsync)
     with pytest.raises(OSError, match="injected"):
         quarantine.finish(record)
-    assert record.path.read_bytes() == original
+    assert json.loads(record.path.read_bytes())["state"] == "quarantined"
     assert sorted(path.name for path in state.iterdir()) == [".lock", "one.json"]
 
     def record_replace(source, target):
         steps.append("replace")
         return replace_file(source, target)
 
-    steps.clear()
     monkeypatch.setattr(quarantine.os, "replace", record_replace)
-    quarantine.finish(record)
+    blocked, = quarantine.check(state, tree)
+    quarantine.release(blocked, "reviewed after injected rename failure")
+    clean = quarantine.begin(state, tree, "two", _DIGEST)
+    steps.clear()
+    quarantine.finish(clean)
     assert steps == ["file fsync", "replace", "directory fsync"]
     assert quarantine.check(state, root / "tree") == []
+
+
+def test_quarantine_covers_scratch_roots_and_moved_tree(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    state, tree, first, second, other = (root / name for name in ("records", "tree", "a", "b", "other"))
+    for path in (tree, first, second, other):
+        path.mkdir()
+    record = quarantine.begin(state, tree, "one", _DIGEST, write_roots=(first, second))
+    with pytest.raises(ValueError, match="active"):
+        quarantine.begin(state, other, "two", _DIGEST, write_roots=(second,))
+    assert quarantine.check(state, other, write_roots=(second,)) == [record]
+    monkeypatch.setattr(quarantine, "process_start", lambda pid: None)
+    for path in (first, second):
+        crashed, = quarantine.check(state, path)
+        assert crashed.state == "quarantined"
+    moved = root / "moved"
+    tree.rename(moved)
+    assert quarantine.check(state, moved) == [crashed]
+    assert quarantine.check(state, moved / "child") == [crashed]
+
+
+def test_quarantine_recovers_from_directory_sync_failure_after_clean_rename(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    tree = root / "tree"
+    tree.mkdir()
+    state = root / "records"
+    record = quarantine.begin(state, tree, "one", _DIGEST)
+    sync_directory = quarantine._sync_directory
+
+    def fail_after_clean(path):
+        if json.loads(record.path.read_bytes())["state"] == "clean":
+            raise OSError("injected directory sync failure")
+        sync_directory(path)
+
+    monkeypatch.setattr(quarantine, "_sync_directory", fail_after_clean)
+    with pytest.raises(OSError, match="directory sync failure"):
+        quarantine.finish(record)
+    blocked, = quarantine.check(state, tree)
+    assert blocked.state == "quarantined"
+
+
+@pytest.mark.parametrize("error", [errno.ENOTSUP, errno.EINVAL, errno.ENOTTY, errno.EIO])
+def test_full_fsync_propagates_io_failure(monkeypatch, error):
+    syncs = []
+    monkeypatch.setattr(quarantine.sys, "platform", "darwin")
+    monkeypatch.setattr(fcntl, "F_FULLFSYNC", 51, raising=False)
+    monkeypatch.setattr(os, "fsync", syncs.append)
+
+    def full_sync(fd, operation):
+        assert syncs == [fd] and operation == fcntl.F_FULLFSYNC
+        raise OSError(error, os.strerror(error))
+
+    monkeypatch.setattr(fcntl, "fcntl", full_sync)
+    if error == errno.EIO:
+        with pytest.raises(OSError) as failure:
+            quarantine._sync(3)
+        assert failure.value.errno == error
+    else:
+        quarantine._sync(3)
+
+
+@pytest.mark.parametrize("when", ["admission", "finish"])
+def test_record_lock_timeout_is_bounded(tmp_path, monkeypatch, when):
+    root = tmp_path.resolve()
+    state, tree = root / "records", root / "tree"
+    state.mkdir(mode=0o700)
+    tree.mkdir()
+    request = sandbox.ExecRequest(("/usr/bin/false",), tree, sandbox.ExecPolicy(write_roots=(tree,)),
+                                  "one", state)
+    monkeypatch.setattr(seatbelt, "available", lambda: True)
+    monkeypatch.setattr(seatbelt, "_launch", lambda *args: pytest.fail("command must not run"))
+    monkeypatch.setattr(quarantine, "_LOCK_SECONDS", 0.05)
+    fd = os.open(state / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+
+    def stop_before_launch(roots):
+        assert when == "finish"
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise ValueError("injected write scan failure")
+
+    monkeypatch.setattr(seatbelt, "_scan_write_roots", stop_before_launch)
+    try:
+        if when == "admission":
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = seatbelt.run(request)
+        assert result.status == "blocked" and result.exit_code is None and "lock" in result.reason, result
+        if when == "admission":
+            assert not result.quarantined and not list(state.glob("*.json"))
+        else:
+            assert result.quarantined
+            assert json.loads((state / "one.json").read_bytes())["state"] == "running"
+    finally:
+        os.close(fd)
 
 
 def test_existing_harness_modules_do_not_import_sandbox_core():

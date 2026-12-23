@@ -9,6 +9,7 @@ import re
 import stat
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
@@ -16,10 +17,11 @@ from functools import cache
 from pathlib import Path
 from typing import Literal
 
-from .sandbox import EXECUTION_ID, overlaps, path_text
+from .sandbox import EXECUTION_ID, Cancellation, overlaps, path_text
 
 State = Literal["running", "clean", "quarantined", "released"]
 _MAX_RECORD = 32 * 1024
+_LOCK_SECONDS = 5
 _START_TIME = re.compile(r"(?:[0-9]+\.[0-9]{6}|[a-f0-9-]{36}:[0-9]+)")
 
 
@@ -35,9 +37,18 @@ class _ProcBSDInfo(ctypes.Structure):
 
 class _ProcShortBSDInfo(ctypes.Structure):
     _fields_ = (
-        ("process", ctypes.c_uint32 * 4), ("comm", ctypes.c_char * 16), ("flags", ctypes.c_uint32),
+        ("process", ctypes.c_uint32 * 3), ("status", ctypes.c_uint32),
+        ("comm", ctypes.c_char * 16), ("flags", ctypes.c_uint32),
         ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32), ("ruid", ctypes.c_uint32),
         ("credentials", ctypes.c_uint32 * 4),
+    )
+
+
+class _ProcUniqueIdentifierInfo(ctypes.Structure):
+    _fields_ = (
+        ("uuid", ctypes.c_ubyte * 16), ("uniqueid", ctypes.c_uint64), ("parent_uniqueid", ctypes.c_uint64),
+        ("idversion", ctypes.c_int32), ("original_parent_idversion", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint64 * 2),
     )
 
 
@@ -63,9 +74,14 @@ def _darwin_info(pid: int, flavor: int, info) -> bool:
 
 def _darwin_credentials(pid: int) -> tuple[int, int] | None:
     info = _ProcShortBSDInfo()
-    if _darwin_info(pid, 13, info):  # PROC_PIDT_SHORTBSDINFO, available across users
+    if _darwin_info(pid, 13, info) and info.status != 5:  # PROC_PIDT_SHORTBSDINFO, SZOMB
         return info.uid, info.ruid
     return None
+
+
+def _darwin_idversion(pid: int) -> int | None:
+    info = _ProcUniqueIdentifierInfo()
+    return info.idversion if _darwin_info(pid, 17, info) else None  # PROC_PIDUNIQIDENTIFIERINFO
 
 
 def _start(info: _ProcBSDInfo) -> str:
@@ -99,6 +115,11 @@ class Record:
     owner_start: str = ""
     policy_hash: str = ""
     reason: str = ""
+    scope: tuple[tuple[Path, int], ...] | None = None  # None when the full scope is unknown
+
+
+class AdmissionCancelled(Exception):
+    pass
 
 
 def _private(stat_result: os.stat_result, mode: int) -> bool:
@@ -112,7 +133,7 @@ def _directory(directory: Path) -> None:
 
 
 @contextmanager
-def _locked(directory: Path) -> Iterator[None]:
+def _locked(directory: Path, cancel: Cancellation | None = None) -> Iterator[None]:
     try:
         directory.mkdir(mode=0o700)
     except FileExistsError:
@@ -123,7 +144,18 @@ def _locked(directory: Path) -> Iterator[None]:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not _private(info, 0o600):
             raise ValueError("invalid execution record lock")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + _LOCK_SECONDS
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise AdmissionCancelled
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("execution record lock acquisition timed out")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(0.025, remaining))
         yield
     finally:
         os.close(fd)
@@ -133,6 +165,8 @@ def _write(record: Record) -> None:
     data = asdict(record)
     del data["path"]
     data["worktree"] = str(record.worktree) if record.worktree is not None else None
+    if record.scope is not None:
+        data["scope"] = [(str(path), inode) for path, inode in record.scope]
     raw = json.dumps(data, sort_keys=True).encode()
     if len(raw) > _MAX_RECORD:
         raise ValueError("execution record exceeds size limit")
@@ -155,8 +189,11 @@ def _sync(fd: int) -> None:
     if sys.platform == "darwin":
         # Darwin's fsync may leave data in the drive cache, which a power loss drops. Some
         # filesystems do not support the full flush; the plain one has succeeded by then.
-        with suppress(OSError):
+        try:
             fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOTSUP, errno.EINVAL, errno.ENOTTY}:
+                raise
 
 
 def _sync_directory(path: Path) -> None:
@@ -167,6 +204,15 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _record_path(path) -> Path:
+    if not isinstance(path, str):
+        raise ValueError("invalid scope path")
+    parsed = Path(path_text(path))
+    if not parsed.is_absolute() or ".." in parsed.parts or str(parsed) != path:
+        raise ValueError("invalid scope path")
+    return parsed
+
+
 def _read(path: Path) -> Record:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -175,24 +221,31 @@ def _read(path: Path) -> Record:
             if not stat.S_ISREG(info.st_mode) or not _private(info, 0o600) or info.st_size > _MAX_RECORD:
                 raise ValueError("unsafe record file")
             data = json.loads(file.read(_MAX_RECORD + 1))
+        if not isinstance(data, dict):
+            raise ValueError("invalid record fields")
+        scope_data = data.pop("scope", None)
         if set(data) != {"worktree", "state", "owner_pid", "owner_start", "policy_hash", "reason"}:
             raise ValueError("unexpected record fields")
         owner = data["owner_pid"]
         state = data["state"]
-        tree = data["worktree"]
+        tree = None if data["worktree"] is None else _record_path(data["worktree"])
         start, digest, reason = data["owner_start"], data["policy_hash"], data["reason"]
         if not (state in ("running", "clean", "quarantined", "released")
                 and isinstance(reason, str) and type(owner) is int and 0 <= owner < (1 << 31)
-                and isinstance(start, str) and isinstance(digest, str)
-                and (tree is None or isinstance(tree, str) and Path(tree).is_absolute() and "\0" not in tree)):
+                and isinstance(start, str) and isinstance(digest, str)):
             raise ValueError("invalid record fields")
-        if tree is not None and (".." in Path(tree).parts or path_text(tree) != str(Path(tree))):
-            raise ValueError("invalid worktree path")
         if state != "released" and (
             tree is None or not owner or not _START_TIME.fullmatch(start) or not re.fullmatch(r"[0-9a-f]{64}", digest)
         ):
             raise ValueError("missing execution identity")
-        return Record(path, None if tree is None else Path(tree), state, owner, start, digest, reason)
+        scope = None
+        if scope_data is not None:
+            if not isinstance(scope_data, list) or not scope_data:
+                raise ValueError("invalid record scope")
+            scope = tuple((_record_path(root), inode) for root, inode in scope_data)
+            if scope[0][0] != tree or any(type(inode) is not int or inode <= 0 for _, inode in scope):
+                raise ValueError("invalid record scope")
+        return Record(path, tree, state, owner, start, digest, reason, scope)
     except (OSError, ValueError, TypeError, RecursionError):
         # An unreadable record has unknown scope and blocks every tree in this directory.
         return Record(path, None, "quarantined", reason="unreadable or malformed execution record")
@@ -209,10 +262,9 @@ def _blocking(record: Record) -> Record:
     return record
 
 
-def check(directory: Path, worktree: Path) -> list[Record]:
+def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()) -> list[Record]:
     """Return overlapping active or quarantined executions, including records of unknown scope."""
     directory = Path(directory)
-    tree = Path(worktree).resolve()
     try:
         _directory(directory)
     except FileNotFoundError:
@@ -223,19 +275,32 @@ def check(directory: Path, worktree: Path) -> list[Record]:
         records = sorted(path for path in directory.iterdir() if path.suffix == ".json")
     except OSError:
         return [Record(directory, None, "quarantined", reason="execution record directory cannot be listed")]
+    roots = tuple(Path(path).resolve() for path in (worktree, *write_roots))
+    inodes = set()
+    for path in {parent for root in roots for parent in (root, *root.parents)}:
+        try:
+            info = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            inodes.add(info.st_ino)
     return [_blocking(record) for path in records if (record := _read(path)).state in ("running", "quarantined")
-            and (record.worktree is None or overlaps(record.worktree, tree))]
+            and (record.scope is None or any(inode in inodes or any(overlaps(root, recorded) for root in roots)
+                                             for recorded, inode in record.scope))]
 
 
-def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str) -> Record:
+def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, *,
+          write_roots: tuple[Path, ...] = (), cancel: Cancellation | None = None) -> Record:
     if not EXECUTION_ID.fullmatch(execution_id):
         raise ValueError("invalid execution id")
     worktree = worktree.resolve()
-    if overlaps(directory.resolve(), worktree):
-        raise ValueError("execution record directory overlaps the worktree")
-    with _locked(directory):
-        if check(directory, worktree):
-            raise ValueError("worktree has an active or quarantined execution record")
+    roots = tuple(dict.fromkeys((worktree, *(root.resolve() for root in write_roots))))
+    state_directory = directory.resolve()
+    if any(overlaps(state_directory, root) for root in roots):
+        raise ValueError("execution record directory overlaps the write scope")
+    with _locked(directory, cancel):
+        if check(directory, worktree, write_roots=roots[1:]):
+            raise ValueError("write scope has an active or quarantined execution record")
         path = directory / f"{execution_id}.json"
         if os.path.lexists(path):
             raise ValueError("execution id already has a record")
@@ -243,7 +308,8 @@ def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str) 
         start = process_start(pid)
         if start is None:
             raise OSError("cannot identify execution owner")
-        record = Record(path, worktree, "running", pid, start, policy_hash)
+        scope = tuple((root, root.stat().st_ino) for root in roots)
+        record = Record(path, worktree, "running", pid, start, policy_hash, scope=scope)
         # The record directory itself may have been created by this call.
         _sync_directory(directory.parent)
         _write(record)
@@ -254,7 +320,15 @@ def finish(record: Record, *, reason: str = "") -> None:
     with _locked(record.path.parent):
         if record.state != "running" or _read(record.path) != record:
             raise ValueError("execution record changed during the run")
-        _write(replace(record, state="quarantined" if reason else "clean", reason=reason))
+        if reason:
+            _write(replace(record, state="quarantined", reason=reason))
+        else:
+            try:
+                _write(replace(record, state="clean", reason=""))
+            except Exception:
+                with suppress(Exception):
+                    _write(replace(record, state="quarantined", reason="could not persist clean execution state"))
+                raise
 
 
 def release(record: Record, note: str) -> None:

@@ -390,22 +390,32 @@ Unix sockets are always denied: there is no setting that opens them. Programs th
 `nohup` among them. The environment passes through the launcher's
 argument vector, which other local users can list, so it must never hold a secret.
 
-The core writes a durable running record and scans each write root for links to files outside it before launching
-the harness interpreter with `-I -S`, an empty environment, two control pipes and a capture pipe. The launcher applies
-resource limits, clears the task's Mach bootstrap port and execs `sandbox-exec`. The fixed shell trampoline hands off
-to an isolated Python exec shim in the same PID. The shim acknowledges on a control pipe and waits. The host checks
-both file markers with `sandbox_check` before releasing it. The shim closes both descriptors and execs the requested
-argv with the exact environment. A Darwin process exec event confirms command startup. The optional `RLIMIT_NPROC`
-counts processes per user, across executions.
+The core records the run and scans each write root for hard links to entries outside it, including linked special
+files. The caller trusts read roots, which can contain hard links. Deny rules match by path, so another name for a
+denied file inside a read root stays readable. Write roots cannot overlap the invoked or resolved harness interpreter,
+its Python prefix or runtime, or the harness package. The launcher uses the interpreter resolved at import, with
+`-I -S`, an empty environment, two control pipes and a capture pipe. It applies resource limits, clears the task's
+Mach bootstrap port and execs `sandbox-exec`. The fixed shell trampoline hands off to a Python exec shim in the same
+PID. The host checks both markers with `sandbox_check` before releasing the shim. The negative marker depends on
+default deny. The shim closes its control descriptors and execs the requested argv with the exact environment. A
+Darwin exec event confirms startup. The profile denies `kern.proc` sysctls, including the process list. The optional
+`RLIMIT_NPROC` counts processes per user, across executions.
 
-Cleanup enumerates PIDs with libproc, checks the marker pair and rechecks each candidate's start time before sending
-SIGTERM or SIGKILL. It reaps the direct child and requires two empty scans within a deadline. The private Seatbelt API
-and build-dependent profile operations need real macOS probes. A process can fork during a scan, and a concurrent host
-writer can race the hard-link scan. Killing the harness with SIGKILL can leave descendants alive.
+Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It reads each descendant's
+process generation before checking the markers and signals through a libproc audit token bound to that generation.
+An exec or PID reuse can invalidate the token and prompt a rescan. Cleanup requires two empty scans within a deadline.
+A lost exit status blocks the result. Capture must reach EOF within two seconds after cleanup, or the result is blocked
+and marked truncated. The private Seatbelt APIs and profile operations need real macOS probes. A process can fork
+during a scan, a concurrent host writer can race the hard-link scan, and SIGKILL of the harness can leave descendants.
 
-Records are atomically replaced and synced. `running` becomes `clean` after verified cleanup or `quarantined` when
-cleanup is doubtful. A stale running owner or an unreadable record also blocks the worktree. An explicit release
-records a person's decision with a note. Slice 3 wires `check` into commit, merge, cleanup, resume and removal.
+Records store paths and directory inodes for the worktree and all write roots, including scratch outside the worktree.
+A check matches overlapping paths or an inode in the queried directory's ancestry, including after a rename. A copy
+to another volume or a query about a parent of the moved tree can escape the inode check. Records are atomically
+replaced and synced under a lock with a five-second acquisition deadline. `running` becomes `clean` after verified
+cleanup or `quarantined` when cleanup is doubtful. A failed clean write triggers a quarantine write. A lock timeout
+during finish leaves the running record in place. A stale owner blocks its scope. An unreadable or older active record
+with unknown scope blocks all queries. A person can release a quarantined record with a note. Slice 3 wires `check`
+into commit, merge, cleanup, resume and removal.
 
 **Open paths (what the hotfix did not close; B2 is closed by the change that follows it, the rest stays open).**
 

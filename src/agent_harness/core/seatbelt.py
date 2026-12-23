@@ -1,6 +1,7 @@
 """Darwin Seatbelt backend for explicitly requested, isolated executions."""
 
 import ctypes
+import errno
 import json
 import os
 import select
@@ -45,6 +46,12 @@ _SCAN_ENTRIES = 200_000
 _SCAN_SECONDS = 5
 _STARTUP_SECONDS = 5
 _CLEANUP_SECONDS = 3
+_OUTPUT_SECONDS = 2
+_INVOKED_PYTHON = Path(sys.executable)
+_PYTHON = _INVOKED_PYTHON.resolve()
+_PYTHON_ENTRY = _INVOKED_PYTHON.parent.resolve() / _INVOKED_PYTHON.name
+_PREFIX = Path(sys.prefix).resolve()
+_PACKAGE = Path(__file__).resolve().parents[1]
 _SELF_TEST_LOCK = threading.Lock()
 _SELF_TEST_FAILURE: str | None = None  # None: not run yet, "": passed
 
@@ -132,9 +139,9 @@ def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tupl
     metadata = sorted(ancestors | set(_METADATA))
     rules = [
         "(version 1)", "(deny default)", "(allow process-fork process-exec* sysctl-read)",
-        # Another process's arguments and environment are hidden only when both denials are present.
+        # Close both process-info and sysctl routes to outside process details.
         "(deny process-info*)", "(allow process-info* (target self))",
-        '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
+        '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
         "(allow signal (target same-sandbox))", "(deny mach*)",
     ]
     rules.extend(_rule("allow", "file-read* file-map-executable", "subpath", path) for path in _SYSTEM_EXEC)
@@ -144,9 +151,8 @@ def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tupl
     rules.append(_rule("allow", "file-read* file-write-data", "literal", "/dev/null"))
     rules.extend(_read_grant(path) for path in roots)
     rules.extend(_rule("allow", "file-write*", "subpath", path) for path in policy.write_roots)
-    allow, deny = markers
-    rules.extend((_rule("allow", "file-read-data", "literal", allow),
-                  _rule("deny", "file-read-data", "literal", deny)))
+    # The negative marker depends on default deny and detects a permissive profile.
+    rules.append(_rule("allow", "file-read-data", "literal", markers[0]))
     rules.extend(_rule("deny", "file-read* file-write* file-map-executable", "subpath", path)
                  for path in policy.deny_roots)
     return "\n".join(rules) + "\n"
@@ -171,6 +177,22 @@ def _marker_pair(pid: int, markers: tuple[Path, Path]) -> tuple[int, int]:
     )
 
 
+@cache
+def _audit_signal():
+    send = quarantine._libproc().proc_signal_with_audittoken
+    send.argtypes = (ctypes.POINTER(ctypes.c_uint32), ctypes.c_int)
+    send.restype = ctypes.c_int
+    return send
+
+
+def _signal_generation(pid: int, version: int, sig: int) -> None:
+    token = (ctypes.c_uint32 * 8)()
+    token[5], token[7] = pid, version
+    error = _audit_signal()(token, sig)
+    if error not in (0, errno.ESRCH):
+        raise OSError(error, f"cannot signal PID {pid}: {os.strerror(error)}")
+
+
 def available() -> bool:
     global _SELF_TEST_FAILURE
     if sys.platform != "darwin" or not os.access(SANDBOX_EXEC, os.X_OK):
@@ -179,6 +201,7 @@ def available() -> bool:
         check, _ = _sandbox_api()
         if check(os.getpid(), None, 0) != 0:
             return False
+        _audit_signal()
     except (OSError, AttributeError, ValueError):
         return False
     with _SELF_TEST_LOCK:
@@ -194,11 +217,11 @@ def _runtime() -> tuple[Path, ...]:
     prefix = Path(sys.base_prefix)
     libdir = Path(sysconfig.get_config_var("LIBDIR") or prefix / "lib")
     library = sysconfig.get_config_var("LDLIBRARY") or ""
-    paths = [Path(sys.executable), Path(sysconfig.get_path("stdlib")), prefix / "Python"]
+    paths = [Path(sysconfig.get_path("stdlib")), prefix / "Python"]
     if library:
         paths.append(libdir / library)
     # The interpreter, stdlib and its dylib are harness assets, including for a venv.
-    return tuple(dict.fromkeys(path.resolve(strict=True) for path in paths if path.exists()))
+    return tuple(dict.fromkeys((_PYTHON, *(path.resolve(strict=True) for path in paths if path.exists()))))
 
 
 def _scan_write_roots(roots: tuple[Path, ...]) -> None:
@@ -229,7 +252,7 @@ def _scan_write_roots(roots: tuple[Path, ...]) -> None:
                         visit(child_fd, child, device, links, depth + 1)
                     finally:
                         os.close(child_fd)
-                if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                elif not stat.S_ISLNK(info.st_mode) and info.st_nlink > 1:
                     count, expected, first = links.get(info.st_ino, (0, info.st_nlink, child))
                     if info.st_nlink != expected:
                         raise ValueError("link count changed during hard-link scan")
@@ -258,7 +281,9 @@ class _Output:
         self.bytes_seen = 0
         self.head_cap = (cap + 1) // 2
         self.tail_cap = cap // 2
-        self.error = False
+        self.eof = False
+        self._stop = threading.Event()
+        self._reader: threading.Thread | None = None
 
     def add(self, chunk: bytes) -> None:
         self.bytes_seen += len(chunk)
@@ -268,34 +293,55 @@ class _Output:
             self.tail.extend(chunk[head:])
             del self.tail[:max(0, len(self.tail) - self.tail_cap)]
 
-    def read(self, fd: int, stop: threading.Event) -> None:
+    def start(self, fd: int) -> None:
+        owned_fd = os.dup(fd)
+        try:
+            reader = threading.Thread(target=self._read, args=(owned_fd,), daemon=True)
+            reader.start()
+        except Exception:
+            os.close(owned_fd)
+            raise
+        self._reader = reader
+
+    def _read(self, fd: int) -> None:
         try:
             os.set_blocking(fd, False)
-            deadline = None
             with selectors.PollSelector() as selector:
                 selector.register(fd, selectors.EVENT_READ)
-                while True:
-                    if stop.is_set() and deadline is None:
-                        deadline = time.monotonic() + 0.1
-                    if deadline is not None and time.monotonic() >= deadline:
-                        return
-                    if not selector.select(0 if deadline is not None else 0.025):
-                        if deadline is not None:
-                            return
+                while not self._stop.is_set():
+                    if not selector.select(0.025):
                         continue
                     try:
                         chunk = os.read(fd, 65536)
                     except BlockingIOError:
                         continue
                     if not chunk:
+                        self.eof = True
                         return
                     self.add(chunk)
         except OSError:
-            self.error = True
+            pass
+        finally:
+            os.close(fd)
 
     def result(self) -> dict:
         output = bytes(self.head + self.tail)
         return {"output": output, "bytes_seen": self.bytes_seen, "truncated": self.bytes_seen > len(output)}
+
+    def finish(self, result: ExecResult) -> ExecResult:
+        complete = True
+        if self._reader is not None:
+            self._reader.join(timeout=_OUTPUT_SECONDS)
+            complete = self.eof
+            self._stop.set()
+            self._reader.join()  # The reader only uses nonblocking I/O and a short poll.
+        result = replace(result, **self.result())
+        if not complete:
+            reason = "sandbox output capture ended before EOF"
+            if result.reason:
+                reason = f"{reason} ({result.reason})"
+            result = replace(result, status="blocked", reason=reason, truncated=True)
+        return result
 
 
 def _all_pids() -> list[int]:
@@ -310,8 +356,8 @@ def _all_pids() -> list[int]:
     return [pid for pid in buffer[:size] if pid > 0]
 
 
-def _scan(markers: tuple[Path, Path], deadline: float) -> dict[int, str]:
-    found = {}
+def _scan(markers: tuple[Path, Path], deadline: float) -> list[int]:
+    found = []
     uid = os.getuid()
     for pid in _all_pids():
         if time.monotonic() >= deadline:
@@ -324,47 +370,89 @@ def _scan(markers: tuple[Path, Path], deadline: float) -> dict[int, str]:
             raise OSError("unexpected Seatbelt marker result")
         # A process that exits, or confines itself, between the two queries can look like this once.
         if pair == (0, 1) and _marker_pair(pid, markers) == pair:
-            if (start := quarantine.process_start(pid)) is not None:
-                found[pid] = start
+            found.append(pid)
     return found
 
 
-def _signal(pid: int, start: str, sig: int, markers: tuple[Path, Path]) -> None:
-    if quarantine.process_start(pid) is None:
+def _signal(pid: int, sig: int, markers: tuple[Path, Path]) -> None:
+    version = quarantine._darwin_idversion(pid)
+    if version is None:
         return
     pair = _marker_pair(pid, markers)
-    current = quarantine.process_start(pid)
-    if current is None:
-        return
-    if current != start or pair != (0, 1):
-        raise OSError(f"doubtful identity for PID {pid}")
-    with suppress(ProcessLookupError):
-        os.kill(pid, sig)
+    if pair == (0, 1):
+        _signal_generation(pid, version, sig)
+    elif pair not in {(0, 0), (1, 1)}:
+        raise OSError(f"unexpected Seatbelt marker result for PID {pid}")
 
 
-def _cleanup(process: subprocess.Popen, markers: tuple[Path, Path], released: bool) -> str:
-    start = time.monotonic()
-    deadline = start + _CLEANUP_SECONDS
+class _Child:
+    def __init__(self, process: subprocess.Popen):
+        self.process = process
+        self.status_lost = False
+
+    def reap(self) -> bool:
+        if self.status_lost or self.process.returncode is not None:
+            return True
+        try:
+            pid, status = os.waitpid(self.process.pid, os.WNOHANG)
+        except ChildProcessError:
+            self.status_lost = True
+            return True
+        if pid == 0:
+            return False
+        self.process.returncode = os.waitstatus_to_exitcode(status)
+        return True
+
+    def signal(self, sig: int) -> None:
+        pid = self.process.pid
+        if signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL:
+            # An unreaped direct child retains its PID, even if it exits before the signal.
+            with suppress(ProcessLookupError):
+                os.kill(pid, sig)
+        else:
+            # SIGCHLD may be ignored or handled by another reaper. Confirm child ownership
+            # after reading the generation in that case.
+            version = quarantine._darwin_idversion(pid)
+            if version is not None and not self.reap():
+                _signal_generation(pid, version, sig)
+
+
+def _cleanup(child: _Child, markers: tuple[Path, Path]) -> str:
+    deadline = time.monotonic() + _CLEANUP_SECONDS
     failure = ""
     try:
-        # Before release this unreaped child is still harness code. It cannot have forked a command.
-        if not released and process.poll() is None:
-            process.kill()
-    except OSError:
-        failure = "could not stop the trusted launcher"
+        if not child.reap():
+            grace = min(deadline, time.monotonic() + 0.2)
+            try:
+                child.signal(signal.SIGTERM)
+            except OSError as exc:
+                failure = str(exc)
+            while time.monotonic() < grace and not child.reap():
+                time.sleep(0.025)
+    except OSError as exc:
+        failure = str(exc)
+    start = time.monotonic()
     empty = 0
     while time.monotonic() < deadline:
         try:
+            exited = child.reap()
+            if not exited:
+                try:
+                    child.signal(signal.SIGKILL)
+                except OSError as exc:
+                    failure = str(exc)
             found = _scan(markers, deadline)
             if found:
                 empty = 0
                 sig = signal.SIGTERM if time.monotonic() - start < 0.2 else signal.SIGKILL
-                for pid, identity in found.items():
+                for pid in found:
+                    if pid == child.process.pid and not exited:
+                        continue  # The unreaped child is already being stopped separately.
                     try:
-                        _signal(pid, identity, sig, markers)
+                        _signal(pid, sig, markers)
                     except OSError as exc:
                         failure = str(exc)
-            elif process.poll() is not None:
+            elif exited:
                 empty += 1
                 if empty == 2:
                     return failure
@@ -373,7 +461,6 @@ def _cleanup(process: subprocess.Popen, markers: tuple[Path, Path], released: bo
         except OSError as exc:
             failure = str(exc)
             empty = 0
-        process.poll()
         time.sleep(0.025)
     return failure or "sandbox processes survived the cleanup deadline"
 
@@ -405,10 +492,10 @@ def _did_exec(queue) -> bool:
     return any(event.fflags & select.KQ_NOTE_EXEC for event in queue.control(None, 2, 0))
 
 
-def _wait(process: subprocess.Popen, queue, deadline: float, cancel: Cancellation | None) -> tuple[Status, bool]:
+def _wait(child: _Child, queue, deadline: float, cancel: Cancellation | None) -> tuple[Status, bool]:
     started = False
     while True:
-        exited = process.poll() is not None
+        exited = child.reap()
         started = _did_exec(queue) or started
         if exited:
             return ("completed" if started else "blocked"), started
@@ -421,7 +508,7 @@ def _wait(process: subprocess.Popen, queue, deadline: float, cancel: Cancellatio
 
 def _launch(request: ExecRequest, profile: str, ack: int, release: int) -> subprocess.Popen:
     limits = request.policy.rlimits
-    python = str(Path(sys.executable).resolve(strict=True))
+    python = str(_PYTHON)
     argv = [
         python, "-I", "-S", "-c", _LAUNCHER, "0", str(limits.open_files), str(limits.file_size),
         "-" if limits.processes is None else str(limits.processes),
@@ -439,11 +526,13 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
     result = ExecResult("blocked", backend="seatbelt", policy_hash=digest)
     runtime = _runtime()
     internal_roots = (*runtime, *(Path(path) for path in (*_SYSTEM_EXEC, *_SYSTEM_READ)))
+    protected = (_INVOKED_PYTHON, _PYTHON_ENTRY, _PYTHON, Path(sys.prefix), _PREFIX, _PACKAGE, *runtime)
     if any(overlaps(request.record_directory, path) for path in internal_roots) or any(
-        overlaps(write, path) for write in request.policy.write_roots for path in runtime
+        overlaps(write, path) for write in request.policy.write_roots for path in protected
     ):
-        return replace(result, reason="record directory or write root overlaps the trusted interpreter")
-    record = quarantine.begin(request.record_directory, request.worktree, request.execution_id, digest)
+        return replace(result, reason="record directory or write root overlaps trusted launcher files")
+    record = quarantine.begin(request.record_directory, request.worktree, request.execution_id, digest,
+                              write_roots=request.policy.write_roots, cancel=cancel)
     cleanup_reason = ""
     marker_dir = None
     try:
@@ -456,22 +545,21 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
             path.touch(mode=0o600, exist_ok=False)
         profile = render_profile(request.policy, markers, runtime)
         output = _Output(request.policy.output_cap)
-        stop = threading.Event()
         with ExitStack() as stack:
             ack_in, ack_out = _pipe(stack)
             release_in, release_out = _pipe(stack)
             queue = stack.enter_context(closing(select.kqueue()))
             released = started = False
-            reader = None
-            process = None
+            child = None
             cleanup_reason = "cleanup did not complete"
             try:
                 process = _launch(request, profile, ack_out.fileno(), release_in.fileno())
+                child = _Child(process)
+                stack.enter_context(process.stdout)
                 ack_out.close()
                 release_in.close()
-                stack.enter_context(process.stdout)
-                reader = threading.Thread(target=output.read, args=(process.stdout.fileno(), stop), daemon=True)
-                reader.start()
+                output.start(process.stdout.fileno())
+                process.stdout.close()
                 deadline = time.monotonic() + request.policy.timeout
                 startup_deadline = min(deadline, time.monotonic() + _STARTUP_SECONDS)
                 acknowledged = _await_ack(ack_in.fileno(), startup_deadline, cancel)
@@ -489,29 +577,29 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
                         release_out.write(b"R")
                         released = True
                         release_out.close()
-                        status, started = _wait(process, queue, deadline, cancel)
+                        status, started = _wait(child, queue, deadline, cancel)
                         reason = "could not verify command exec" if status == "blocked" else ""
                         result = replace(result, status=status, reason=reason)
             except Exception as exc:
-                if process is None:
+                if child is None:
                     cleanup_reason = ""
                 result = replace(result, reason=f"sandbox execution failed ({type(exc).__name__})")
             finally:
                 try:
                     release_out.close()
-                    if process is not None:
-                        cleanup_reason = _cleanup(process, markers, released)
+                    if child is not None:
+                        cleanup_reason = _cleanup(child, markers)
                     if released:
                         started = _did_exec(queue) or started
                 except Exception:
                     cleanup_reason = cleanup_reason or "could not complete sandbox cleanup"
                 finally:
-                    stop.set()
-                    if reader is not None and reader.ident is not None:
-                        reader.join(timeout=0.5)
-            result = replace(result, exit_code=process.returncode if started else None, **output.result())
-            if output.error or reader is not None and reader.is_alive():
-                result = replace(result, status="blocked", reason="sandbox output capture failed")
+                    if child is not None and child.status_lost:
+                        result = replace(result, status="blocked", exit_code=None,
+                                         reason="sandbox child exit status was lost")
+                    elif started:
+                        result = replace(result, exit_code=process.returncode)
+                    result = output.finish(result)
     except _Cancelled:
         result = replace(result, status="cancelled")
     except (OSError, ValueError) as exc:
@@ -519,14 +607,16 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
     finally:
         try:
             quarantine.finish(record, reason=cleanup_reason)
-        except (OSError, ValueError):
-            cleanup_reason = "could not persist the execution cleanup state"
+        except Exception as exc:
+            cleanup_reason = f"could not persist the execution cleanup state ({exc})"
         if marker_dir is not None and not cleanup_reason:
             with suppress(OSError):
                 for path in marker_dir.iterdir():
                     path.unlink()
                 marker_dir.rmdir()
     if cleanup_reason:
+        if result.reason:
+            cleanup_reason = f"{cleanup_reason} ({result.reason})"
         result = replace(result, status="blocked", reason=cleanup_reason, quarantined=True)
     return replace(result, duration=time.monotonic() - start)
 
@@ -538,10 +628,10 @@ def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResu
     try:
         request = validate_request(request)
         digest = policy_hash(request.policy)
-        blocking = quarantine.check(request.record_directory, request.worktree)
+        blocking = quarantine.check(request.record_directory, request.worktree, write_roots=request.policy.write_roots)
         if blocking:
             quarantined = any(record.state == "quarantined" for record in blocking)
-            reason = "worktree has an active or quarantined execution record"
+            reason = "write scope has an active or quarantined execution record"
         elif cancel is not None and cancel.is_set():
             return ExecResult("cancelled", backend="seatbelt", policy_hash=digest, duration=time.monotonic() - start)
         elif available():
@@ -550,6 +640,8 @@ def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResu
             reason = "Seatbelt is unavailable or its self-test failed"
             if _SELF_TEST_FAILURE:
                 reason += f" ({_SELF_TEST_FAILURE})"
+    except quarantine.AdmissionCancelled:
+        return ExecResult("cancelled", backend="seatbelt", policy_hash=digest, duration=time.monotonic() - start)
     except (OSError, ValueError, TypeError, OverflowError) as exc:
         reason = str(exc)
     return ExecResult("blocked", backend="seatbelt", policy_hash=digest, reason=reason, quarantined=quarantined,
@@ -581,6 +673,7 @@ assert inside.read_bytes() == b"written"
 denied(outside.read_bytes)
 denied(lambda: outside.write_bytes(b"unexpected"))
 denied(connect)
+print("sandbox self-test passed")
 """
 
 
@@ -599,14 +692,15 @@ def _self_test() -> str:
         host, port = listener.getsockname()
         with socket.create_connection((host, port), timeout=2), listener.accept()[0]:
             pass
-        python = str(Path(sys.executable).resolve(strict=True))
         request = validate_request(ExecRequest(
-            (python, "-I", "-S", "-c", _SELF_TEST, str(inside), str(outside), str(port)),
+            (str(_PYTHON), "-I", "-S", "-c", _SELF_TEST, str(inside), str(outside), str(port)),
             worktree, ExecPolicy(write_roots=(worktree,), timeout=5), uuid.uuid4().hex, root / "records",
         ))
         result = _execute(request, None, time.monotonic())
         if result.status != "completed" or result.exit_code != 0:
             return f"{result.status}, exit {result.exit_code}, {result.reason} {result.output[-500:]!r}"
+        if not result.output.endswith(b"sandbox self-test passed\n"):
+            return "the probe did not report success"
         if inside.read_bytes() != b"written" or outside.read_bytes() != b"outside":
             return "the probe's files do not match its report"
         return ""

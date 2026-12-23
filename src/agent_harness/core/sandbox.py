@@ -28,6 +28,8 @@ class RLimits:
 
 @dataclass(frozen=True)
 class ExecPolicy:
+    # The caller trusts read roots. Deny rules match by path, so another name of a denied file
+    # inside a read root remains readable.
     read_roots: tuple[Path, ...] = ()
     write_roots: tuple[Path, ...] = ()
     deny_roots: tuple[Path, ...] = ()
