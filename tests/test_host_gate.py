@@ -1118,7 +1118,15 @@ def test_printable_keeps_line_breaks_only_for_the_multiline_summary():
 def test_approval_summary_shows_the_command_without_escapes(gated):
     summary = hostexec.approval_summary(gated.settings, "run-1", "base", EVIL)
     assert "\x1b" not in summary and "\x07" not in summary and "\r" not in summary
-    assert summary.count("\n") == hostexec.approval_summary(gated.settings, "run-1", "base", "x").count("\n")
+    # the command is one line: one numbered row (the markers make it long, so it continues on ``+`` rows, never
+    # on a new numbered line), and nothing else in the summary moves
+    block = hostexec.command_block(EVIL, "    ")
+    assert [row.split("|")[0].strip() for row in block.split("\n") if "|" in row.split("+")[0]] == ["1"]
+    assert all(row.startswith("    ") for row in block.split("\n"))
+    plain = hostexec.approval_summary(gated.settings, "run-1", "base", "x")
+    expected = plain.replace(hostexec.command_block("x", "    "), block).replace(
+        "(1 line, 1 characters)", f"(1 line, {len(EVIL)} characters)")
+    assert summary == expected
 
 
 def test_approval_summary_of_a_padded_test_command_shows_the_real_lines_early(gated):
