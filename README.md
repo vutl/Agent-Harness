@@ -381,7 +381,8 @@ kept. So it only runs when you allow it:
   of it (that is only an "agent's note (untrusted)", one clipped line before the command), and covers exactly that
   call, once: the same call id with other arguments asks again, and an approved call that already started is never
   run a second time, even if the service failed and retried (it is reported to the model as interrupted). Runs of more
-  than two blank lines in a command are collapsed as `[N blank lines]`, and a footer with the line and character
+  than two blank lines in a command are collapsed as `⟦N blank lines⟧` (a command is shown as typed: only `⟨…⟩` and
+  `⟦…⟧` are added by `ah`, and a legend line says so), and a footer with the line and character
   counts, the first line and a hash prefix comes right before the question.
 
 **What the confirmation proves.** The terminal check (`ah approve` needs a tty and a typed `approve <id>`)

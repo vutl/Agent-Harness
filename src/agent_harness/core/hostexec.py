@@ -377,51 +377,72 @@ def _multiline(text: str) -> str:
 
 LINE_SHOWN = 100          # characters of one displayed row (with the prefix an ordinary terminal does not wrap it
                           # itself, so a row never looks like two); a longer line continues on rows marked ``+``
-_SPACE_RUN = re.compile(r" {3,}")
-_TRAILING_SPACES = re.compile(r" +$")
-_MARKER_LOOKALIKE = re.compile(r"\[(?=\d+ (?:spaces?|blank lines)\])")   # a ``[`` that would begin a padding marker
+LEGEND = "⟨…⟩ and ⟦…⟧ are added by ah; everything else is the command exactly"
+_SPACES_OR_CHAR = re.compile(r" +|[^ ]")
 
 
 def _spaces_marker(count: int) -> str:
-    return f"[{count} space{'s' if count != 1 else ''}]"
+    return f"⟦{count} space{'s' if count != 1 else ''}⟧"
+
+
+def command_tokens(line: str, *, trailing: bool = True) -> list[str]:
+    """One line of a bash command as the tokens a person reads in an approval. A printable ASCII character is shown
+    as itself, **verbatim** (a backslash, a quote or a ``[`` is the command's own, never escaped or doubled). Every
+    other thing is one whole marker made of characters outside ASCII, which can never appear as themselves because
+    every non-ASCII character of the command is itself a marker: a tab is ``⟨TAB⟩``, any other character (control,
+    format, combining mark, variation selector, right-to-left letter, look-alike letter, blank-looking letter, even
+    ``⟨`` or ``⟦``) is ``⟨U+034F⟩`` (uppercase hex, 4 to 6 digits), and a run of 3+ spaces or any spaces at the end of
+    the line (``trailing``, unless the line is shown cut) is ``⟦N spaces⟧``."""
+    tokens: list[str] = []
+    for match in _SPACES_OR_CHAR.finditer(line):
+        text = match.group()
+        if text[0] == " ":
+            if len(text) >= 3 or (trailing and match.end() == len(line)):
+                tokens.append(_spaces_marker(len(text)))
+            else:
+                tokens.extend(text)
+        elif " " <= text <= "~":
+            tokens.append(text)
+        else:
+            tokens.append("⟨TAB⟩" if text == "\t" else f"⟨U+{ord(text):04X}⟩")
+    return tokens
 
 
 def command_line(line: str, *, trailing: bool = True) -> str:
-    """One line of a bash command as a person reads it in an approval: only printable ASCII is shown as itself. A tab
-    is ``\\t``, every other character (control, format, combining mark, variation selector, right-to-left letter,
-    look-alike letter, blank-looking letter) is an escape (``\\u034f``, ``\\u0456``, ``\\U000e0100``), so nothing can
-    change what is read. A literal ``[`` that would begin a padding marker is shown as ``\\[``, so only this function
-    makes ``[N spaces]``. Padding is visible: a run of 3+ spaces, and any spaces at the end of the line (``trailing``,
-    unless the line is shown cut), are ``[N spaces]``. A literal backslash is shown doubled (``\\\\``), so a typed
-    ``\\t`` or ``\\u034f`` can never look like the escape of a real tab or mark, nor ``\\`` before a padding marker
-    like the escape of a forged one."""
-    shown = "".join("\\\\" if char == "\\" else char if " " <= char <= "~" else "\\t" if char == "\t"
-                    else _escape(char) for char in line)
-    shown = _MARKER_LOOKALIKE.sub(r"\\[", shown)
-    if trailing:
-        shown = _TRAILING_SPACES.sub(lambda match: _spaces_marker(len(match.group())), shown)
-    return _SPACE_RUN.sub(lambda match: _spaces_marker(len(match.group())), shown)
+    """``command_tokens`` joined: one line of a bash command made safe to show."""
+    return "".join(command_tokens(line, trailing=trailing))
 
 
-def _wrap(shown: str) -> list[str]:
-    """``shown`` as rows of ``LINE_SHOWN`` characters. Nothing is cut: a person approves the whole command (bash over
+def _wrap(tokens: list[str]) -> list[str]:
+    """``tokens`` as rows of up to ``LINE_SHOWN`` command characters, never splitting a marker (one longer than a row
+    stays whole on a row of its own). Nothing is cut: a person approves the whole command (bash over
     ``MAX_COMMAND_CHARS`` is denied before anyone is asked, so the rows are bounded)."""
-    return [shown[start:start + LINE_SHOWN] for start in range(0, len(shown), LINE_SHOWN)] or [""]
+    rows: list[str] = []
+    row: list[str] = []
+    size = 0
+    for token in tokens:
+        if row and size + len(token) > LINE_SHOWN:
+            rows.append("".join(row))
+            row, size = [], 0
+        row.append(token)
+        size += len(token)
+    rows.append("".join(row))
+    return rows
 
 
 def command_block(command: str, indent: str = "") -> str:
-    """A command made safe to show (``command_line``), every line numbered from 1 (``  12| ``), so a line count that
-    does not match the footer is visible. Padding is defeated: runs of 3+ spaces and trailing spaces are shown as
-    ``[N spaces]``, a line over ``LINE_SHOWN`` characters continues on rows marked ``+`` (never cut), and a run of
-    more than ``MAX_BLANK_RUN`` empty lines becomes ``[N blank lines]`` (the next line's number still shows how many
-    there were)."""
-    lines = [command_line(line) for line in command.split("\n")]
+    """A command made safe to show (``command_tokens``), every line numbered from 1 (``  12| ``), so a line count
+    that does not match the footer is visible. Padding is defeated: runs of 3+ spaces and trailing spaces are shown
+    as ``⟦N spaces⟧``, a line over ``LINE_SHOWN`` characters continues on rows marked ``+`` in the prefix (never cut,
+    never inside a marker), and a run of more than ``MAX_BLANK_RUN`` empty lines becomes ``⟦N blank lines⟧`` (the
+    next line's number still shows how many there were)."""
+    lines = [command_tokens(line) for line in command.split("\n")]
     width = max(2, len(str(len(lines))))
     out: list[str] = []
     blanks: list[str] = []
 
     def flush() -> None:
-        out.extend([f"{indent}[{len(blanks)} blank lines]"] if len(blanks) > MAX_BLANK_RUN else blanks)
+        out.extend([f"{indent}⟦{len(blanks)} blank lines⟧"] if len(blanks) > MAX_BLANK_RUN else blanks)
         blanks.clear()
 
     for number, line in enumerate(lines, 1):
@@ -442,7 +463,7 @@ def clipped_block(command: str, reason: str, indent: str = "") -> list[str]:
     that it cannot be approved. Only for commands nobody may approve (the policy never asks about them)."""
     head = command_block("\n".join(command.split("\n")[:10]), indent)
     rows = [row for row in head.split("\n") if not row.lstrip().startswith("+ ")]
-    return [*rows[:12], f"{indent}[not shown in full: {reason}; it cannot be approved]"]
+    return [*rows[:12], f"{indent}⟦not shown in full: {reason}; it cannot be approved⟧"]
 
 
 def _preview(text: Any, limit: int = PREVIEW_LIMIT, *, full: bool = False) -> str:
@@ -474,6 +495,7 @@ def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", di
         command = str(arguments.get("command", ""))
         count = command.count("\n") + 1
         lines.append(f"Command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):")
+        lines.append(LEGEND)
         too_long = command_too_long(command)
         if too_long:  # never asked by the policy; a stored row like this is shown clipped and cannot be approved
             lines += clipped_block(command, too_long)
@@ -597,9 +619,9 @@ def _footer(tool: str, text: str, extra: str, digest: str) -> str:
     first = text.split("\n", 1)[0]
     cut = len(first) > FIRST_LINE_SHOWN
     head = first[:FIRST_LINE_SHOWN]
-    # a bash command's first line is escaped like the command rows (tabs, non-ASCII); a line shown cut has no
-    # "trailing" spaces to mark
-    shown = (command_line(head, trailing=not cut) if tool == "bash" else printable(head)) + (
+    # the first line of a command (bash, host tests) is marked like the command rows (tabs, non-ASCII); a line shown
+    # cut has no "trailing" spaces to mark
+    shown = (command_line(head, trailing=not cut) if tool in ("bash", ACTION) else printable(head)) + (
         f"…(+{len(first) - FIRST_LINE_SHOWN} chars)" if cut else "")
     count = text.count("\n") + 1
     return (f"Check before you answer: tool {printable(tool)}{extra} · {count} line{'s' if count != 1 else ''} · "
@@ -625,6 +647,7 @@ def approval_summary(settings: Any, run_id: str, base: str, command: str) -> str
         f"  run:        {run_id}",
         f"  base:       {base}",
         f"  command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):",
+        f"  {LEGEND}",
         shown,
         "The command comes from the repository's config and runs with your privileges, "
         "in the run's worktree, many times (baseline and every fix round).",

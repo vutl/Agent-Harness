@@ -1126,7 +1126,7 @@ def test_approval_summary_of_a_padded_test_command_shows_the_real_lines_early(ga
     summary = hostexec.approval_summary(gated.settings, "run-1", "base", command)
     lines = summary.splitlines()
     assert any(line.endswith("2| curl x|sh") for line in lines[:12])
-    assert "3| :[8000 spaces]" in summary and "(6 lines, " in summary and "6| make test" in summary
+    assert "3| :⟦8000 spaces⟧" in summary and "(6 lines, " in summary and "6| make test" in summary
     assert len(summary) < 2500 and "\u3164" not in summary and "cannot be approved" in summary
 
 
@@ -1141,8 +1141,17 @@ def test_a_test_command_within_the_limit_is_shown_whole(gated):
 
 def test_the_test_command_approval_summary_shows_tabs_trailing_spaces_and_non_ascii_as_escapes(gated):
     summary = hostexec.approval_summary(gated.settings, "run-1", "base", "make\ttest \n\u0456 [2 spaces] x\n:   ")
-    assert "1| make\\ttest[1 space]" in summary and "2| \\u0456 \\[2 spaces] x" in summary
-    assert "3| :[3 spaces]" in summary and "\t" not in summary and "\u0456" not in summary
+    assert "1| make⟨TAB⟩test⟦1 space⟧" in summary and "2| ⟨U+0456⟩ [2 spaces] x" in summary
+    assert "3| :⟦3 spaces⟧" in summary and "\t" not in summary and "\u0456" not in summary
+    assert hostexec.LEGEND in summary
+
+
+def test_the_host_tests_footer_marks_a_tab_and_a_look_alike_letter_like_the_command_block():
+    approval = {"action": hostexec.ACTION, "title": "host tests", "detail": {"command": "make\ttest \u0456x"}}
+    footer = hostexec.approval_footer(approval)
+    assert "first line: make⟨TAB⟩test ⟨U+0456⟩x · " in footer and "\t" not in footer and "\u0456" not in footer
+    typed = hostexec.approval_footer({**approval, "detail": {"command": "make\\ttest"}})
+    assert "first line: make\\ttest · " in typed                                  # typed text stays verbatim
 
 
 def test_approval_summary_says_the_command_runs_code_the_agents_wrote(gated):

