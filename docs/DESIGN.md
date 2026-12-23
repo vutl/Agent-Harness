@@ -431,7 +431,12 @@ the system is the one the Codex CLI applies to its own commands; the harness has
   with `O_NOFOLLOW` relative to the directory above, a file or link goes with `unlink(dir_fd=)`, and a directory is
   first renamed to `.git.ah-removed-<random>` and then removed with `shutil.rmtree(dir_fd=)`, so a process of the
   worker that swaps a directory for a symlink meanwhile cannot send the removal to another repository's `.git`
-  (where `rmtree` cannot avoid symlink attacks nothing is removed and the run stays blocked). Then end
+  (where `rmtree` cannot avoid symlink attacks nothing is removed and the run stays blocked). A gitlink path is
+  data from git, not a safe path (`git mktree` accepts a tree entry named `..`): one that is absolute or has an empty,
+  `.`, `..` or `.git` (any case) component, a backslash or a NUL (`gitops._unsafe_gitlink_path`) always counts as
+  populated, is never looked up or removed, and goes to no git command, so the run is blocked and the message says
+  the `.git` could not be removed; if the quarantined `.git.ah-removed-<random>` cannot be deleted, the message names
+  it for deletion by hand. Then end
   the run `blocked` (`gitops.NestedRepositoryError`, `blocked_by: nested_repository`) before any later role, test or
   `gh` call; `gitops.git_environment` (so `gh`) and `tool_bash` refuse to start anything in such a worktree. `.gitmodules`
   is a protected path (`shell_policy.PROTECTED_WRITE` and the default `[safety] protect`): never staged by the

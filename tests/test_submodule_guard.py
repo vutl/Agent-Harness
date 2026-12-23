@@ -886,6 +886,132 @@ def test_gitlink_paths_of_a_repository_without_a_commit_lists_the_index(tmp_path
     assert gitops.gitlink_paths(repository) == {"sub"}
 
 
+def _snapshot(root: Path) -> list[tuple[str, bool]]:
+    """Every path below ``root`` (links not followed) and whether it is a directory (what "touches nothing" means)."""
+    return sorted((str(entry.relative_to(root)), entry.is_dir() and not entry.is_symlink())
+                  for entry in root.rglob("*"))
+
+
+def _dotdot_gitlink_repo(tmp_path: Path) -> tuple[Path, Path]:
+    """A repository ``outer/wt`` whose HEAD tree has a gitlink named ``..`` (``git mktree`` accepts it), and a
+    sentinel git directory ``outer/.git`` outside the work tree: the place ``cwd / ".." / ".git"`` is."""
+    outer = tmp_path / "outer"
+    work = outer / "wt"
+    work.mkdir(parents=True)
+    run(["git", "init", "-q", "-b", "main"], work)
+    outside = outer / ".git"
+    (outside / "objects").mkdir(parents=True)
+    (outside / "config").write_text("[core]\n")
+    tree = subprocess.run(["git", "mktree", "--missing"], cwd=work, check=True, capture_output=True, text=True,
+                          input=f"160000 commit {'1' * 40}\t..\n").stdout.strip()
+    commit = run(["git", "commit-tree", tree, "-m", "dotdot"], work)
+    run(["git", "update-ref", "refs/heads/main", commit], work)
+    return work, outside
+
+
+def test_a_gitlink_named_dot_dot_is_reported_blocks_the_run_and_leaves_the_outside_git(tmp_path):
+    work, outside = _dotdot_gitlink_repo(tmp_path)
+    assert gitops.gitlink_paths(work) == {".."}  # git lists it: validating is the callers' job
+    assert gitops.populated_gitlinks(work) == [".."]  # fails closed, although it was never looked up
+    with pytest.raises(gitops.NestedRepositoryError, match="could NOT be removed"):
+        gitops.block_populated_gitlinks(work)
+    assert (outside / "config").read_text() == "[core]\n" and (outside / "objects").is_dir()
+
+
+def test_stage_safely_blocks_on_an_unsafe_gitlink_and_gives_git_no_such_path(settings, tmp_path, monkeypatch):
+    work, outside = _dotdot_gitlink_repo(tmp_path)
+    (work / "new.txt").write_text("new\n")
+    seen: list[tuple[str, ...]] = []
+    real = gitops.git_process
+
+    def spy(*args, **kwargs):
+        seen.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gitops, "git_process", spy)
+    with pytest.raises(gitops.NestedRepositoryError):
+        gitops.stage_safely(settings, work)
+    assert not any(".." in call for call in seen)  # no git command was given the path
+    assert not any(call[0] in ("add", "rm") for call in seen)  # nothing was staged
+    assert (outside / "config").exists()
+
+
+def test_nested_never_uses_an_unsafe_gitlink_path_on_the_file_system(tmp_path, monkeypatch):
+    (tmp_path / "wt").mkdir()
+    looked_at: list[str] = []
+    real = os.path.lexists
+    monkeypatch.setattr(os.path, "lexists", lambda path: looked_at.append(str(path)) or real(path))
+    assert gitops._nested(tmp_path / "wt", "plain.txt", "??", {"..", "../x", "/abs", ".GIT"}) is False
+    assert looked_at  # the path of the change itself is looked at
+    assert not any(".." in path.split(os.sep) or path.startswith("/abs") or ".GIT" in path for path in looked_at)
+
+
+@pytest.mark.parametrize("path, unsafe", [
+    ("sub", False), ("a/b/c", False), ("a.b/.gitmodules", False), ("..", True), ("../x", True), ("a/../b", True),
+    ("a/..", True), (".", True), ("./a", True), ("a/.", True), ("/abs", True), ("a//b", True), ("a/", True),
+    ("", True), ("a\\b", True), ("a\0b", True), (".git", True), (".GIT", True), ("a/.Git/b", True),
+    ("sub/.git", True)])
+def test_unsafe_gitlink_path(path, unsafe):
+    assert gitops._unsafe_gitlink_path(path) is unsafe
+
+
+@pytest.mark.parametrize("link", ["../x", "a/../../x", "/abs", "a//b", "./a", ".GIT"])
+def test_remove_planted_git_refuses_an_unsafe_path_and_touches_nothing(tmp_path, link):
+    root = tmp_path / "wt"
+    for directory in ("a/b/.git", "a/.git", ".GIT/.git", "sub/.git"):
+        (root / directory).mkdir(parents=True)
+    (root / "a" / "b" / ".git" / "config").write_text("[core]\n")
+    outside = _outside_repo(tmp_path)
+    (tmp_path / "x").mkdir()
+    (tmp_path / "x" / ".git").mkdir()
+    before = (_snapshot(root), _snapshot(tmp_path))
+    assert gitops.remove_planted_git(root, link) is False
+    assert gitops.remove_planted_git(root, str(outside)) is False  # an absolute path to a real repository
+    assert (_snapshot(root), _snapshot(tmp_path)) == before
+    assert _untouched(outside)
+
+
+def test_gitlink_paths_with_an_unborn_branch_other_than_main_still_lists_the_index(tmp_path):
+    repository = tmp_path / "unborn"
+    repository.mkdir()
+    run(["git", "init", "-q"], repository)
+    run(["git", "symbolic-ref", "HEAD", "refs/heads/some/other-branch"], repository)
+    run(["git", "update-index", "--add", "--cacheinfo", f"160000,{'2' * 40},sub"], repository)
+    assert gitops.gitlink_paths(repository) == {"sub"}
+
+
+@pytest.mark.parametrize("head", ["3" * 40 + "\n", "not a ref\n"])
+def test_gitlink_paths_with_a_corrupt_head_raises_instead_of_listing_the_index(tmp_path, head):
+    repository = tmp_path / "corrupt"
+    repository.mkdir()
+    run(["git", "init", "-q"], repository)
+    run(["git", "update-index", "--add", "--cacheinfo", f"160000,{'2' * 40},sub"], repository)
+    (repository / ".git" / "HEAD").write_text(head)
+    with pytest.raises(gitops.GitError):
+        gitops.gitlink_paths(repository)
+
+
+def test_a_planted_git_that_cannot_be_deleted_is_reported_by_its_quarantine_name(route_b, monkeypatch):
+    dotgit = route_b.path / "sub" / ".git"
+    dotgit.unlink()
+    dotgit.mkdir()
+    (dotgit / "config").write_text("[core]\n")
+
+    def busy(*args, **kwargs):
+        raise OSError("busy")
+
+    busy.avoids_symlink_attacks = True  # type: ignore[attr-defined]
+    monkeypatch.setattr(shutil, "rmtree", busy)
+    with pytest.raises(gitops.NestedRepositoryError) as caught:
+        gitops.block_populated_gitlinks(route_b.path)
+    monkeypatch.undo()
+    left = _leftovers(route_b.path / "sub")
+    assert len(left) == 1 and not os.path.lexists(dotgit)
+    message = str(caught.value)
+    assert f"sub/{left[0]}" in message and "moved to" in message and "by hand" in message
+    assert "could NOT be removed" not in message
+
+
 def test_the_environment_for_gh_is_refused_in_a_worktree_with_a_populated_gitlink(repo, route_b):
     write_gitmodules(route_b.path)
     for cwd in (route_b.path, route_b.path / "sub"):

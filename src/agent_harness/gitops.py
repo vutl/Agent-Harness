@@ -658,13 +658,25 @@ def changed_paths(cwd: Path, *, untracked: bool = True) -> list[tuple[str, str]]
     return result
 
 
-def gitlink_paths(cwd: Path) -> set[str]:
-    """Paths that are a gitlink (mode 160000) in the index or in HEAD. Both listings only read git's own data.
+def _unborn_head(cwd: Path) -> bool:
+    """True when HEAD names a branch that has no commit yet. A HEAD that is broken in any other way (a detached
+    hash with no object, garbage) is not unborn: the caller then goes on to ``ls-tree`` and gets a ``GitError``."""
+    if git_process("rev-parse", "--verify", "-q", "HEAD", cwd=cwd).returncode == 0:
+        return False
+    return git_process("symbolic-ref", "-q", "HEAD", cwd=cwd).returncode == 0
 
-    With no commit yet (an unborn HEAD) only the index is listed; any other failure of ``ls-tree`` raises."""
+
+def gitlink_paths(cwd: Path) -> set[str]:
+    """Paths that are a gitlink (mode 160000) in the index or in HEAD, exactly as git lists them.
+
+    It can only list git's own data and says nothing about the paths: a tree entry may be named ``..`` (``git mktree``
+    accepts it), so a caller validates every path (``_unsafe_gitlink_path``) before it uses one on the file system or
+    gives one to git. With no commit yet (HEAD names a branch that has no commit) only the index is listed; any
+    other failure (a HEAD that cannot be resolved and is not an unborn branch, a failing ``ls-tree``) raises
+    ``GitError``."""
     found: set[str] = set()
     listings = [git("ls-files", "-s", "-z", cwd=cwd)]
-    if git_process("rev-parse", "--verify", "-q", "HEAD", cwd=cwd).returncode == 0:
+    if not _unborn_head(cwd):
         listings.append(git("ls-tree", "-r", "-z", "HEAD", cwd=cwd))
     for listing in listings:
         for entry in listing.split("\0"):
@@ -674,12 +686,23 @@ def gitlink_paths(cwd: Path) -> set[str]:
     return found
 
 
+def _unsafe_gitlink_path(path: str) -> bool:
+    """True for a gitlink path that could leave the work tree or name git's own directory: an absolute path, an empty
+    component, a ``.`` or ``..`` component, a backslash, a NUL, or a component that is ``.git`` in any case."""
+    if not path or path.startswith("/") or "\\" in path or "\0" in path:
+        return True
+    return any(part in ("", ".", "..") or part.lower() == ".git" for part in path.split("/"))
+
+
 def populated_gitlinks(cwd: Path) -> list[str]:
     """Gitlink paths (index or HEAD) whose work-tree directory has a ``.git`` (a file, a directory or a symlink).
 
     In that state git starts a child ``git status`` inside the directory. ``git worktree add`` never populates a
-    submodule, so in a harness worktree it is something a worker did. ``cwd`` is the root of the work tree."""
-    return sorted(link for link in gitlink_paths(cwd) if os.path.lexists(cwd / link / ".git"))
+    submodule, so in a harness worktree it is something a worker did. ``cwd`` is the root of the work tree.
+    A path that is unsafe (``_unsafe_gitlink_path``) is always reported and the file system is not touched for it:
+    it fails closed, the run is blocked."""
+    return sorted(link for link in gitlink_paths(cwd)
+                  if _unsafe_gitlink_path(link) or os.path.lexists(cwd / link / ".git"))
 
 
 def _populated_message(paths: list[str], outcome: str) -> str:
@@ -697,7 +720,19 @@ def remove_planted_git(cwd: Path, link: str) -> bool:
     target is not touched); a ``.git`` directory is first renamed to ``.git.ah-removed-<random>``, so it cannot be
     entered by its old name, and then removed with ``shutil.rmtree(..., dir_fd=...)``. Where ``rmtree`` cannot avoid
     symlink attacks nothing is removed and the result is False. True only when ``.git`` no longer exists in the
-    opened directory; any other ``OSError`` gives False."""
+    opened directory; any other ``OSError`` gives False. An unsafe ``link`` (``_unsafe_gitlink_path``: ``..``, an
+    absolute path, ...) gives False at once and touches nothing.
+
+    ``_remove_planted_git`` is the same with a second result, for the message of a run that stays blocked."""
+    return _remove_planted_git(cwd, link)[0]
+
+
+def _remove_planted_git(cwd: Path, link: str) -> tuple[bool, str | None]:
+    """``(removed, moved_to)``. ``moved_to`` is the work-tree path of the ``.git.ah-removed-<random>`` directory that
+    ``.git`` was renamed to and that could not be deleted afterwards (it stays there: delete it by hand), else None."""
+    if _unsafe_gitlink_path(link):
+        return False, None
+    moved_to: str | None = None
     fds: list[int] = []
     try:
         fd = os.open(cwd, os.O_RDONLY | os.O_DIRECTORY)
@@ -706,37 +741,39 @@ def remove_planted_git(cwd: Path, link: str) -> bool:
             try:
                 child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             except FileNotFoundError:
-                return True
+                return True, None
             except OSError as error:
                 if error.errno not in (errno.ELOOP, errno.ENOTDIR):
                     raise
                 if stat.S_ISLNK(os.lstat(part, dir_fd=fd).st_mode):
                     os.unlink(part, dir_fd=fd)
-                return True  # a link was unlinked; otherwise a plain file: no ``.git`` can be below it
+                return True, None  # a link was unlinked; otherwise a plain file: no ``.git`` can be below it
             fds.append(child)
             fd = child
         try:
             mode = os.lstat(".git", dir_fd=fd).st_mode
         except FileNotFoundError:
-            return True
+            return True, None
         if stat.S_ISDIR(mode):
             if not shutil.rmtree.avoids_symlink_attacks:
-                return False
+                return False, None
             quarantine = f".git.ah-removed-{secrets.token_hex(8)}"
             os.rename(".git", quarantine, src_dir_fd=fd, dst_dir_fd=fd)
+            moved_to = f"{link}/{quarantine}"
             if stat.S_ISDIR(os.lstat(quarantine, dir_fd=fd).st_mode):
                 shutil.rmtree(quarantine, dir_fd=fd)
             else:  # swapped for a link or file between the check and the rename: it is moved aside, unlink it
                 os.unlink(quarantine, dir_fd=fd)
+            moved_to = None
         else:
             os.unlink(".git", dir_fd=fd)
         try:
             os.lstat(".git", dir_fd=fd)
         except FileNotFoundError:
-            return True
-        return False
+            return True, None
+        return False, moved_to
     except OSError:
-        return False
+        return False, moved_to
     finally:
         for opened in fds:
             try:
@@ -753,11 +790,25 @@ def block_populated_gitlinks(cwd: Path) -> None:
     populated = populated_gitlinks(cwd)
     if not populated:
         return
-    stuck = [link for link in populated if not remove_planted_git(cwd, link)]
+    stuck: list[str] = []
+    moved: list[str] = []
+    for link in populated:
+        removed, moved_to = _remove_planted_git(cwd, link)
+        if moved_to:
+            moved.append(moved_to)
+        elif not removed:
+            stuck.append(link)
     dropped = drop_staged_gitlinks(cwd)
     outcome = "its .git was removed from the work tree"
-    if stuck:
-        outcome = f"its .git could NOT be removed from {', '.join(stuck[:10])}; remove it before using git there"
+    if stuck or moved:
+        parts = []
+        if stuck:
+            parts.append(f"its .git could NOT be removed from {', '.join(stuck[:10])}; "
+                         "remove it before using git there")
+        if moved:
+            parts.append(f"the planted .git was moved to {', '.join(moved[:10])} and could not be deleted; "
+                         "delete that directory by hand")
+        outcome = "; ".join(parts)
     if dropped:
         outcome += f"; a gitlink was removed from the index ({', '.join(dropped[:10])})"
     raise NestedRepositoryError(_populated_message(populated, outcome + "; nothing is committed from this worktree"))
@@ -766,8 +817,11 @@ def block_populated_gitlinks(cwd: Path) -> None:
 def _nested(cwd: Path, path: str, status: str, gitlinks: set[str]) -> bool:
     """True when ``path`` (as ``changed_paths`` lists it) is, is inside, or has above it a nested repository or a
     gitlink. Such a path is never given to ``git add`` / ``git rm``: with a populated ``.git`` git would run a child
-    ``git status`` inside it."""
+    ``git status`` inside it. A gitlink path that is unsafe (``_unsafe_gitlink_path``) is never used to look at the
+    file system or given to git: it is only a name to compare with, and ``stage_safely`` has already blocked the run
+    for it."""
     clean = path.strip("/")
+    gitlinks = {link for link in gitlinks if not _unsafe_gitlink_path(link)}
     if not clean or clean in gitlinks or any(clean.startswith(link + "/") for link in gitlinks):
         return True
     full = cwd / clean
@@ -836,8 +890,8 @@ def drop_staged_gitlinks(cwd: Path) -> list[str]:
     touched. The caller ends the run ``blocked`` (``NestedRepositoryError``): a worker is not asked to fix this."""
     dropped = []
     for _old_mode, new_mode, _sha, status, path in _staged_entries(cwd):
-        if new_mode != GITLINK_MODE:
-            continue
+        if new_mode != GITLINK_MODE or _unsafe_gitlink_path(path):
+            continue  # an unsafe path goes to no git command; ``populated_gitlinks`` already blocks the run for it
         if status == "A":
             git("update-index", "--force-remove", "--", path, cwd=cwd)
         else:
