@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, closing, suppress
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
@@ -458,7 +458,7 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
         with ExitStack() as stack:
             ack_in, ack_out = _pipe(stack)
             release_in, release_out = _pipe(stack)
-            queue = stack.enter_context(select.kqueue())
+            queue = stack.enter_context(closing(select.kqueue()))
             released = started = False
             reader = None
             process = None

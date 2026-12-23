@@ -49,7 +49,7 @@ jobs:
                             f"Skipped {self.skipped}.")
                       session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
-          raise SystemExit(pytest.main(["-q", "-rf", "-m", "seatbelt", "tests/test_seatbelt.py"], plugins=[RequireProbes()]))
+          raise SystemExit(pytest.main(["-vv", "-rf", "-m", "seatbelt", "tests/test_seatbelt.py"], plugins=[RequireProbes()]))
           PY
       - name: Unit tests
         if: ${{ !cancelled() }}
