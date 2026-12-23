@@ -746,6 +746,146 @@ def test_a_symlink_in_place_of_the_gitlink_directory_is_removed_as_a_link(route_
     assert gitops.populated_gitlinks(route_b.path) == []
 
 
+def _outside_repo(tmp_path: Path) -> Path:
+    """A directory outside every worktree that looks like somebody's repository: it must survive every removal."""
+    outside = tmp_path / "outside"
+    (outside / ".git" / "objects").mkdir(parents=True)
+    (outside / ".git" / "config").write_text("[core]\n")
+    return outside
+
+
+def _untouched(outside: Path) -> bool:
+    return (outside / ".git" / "config").read_text() == "[core]\n" and (outside / ".git" / "objects").is_dir()
+
+
+def _leftovers(directory: Path) -> list[str]:
+    return sorted(entry.name for entry in directory.iterdir() if entry.name.startswith(".git.ah-removed-"))
+
+
+def test_remove_planted_git_removes_a_directory_and_leaves_no_quarantine(tmp_path):
+    root = tmp_path / "wt"
+    (root / "sub" / ".git" / "refs" / "heads").mkdir(parents=True)
+    (root / "sub" / ".git" / "config").write_text("[core]\n")
+    (root / "sub" / "keep.txt").write_text("k\n")
+    assert gitops.remove_planted_git(root, "sub") is True
+    assert not os.path.lexists(root / "sub" / ".git")
+    assert _leftovers(root / "sub") == []
+    assert (root / "sub" / "keep.txt").read_text() == "k\n"  # only the .git goes
+
+
+def test_remove_planted_git_removes_a_file(tmp_path):
+    root = tmp_path / "wt"
+    (root / "sub").mkdir(parents=True)
+    (root / "sub" / ".git").write_text("gitdir: /nowhere\n")
+    assert gitops.remove_planted_git(root, "sub") is True
+    assert not os.path.lexists(root / "sub" / ".git")
+
+
+def test_remove_planted_git_unlinks_a_symlinked_dotgit_and_keeps_its_target(tmp_path):
+    root = tmp_path / "wt"
+    (root / "sub").mkdir(parents=True)
+    outside = _outside_repo(tmp_path)
+    (root / "sub" / ".git").symlink_to(outside / ".git")
+    assert gitops.remove_planted_git(root, "sub") is True
+    assert not os.path.lexists(root / "sub" / ".git")
+    assert _untouched(outside)
+
+
+def test_remove_planted_git_unlinks_a_symlinked_gitlink_directory_and_keeps_its_target(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+    outside = _outside_repo(tmp_path)
+    (root / "sub").symlink_to(outside)
+    assert gitops.remove_planted_git(root, "sub") is True
+    assert not os.path.lexists(root / "sub")
+    assert _untouched(outside)
+
+
+def test_remove_planted_git_unlinks_a_symlinked_parent_of_a_nested_gitlink(tmp_path):
+    root = tmp_path / "wt"
+    root.mkdir()
+    outside = tmp_path / "outside-parent"
+    (outside / "sub" / ".git" / "objects").mkdir(parents=True)
+    (outside / "sub" / ".git" / "config").write_text("[core]\n")
+    (root / "a").symlink_to(outside)
+    assert gitops.remove_planted_git(root, "a/sub") is True
+    assert not os.path.lexists(root / "a")
+    assert (outside / "sub" / ".git" / "config").read_text() == "[core]\n"
+    assert (outside / "sub" / ".git" / "objects").is_dir()
+
+
+def test_remove_planted_git_finds_nothing_to_remove(tmp_path):
+    root = tmp_path / "wt"
+    (root / "sub").mkdir(parents=True)
+    assert gitops.remove_planted_git(root, "sub") is True  # no .git
+    assert gitops.remove_planted_git(root, "missing/deeper") is True  # no such directory
+
+
+def test_remove_planted_git_swapped_gitlink_directory_never_reaches_the_outside_git(tmp_path, monkeypatch):
+    """A process in the worktree swaps the gitlink directory for a symlink right before the removal."""
+    root = tmp_path / "wt"
+    (root / "sub" / ".git").mkdir(parents=True)
+    (root / "sub" / ".git" / "config").write_text("[core]\n")
+    outside = _outside_repo(tmp_path)
+    real_rename = os.rename
+    swapped = []
+
+    def swap_then_rename(src, dst, *args, **kwargs):
+        if not swapped:
+            swapped.append(True)
+            real_rename(root / "sub", root / "moved")
+            (root / "sub").symlink_to(outside)
+        return real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", swap_then_rename)
+    result = gitops.remove_planted_git(root, "sub")
+    monkeypatch.undo()
+    assert swapped
+    assert _untouched(outside)  # whatever the result, the outside .git is exactly as it was
+    assert result is True and not os.path.lexists(root / "moved" / ".git")  # the directory that was opened was cleaned
+
+
+def test_remove_planted_git_swapped_parent_directory_never_reaches_the_outside_git(tmp_path, monkeypatch):
+    root = tmp_path / "wt"
+    (root / "a" / "sub" / ".git").mkdir(parents=True)
+    outside = tmp_path / "outside-parent"
+    (outside / "sub" / ".git" / "objects").mkdir(parents=True)
+    (outside / "sub" / ".git" / "config").write_text("[core]\n")
+    real_rename = os.rename
+    swapped = []
+
+    def swap_then_rename(src, dst, *args, **kwargs):
+        if not swapped:
+            swapped.append(True)
+            real_rename(root / "a", root / "moved")
+            (root / "a").symlink_to(outside)
+        return real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", swap_then_rename)
+    gitops.remove_planted_git(root, "a/sub")
+    monkeypatch.undo()
+    assert swapped
+    assert (outside / "sub" / ".git" / "config").read_text() == "[core]\n"
+    assert (outside / "sub" / ".git" / "objects").is_dir()
+
+
+def test_remove_planted_git_refuses_a_directory_where_rmtree_cannot_avoid_symlink_attacks(tmp_path, monkeypatch):
+    root = tmp_path / "wt"
+    (root / "sub" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(shutil.rmtree, "avoids_symlink_attacks", False, raising=False)
+    assert gitops.remove_planted_git(root, "sub") is False
+    assert (root / "sub" / ".git").is_dir() and _leftovers(root / "sub") == []  # nothing was moved or removed
+
+
+def test_gitlink_paths_of_a_repository_without_a_commit_lists_the_index(tmp_path):
+    repository = tmp_path / "unborn"
+    repository.mkdir()
+    run(["git", "init", "-q"], repository)
+    sha = "1" * 40
+    run(["git", "update-index", "--add", "--cacheinfo", f"160000,{sha},sub"], repository)
+    assert gitops.gitlink_paths(repository) == {"sub"}
+
+
 def test_the_environment_for_gh_is_refused_in_a_worktree_with_a_populated_gitlink(repo, route_b):
     write_gitmodules(route_b.path)
     for cwd in (route_b.path, route_b.path / "sub"):

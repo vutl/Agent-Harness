@@ -31,9 +31,11 @@ the same settings (``gitsafe.GIT_SAFE_CONFIG``, through ``GIT_CONFIG_COUNT``) an
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import hashlib
 import os
+import secrets
 import shutil
 import stat
 import subprocess
@@ -657,9 +659,14 @@ def changed_paths(cwd: Path, *, untracked: bool = True) -> list[tuple[str, str]]
 
 
 def gitlink_paths(cwd: Path) -> set[str]:
-    """Paths that are a gitlink (mode 160000) in the index or in HEAD. Both listings only read git's own data."""
+    """Paths that are a gitlink (mode 160000) in the index or in HEAD. Both listings only read git's own data.
+
+    With no commit yet (an unborn HEAD) only the index is listed; any other failure of ``ls-tree`` raises."""
     found: set[str] = set()
-    for listing in (git("ls-files", "-s", "-z", cwd=cwd), git("ls-tree", "-r", "-z", "HEAD", cwd=cwd)):
+    listings = [git("ls-files", "-s", "-z", cwd=cwd)]
+    if git_process("rev-parse", "--verify", "-q", "HEAD", cwd=cwd).returncode == 0:
+        listings.append(git("ls-tree", "-r", "-z", "HEAD", cwd=cwd))
+    for listing in listings:
         for entry in listing.split("\0"):
             meta, _, path = entry.partition("\t")
             if path and meta.startswith(GITLINK_MODE + " "):
@@ -682,27 +689,60 @@ def _populated_message(paths: list[str], outcome: str) -> str:
 def remove_planted_git(cwd: Path, link: str) -> bool:
     """Take the ``.git`` of the gitlink ``link`` out of the work tree without following a link; True when it is gone.
 
-    A real directory goes with ``shutil.rmtree`` (which unlinks, never follows, a link inside it), a file or a symlink
-    with ``os.unlink``: a symlinked ``.git`` is removed as a link and its target is not touched. When ``link`` or a
-    directory above it is itself a symlink (git would follow it into another directory's ``.git``), that link is the
-    thing removed. Nothing is resolved."""
-    dotgit = cwd.joinpath(*link.split("/"), ".git")
+    No path is resolved after it was checked: the work-tree root is opened once and each component of ``link`` is
+    opened with ``O_NOFOLLOW`` relative to the directory above it, so a process that swaps a directory for a symlink
+    while this runs cannot redirect the removal (it keeps working on the directory it opened). A component that is a
+    symlink (git would follow it into another directory's ``.git``) is itself the thing removed with ``unlink``; a
+    missing one means nothing was planted. In the gitlink directory a ``.git`` file or symlink is unlinked (a link's
+    target is not touched); a ``.git`` directory is first renamed to ``.git.ah-removed-<random>``, so it cannot be
+    entered by its old name, and then removed with ``shutil.rmtree(..., dir_fd=...)``. Where ``rmtree`` cannot avoid
+    symlink attacks nothing is removed and the result is False. True only when ``.git`` no longer exists in the
+    opened directory; any other ``OSError`` gives False."""
+    fds: list[int] = []
     try:
-        current = cwd
+        fd = os.open(cwd, os.O_RDONLY | os.O_DIRECTORY)
+        fds.append(fd)
         for part in link.split("/"):
-            current = current / part
-            if current.is_symlink():
-                os.unlink(current)
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
                 return True
-        if stat.S_ISDIR(os.lstat(dotgit).st_mode):
-            shutil.rmtree(dotgit)
+            except OSError as error:
+                if error.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise
+                if stat.S_ISLNK(os.lstat(part, dir_fd=fd).st_mode):
+                    os.unlink(part, dir_fd=fd)
+                return True  # a link was unlinked; otherwise a plain file: no ``.git`` can be below it
+            fds.append(child)
+            fd = child
+        try:
+            mode = os.lstat(".git", dir_fd=fd).st_mode
+        except FileNotFoundError:
+            return True
+        if stat.S_ISDIR(mode):
+            if not shutil.rmtree.avoids_symlink_attacks:
+                return False
+            quarantine = f".git.ah-removed-{secrets.token_hex(8)}"
+            os.rename(".git", quarantine, src_dir_fd=fd, dst_dir_fd=fd)
+            if stat.S_ISDIR(os.lstat(quarantine, dir_fd=fd).st_mode):
+                shutil.rmtree(quarantine, dir_fd=fd)
+            else:  # swapped for a link or file between the check and the rename: it is moved aside, unlink it
+                os.unlink(quarantine, dir_fd=fd)
         else:
-            os.unlink(dotgit)
-    except FileNotFoundError:
-        return True
+            os.unlink(".git", dir_fd=fd)
+        try:
+            os.lstat(".git", dir_fd=fd)
+        except FileNotFoundError:
+            return True
+        return False
     except OSError:
         return False
-    return not os.path.lexists(dotgit)
+    finally:
+        for opened in fds:
+            try:
+                os.close(opened)
+            except OSError:
+                pass
 
 
 def block_populated_gitlinks(cwd: Path) -> None:
