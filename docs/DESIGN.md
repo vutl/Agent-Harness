@@ -456,9 +456,6 @@ the system is the one the Codex CLI applies to its own commands; the harness has
   or shell configuration in a branch, but it cannot judge every file that something may one day execute.
 - **Name lists.** The interpreter/runner denial in `ah serve` chats and the `ah chat --yes` carve-outs are lists of
   names and protected paths: defence in depth. A program they do not know still needs a terminal approval.
-- **The plugin's `uvx` fallback** is pinned to the full commit SHA of `v0.4.0`, a release that predates this hotfix:
-  `AH_REF` in `scripts/mcp.sh` must be bumped to the first release that contains it (a test rejects a moving name
-  and anything that is not a full SHA).
 
 **Python launch environment.** Every Python the harness starts (the job runner, an MCP job, the `ah serve`
 LaunchAgent) runs `python -P -E -m ...`, and the plugin launcher `scripts/mcp.sh` unsets every `PYTHON*` variable of

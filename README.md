@@ -461,8 +461,6 @@ worker's own is never read. Your main checkout's git config is still yours and i
 - **Merged code is run by your own tooling.** A `Makefile`, `conftest.py`, package script or hook you merge runs the
   next time you or your tools use the checkout.
 - **Name lists** (interpreter and runner denial, the `ah chat --yes` carve-outs) are defence in depth.
-- **The plugin's `uvx` fallback** is pinned to the commit of `v0.4.0` (a full SHA), which predates this hotfix;
-  `AH_REF` in `scripts/mcp.sh` must be bumped to the first release that contains it. Install `ah` with `uv tool install` from a checkout until then.
 
 **Python launch environment.** The MCP job runner, MCP jobs and `ah serve`'s LaunchAgent start
 `python -P -E -m agent_harness...`. `-P` keeps the current directory (the repository) off `sys.path`, so a repository

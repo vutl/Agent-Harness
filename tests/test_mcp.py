@@ -353,7 +353,7 @@ def test_plugin_launcher_pins_the_uvx_fallback_to_a_commit():
     assert "--no-config --isolated" in text and "UV_[A-Za-z0-9_]*" in text
     assert text.index('"$HOME/.local/bin/ah"') < text.index("command -v ah")  # the fixed place before PATH
     # the comment claims only what the script does: no "nothing from the current directory" overstatement
-    assert "does not constrain" in text and "v0.4.0 release" in text
+    assert "does not constrain" in text and "v0.5.0 release" in text
 
 
 def test_plugin_launcher_ref_is_never_a_moving_name():
