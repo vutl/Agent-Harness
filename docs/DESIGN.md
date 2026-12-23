@@ -361,10 +361,10 @@ scans `src/` for process spawning (`subprocess.run`/`Popen`/`check_output`..., `
 cannot appear without a row here. The scan is a tripwire for the ordinary spellings, not a proof.
 
 Gate words: **hostexec** (`core/hostexec.py`: per-run approval, or the user-layer opt-in in a foreground
-`ah do` only), **OS sandbox** (a sandbox the operating system enforces, from the vendor CLI), **allowlist** (a
+`ah do` only), **OS sandbox** (a sandbox the operating system enforces), **allowlist** (a
 list of what may run: command policy, tool set or fixed argument vector), **none** (nothing stands between the
-caller and the process except the fixed argument vector or the hardening named in the row). The only OS sandbox in
-the system is the one the Codex CLI applies to its own commands; the harness has none yet (S3).
+caller and the process except the fixed argument vector or the hardening named in the row). Existing callers use
+the vendor CLI's OS sandbox where the table says so. H12 is an unwired core.
 
 | ID | Module | Runs | Gate | Still open |
 | --- | --- | --- | --- | --- |
@@ -379,6 +379,45 @@ the system is the one the Codex CLI applies to its own commands; the harness has
 | H9 | `cli.py` | `<codex or claude> --version` (`ah doctor`), `launchctl load`/`unload` (`ah serve --install`), `webbrowser.open` (`--open`) | none (fixed argument vector; started by the user's own command; binary paths come from the user layer only) | nothing known |
 | H10 | `serve.py` (`launch_agent`) | the macOS LaunchAgent that `ah serve --install` (H9) writes: launchd keeps `python -P -E -m agent_harness.cli serve` running, with the repository as its working directory | none (fixed argument vector built by `launch_agent`; `-P` keeps the repository, the service's cwd, off `sys.path` so a planted `agent_harness/` there cannot run, and `-E` ignores the `PYTHON*` variables; installed only by the user's own command) | the service then runs unattended with the user's privileges and reaches H1, H2, H4, H6 and H7 (never host tests); it is as trusted as the user config that configures it |
 | H11 | `mcp.py` (`_start`) | the argument vector of an MCP job: `python -P -E -m agent_harness.cli do`, `review` or `research` plus a run id and task/plan files the server wrote; the job itself is started through H8 | allowlist (fixed words, a generated run id and files the server created exclusively under the state directory; `-P -E`; one job slot, `[mcp] max_jobs`; `AGENT_HARNESS_SURFACE=mcp`, which also makes `ah approve` refuse) | the client's task text is a prompt for agents, not a command, but agents it drives reach H1 and H2; a job never runs host tests, so a repository with a test command ends `blocked` |
+| H12 | `core/seatbelt.py` (`_launch`) | the isolated Python launcher, `/usr/bin/sandbox-exec`, the fixed shell trampoline and the requested argv. The backend self-test uses the same path | OS sandbox (default-deny Seatbelt profile, cleared bootstrap port, host-verified per-run markers and a release barrier) | private macOS APIs, hard-link scan and process cleanup race limits. No existing caller reaches this entry |
+
+### Sandbox core (S3a-1 slice 1)
+
+**Nothing uses it yet.** A future caller supplies an exact environment, a filesystem policy and a private record
+directory outside its worktree and filesystem roots. Darwin availability requires a passing self-test with live
+controls and an unconfined caller. A missing backend blocks the request. The network, loopback and Unix sockets are
+always denied: there is no setting that opens them. Programs that need a Mach service do not start, `nohup` among
+them. The environment passes through the launcher's argument vector, which other local users can list, so it must
+never hold a secret.
+
+The core records the run and scans each write root for hard links to entries outside it, including linked special
+files. The caller trusts read roots, which can contain hard links. Deny rules match by path, so another name for a
+denied file inside a read root stays readable. Write roots cannot overlap the invoked or resolved harness interpreter,
+its Python prefix or runtime, the harness package, or a symlink on the way to them. The launcher uses the interpreter
+resolved at import, with `-I -S`, an empty environment, two control pipes and a capture pipe. It applies resource
+limits, clears the task's Mach bootstrap port and execs `sandbox-exec`. The fixed shell trampoline hands off to a
+Python exec shim in the same PID. The host checks both markers with `sandbox_check` before releasing the shim. The
+negative marker depends on default deny. The shim closes its control descriptors and execs the requested argv with the
+exact environment. A Darwin exec event confirms startup. The profile denies `kern.proc` sysctls, including the process
+list. The optional `RLIMIT_NPROC` counts processes per user, across executions.
+
+Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It reads each process's
+generation before checking the markers and signals through a libproc audit token bound to that generation. An exec or
+PID reuse can invalidate the token and prompt a rescan. Cleanup requires two empty scans within a deadline. A lost
+exit status blocks the result. Capture must reach EOF within two seconds after cleanup, or the result is blocked,
+marked truncated and quarantined. The private Seatbelt APIs and profile operations need real macOS probes. A process
+can fork during a scan, a concurrent host writer can race the hard-link scan, and SIGKILL of the harness can leave
+descendants.
+
+Records store paths and directory inodes for the worktree and all write roots, including scratch outside the worktree.
+All callers must share one record directory: runs that use different ones do not see each other. A check matches
+overlapping paths or an inode in the queried directory's ancestry, including after a rename. A copy to another volume
+or a query about a parent of the moved tree can escape the inode check. Records are atomically replaced and synced
+under a lock with a five-second acquisition deadline. `running` becomes `clean` after verified cleanup or
+`quarantined` when cleanup is doubtful. A failed clean write triggers a quarantine write. A lock timeout during finish
+leaves the running record in place. A stale owner blocks its scope. An unreadable or older active record with unknown
+scope blocks all queries. A person can release a quarantined record with a note. Slice 3 wires `check` into commit,
+merge, cleanup, resume and removal.
 
 **Open paths (what the hotfix did not close; B2 is closed by the change that follows it, the rest stays open).**
 
