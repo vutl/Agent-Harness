@@ -47,11 +47,9 @@ _SCAN_SECONDS = 5
 _STARTUP_SECONDS = 5
 _CLEANUP_SECONDS = 3
 _OUTPUT_SECONDS = 2
-_INVOKED_PYTHON = Path(sys.executable)
+_INVOKED_PYTHON = Path(os.path.abspath(sys.executable))
 _PYTHON = _INVOKED_PYTHON.resolve()
-_PYTHON_ENTRY = _INVOKED_PYTHON.parent.resolve() / _INVOKED_PYTHON.name
-_PREFIX = Path(sys.prefix).resolve()
-_PACKAGE = Path(__file__).resolve().parents[1]
+_PACKAGE = Path(__file__).absolute().parents[1]
 _SELF_TEST_LOCK = threading.Lock()
 _SELF_TEST_FAILURE: str | None = None  # None: not run yet, "": passed
 
@@ -222,6 +220,26 @@ def _runtime() -> tuple[Path, ...]:
         paths.append(libdir / library)
     # The interpreter, stdlib and its dylib are harness assets, including for a venv.
     return tuple(dict.fromkeys((_PYTHON, *(path.resolve(strict=True) for path in paths if path.exists()))))
+
+
+def _traversed(path: Path) -> tuple[Path, ...]:
+    """Every symlink that resolving `path` follows, and the result. Changing one changes what runs."""
+    links: list[Path] = []
+    current, pending = Path("/"), list(path.parts[1:])
+    while pending:
+        part = pending.pop(0)
+        step = current.parent if part == ".." else current / part
+        if part == ".." or not step.is_symlink():
+            current = step
+            continue
+        links.append(step)
+        if len(links) > 64:
+            raise ValueError("too many symlinks in a trusted path")
+        target = Path(os.readlink(step))
+        if target.is_absolute():
+            current = Path("/")
+        pending[:0] = target.parts[target.is_absolute():]
+    return (*links, current)
 
 
 def _scan_write_roots(roots: tuple[Path, ...]) -> None:
@@ -397,6 +415,7 @@ class _Child:
             pid, status = os.waitpid(self.process.pid, os.WNOHANG)
         except ChildProcessError:
             self.status_lost = True
+            self.process.returncode = -1  # keeps Popen from waiting on a PID that is no longer ours
             return True
         if pid == 0:
             return False
@@ -404,17 +423,11 @@ class _Child:
         return True
 
     def signal(self, sig: int) -> None:
-        pid = self.process.pid
-        if signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL:
-            # An unreaped direct child retains its PID, even if it exits before the signal.
-            with suppress(ProcessLookupError):
-                os.kill(pid, sig)
-        else:
-            # SIGCHLD may be ignored or handled by another reaper. Confirm child ownership
-            # after reading the generation in that case.
-            version = quarantine._darwin_idversion(pid)
-            if version is not None and not self.reap():
-                _signal_generation(pid, version, sig)
+        # Other code in this process may reap the child at any time. It is still unreaped after
+        # the generation was read, so that generation is the child's and never a successor's.
+        version = quarantine._darwin_idversion(self.process.pid)
+        if version is not None and not self.reap():
+            _signal_generation(self.process.pid, version, sig)
 
 
 def _cleanup(child: _Child, markers: tuple[Path, Path]) -> str:
@@ -526,7 +539,8 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
     result = ExecResult("blocked", backend="seatbelt", policy_hash=digest)
     runtime = _runtime()
     internal_roots = (*runtime, *(Path(path) for path in (*_SYSTEM_EXEC, *_SYSTEM_READ)))
-    protected = (_INVOKED_PYTHON, _PYTHON_ENTRY, _PYTHON, Path(sys.prefix), _PREFIX, _PACKAGE, *runtime)
+    protected = (*(step for path in (_INVOKED_PYTHON, Path(sys.prefix), _PACKAGE) for step in _traversed(path)),
+                 _PYTHON, *runtime)
     if any(overlaps(request.record_directory, path) for path in internal_roots) or any(
         overlaps(write, path) for write in request.policy.write_roots for path in protected
     ):
@@ -571,7 +585,9 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
                     result = replace(result, reason="sandbox marker check failed")
                 else:
                     _watch_exec(queue, process.pid)
-                    if time.monotonic() >= startup_deadline:
+                    if cancel is not None and cancel.is_set():
+                        result = replace(result, status="cancelled", reason="cancelled before release")
+                    elif time.monotonic() >= startup_deadline:
                         result = replace(result, reason="sandbox startup expired before release")
                     else:
                         release_out.write(b"R")
@@ -600,6 +616,9 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
                     elif started:
                         result = replace(result, exit_code=process.returncode)
                     result = output.finish(result)
+                    if child is not None and not output.eof:
+                        # Something still holds the pipe, whatever the process scan said.
+                        cleanup_reason = cleanup_reason or "a process may still hold the command's output"
     except _Cancelled:
         result = replace(result, status="cancelled")
     except (OSError, ValueError) as exc:

@@ -379,6 +379,7 @@ def test_descriptors_and_controlling_terminal(world):
 import os
 import sys
 assert os.read(0, 10) == b""
+assert os.getsid(0) == os.getpid(), "the command must lead its own session"
 denied(lambda: os.fstat(int(sys.argv[1])), errno.EBADF)
 denied(lambda: os.open("/dev/tty", os.O_RDWR), errno.ENXIO, errno.ENODEV, errno.EPERM, errno.EACCES)
 print("descriptor probe ran")
@@ -612,6 +613,51 @@ def test_cancel_before_release_never_runs_the_command(world, monkeypatch):
         timer.cancel()
     assert result.status == "cancelled" and result.exit_code is None and not result.quarantined, result
     assert not sentinel.exists() and quarantine.check(world.records, world.tree) == []
+
+
+def test_cancel_while_the_host_verifies_the_sandbox(world, monkeypatch):
+    assert seatbelt.available()
+    sentinel = world.tree / "sentinel"
+    cancelled = threading.Event()
+    watch = seatbelt._watch_exec
+
+    def cancel_during_watch(*args):
+        watch(*args)
+        cancelled.set()
+
+    monkeypatch.setattr(seatbelt, "_watch_exec", cancel_during_watch)
+    result = sandbox.run(world.request(("/usr/bin/touch", sentinel)), cancel=cancelled)
+    assert result.status == "cancelled" and result.exit_code is None and not result.quarantined, result
+    assert not sentinel.exists()
+
+
+def test_survivor_missed_by_the_scan_but_holding_the_output_is_quarantined(world, monkeypatch):
+    assert seatbelt.available()
+    monkeypatch.setattr(seatbelt, "_scan", lambda markers, deadline: [])
+    monkeypatch.setattr(seatbelt, "_OUTPUT_SECONDS", 0.3)
+    pid_file = world.tree / "survivor.pid"
+    try:
+        result = sandbox.run(world.python("""\
+import os
+import time
+from pathlib import Path
+if os.fork() == 0:
+    os.setsid()
+    Path("survivor.tmp").write_text(str(os.getpid()))
+    os.rename("survivor.tmp", "survivor.pid")
+    time.sleep(20)
+    os._exit(0)
+while not Path("survivor.pid").exists():
+    time.sleep(0.01)
+"""))
+        assert _alive(int(pid_file.read_text()))
+        assert result.status == "blocked" and result.quarantined and result.truncated, result
+        record, = quarantine.check(world.records, world.tree)
+        assert record.state == "quarantined"
+    finally:
+        if pid_file.exists():
+            for directory in world.records.glob(".markers-*"):
+                seatbelt._signal(int(pid_file.read_text()), signal.SIGKILL, (directory / "allow", directory / "deny"))
 
 
 def test_exit_65_exec_failure_and_forged_ack(world):

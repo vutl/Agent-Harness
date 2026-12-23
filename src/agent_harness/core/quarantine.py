@@ -312,7 +312,12 @@ def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, 
         record = Record(path, worktree, "running", pid, start, policy_hash, scope=scope)
         # The record directory itself may have been created by this call.
         _sync_directory(directory.parent)
-        _write(record)
+        try:
+            _write(record)
+        except BaseException:
+            # Nothing has run. A record left here would block the scope while this process lives.
+            path.unlink(missing_ok=True)
+            raise
         return record
 
 

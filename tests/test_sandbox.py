@@ -169,7 +169,7 @@ def test_hard_link_scan_counts_special_files(tmp_path):
         seatbelt._scan_write_roots((tree,))
 
 
-@pytest.mark.parametrize("asset", ["invoked", "resolved", "prefix", "runtime", "package"])
+@pytest.mark.parametrize("asset", ["invoked", "middle", "directory", "resolved", "prefix", "runtime", "package"])
 def test_write_root_cannot_overlap_launcher_assets(tmp_path, monkeypatch, asset):
     root = tmp_path.resolve()
     tree = root / "tree"
@@ -181,6 +181,14 @@ def test_write_root_cannot_overlap_launcher_assets(tmp_path, monkeypatch, asset)
     if asset == "invoked":
         path.symlink_to(seatbelt._PYTHON)
         monkeypatch.setattr(seatbelt, "_INVOKED_PYTHON", path)
+    elif asset == "middle":
+        path.symlink_to(seatbelt._PYTHON)
+        entry = root / "python"
+        entry.symlink_to(Path("tree") / path.name)
+        monkeypatch.setattr(seatbelt, "_INVOKED_PYTHON", entry)
+    elif asset == "directory":
+        path.symlink_to(seatbelt._PYTHON.parent, target_is_directory=True)
+        monkeypatch.setattr(seatbelt, "_INVOKED_PYTHON", path / seatbelt._PYTHON.name)
     elif asset == "resolved":
         monkeypatch.setattr(seatbelt, "_PYTHON", path)
     elif asset == "prefix":
@@ -337,6 +345,38 @@ def test_quarantine_atomic_replace_and_fsync(tmp_path, monkeypatch):
     quarantine.finish(clean)
     assert steps == ["file fsync", "replace", "directory fsync"]
     assert quarantine.check(state, root / "tree") == []
+
+
+def test_failed_admission_leaves_no_record(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    state, tree = root / "records", root / "tree"
+    tree.mkdir()
+    sync_directory = quarantine._sync_directory
+
+    def fail_after_rename(path):
+        if (state / "one.json").exists():
+            raise OSError("injected directory sync failure")
+        sync_directory(path)
+
+    monkeypatch.setattr(quarantine, "_sync_directory", fail_after_rename)
+    with pytest.raises(OSError, match="injected"):
+        quarantine.begin(state, tree, "one", _DIGEST)
+    assert quarantine.check(state, tree) == []
+    monkeypatch.setattr(quarantine, "_sync_directory", sync_directory)
+    assert quarantine.check(state, tree) == [] and quarantine.begin(state, tree, "one", _DIGEST).state == "running"
+
+
+def test_lost_child_is_never_waited_for_or_signalled(monkeypatch):
+    def no_child(pid, options):
+        raise ChildProcessError
+
+    monkeypatch.setattr(seatbelt.os, "waitpid", no_child)
+    monkeypatch.setattr(quarantine, "_darwin_idversion", lambda pid: 7)  # a successor under the same PID
+    monkeypatch.setattr(seatbelt, "_signal_generation", lambda *args: pytest.fail("signalled a successor"))
+    process = SimpleNamespace(pid=123, returncode=None)
+    child = seatbelt._Child(process)
+    child.signal(15)
+    assert child.status_lost and process.returncode is not None
 
 
 def test_quarantine_covers_scratch_roots_and_moved_tree(tmp_path, monkeypatch):

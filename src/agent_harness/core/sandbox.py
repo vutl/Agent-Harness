@@ -53,6 +53,8 @@ class ExecRequest:
     cwd: Path
     policy: ExecPolicy
     execution_id: str
+    # Runs exclude each other, and see each other's quarantine, only within one record directory.
+    # Every caller of the same user must pass the same one.
     record_directory: Path
     run_label: str = ""
     role_label: str = ""
