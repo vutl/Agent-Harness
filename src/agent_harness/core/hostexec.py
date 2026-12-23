@@ -378,7 +378,7 @@ LINE_SHOWN = 64           # characters of one displayed row. With the widest pre
                           # "  " + a 4-digit line number + "| " = 12 columns) a row is at most 76 columns, so an
                           # 80-column terminal never wraps it itself (a space at a terminal's own wrap column would be
                           # hidden); a longer line continues on rows marked ``+``
-FIRST_LINE_SHOWN = LINE_SHOWN   # characters of the first line the footer shows: never more than one row
+FIRST_LINE_SHOWN = LINE_SHOWN   # characters of the first line the footer shows (its tail may take a second row)
 TERMINAL_COLUMNS = 80     # no displayed row of a command, a note or a reason is wider than this
 CONTINUATION = "    » "    # the prefix of every continuation row of a labelled line (``»`` is never raw content)
 LEGEND = "⟨…⟩ and ⟦…⟧ are added by ah; everything else is the command exactly"
@@ -478,13 +478,14 @@ def _text_tokens(text: Any) -> list[str]:
     return tokens
 
 
-def labelled_lines(label: str, text: Any, tail: str = "") -> list[str]:
+def labelled_lines(label: str, text: Any, tail: str = "", *, tokens: list[str] | None = None) -> list[str]:
     """``label`` + ``text`` (+ ``tail``, one token such as ``…(+N chars)`` added by ah) hard-wrapped into rows of at
     most ``TERMINAL_COLUMNS`` columns. The label stays on the first row; every continuation row starts with
     ``CONTINUATION``. The text goes through ``command_tokens``, so it cannot pose as a row of the command block or as
     another labelled line: a look-alike is a marker, padding is a marker, and ``»`` (the continuation prefix) can never
-    appear raw in it."""
-    tokens = _text_tokens(text)
+    appear raw in it. ``tokens``: ready-made tokens (``command_tokens`` of a command's line, so it reads exactly as in
+    the command block) used instead of ``text``."""
+    tokens = _text_tokens(text) if tokens is None else list(tokens)
     if tail:
         tokens.append(tail)
     budget = min(LINE_SHOWN, TERMINAL_COLUMNS - len(label))
@@ -662,38 +663,59 @@ def unreviewable(approval: dict[str, Any]) -> str:
 
 
 def approval_footer(approval: dict[str, Any]) -> str:
-    """One line printed right before the confirmation prompt of ``ah approve``: the tool, how many lines and
-    characters the text to run has, its first line and a hash prefix. The numbers are of the stored call, not of what
-    was displayed above (which may have collapsed padding), so a person can check one against the other."""
+    """The lines printed right before the confirmation prompt of ``ah approve`` (``_footer``): the tool, how many
+    lines and characters the text to run has, a hash prefix, and its first line. The numbers are of the stored call,
+    not of what was displayed above (which may have collapsed padding), so a person can check one against the other."""
     detail = approval.get("detail") or {}
     if structured_tool_approval(approval):
         return tool_footer(str(detail["tool"]), detail["arguments"], str(detail.get("call_hash") or ""))
-    return _footer(str(approval.get("action") or ""), str(detail.get("command") or ""), "", "")
+    return _footer(str(approval.get("action") or ""), str(detail.get("command") or ""), None, "")
 
 
 def tool_footer(tool: str, arguments: dict[str, Any], digest: str = "") -> str:
-    """The ``approval_footer`` line for a tool call given as its tool, arguments and digest (``ah chat`` prints it
+    """The ``approval_footer`` lines for a tool call given as its tool, arguments and digest (``ah chat`` prints them
     before asking, like ``ah approve``)."""
     text = arguments.get({"bash": "command", "write": "content", "edit": "new_string"}.get(tool, ""))
     if text is None:
         text = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
-    extra = f" · path {printable(arguments.get('path', ''))}" if tool in ("edit", "write") else ""
-    return _footer(tool, str(text), extra, digest)
+    path = str(arguments.get("path", "")) if tool in ("edit", "write") else None
+    return _footer(tool, str(text), path, digest)
 
 
-def _footer(tool: str, text: str, extra: str, digest: str) -> str:
+FOOTER_HEAD = "Check before you answer:"
+
+
+def _footer(tool: str, text: str, path: str | None, digest: str) -> str:
+    """The footer: several lines of at most ``TERMINAL_COLUMNS`` columns each (a terminal that wraps a row itself
+    would hide a space at its wrap column). First the facts (``Check before you answer: tool T · N lines · M
+    characters · hash H``, continued on an indented row where one more fact would pass the width), then a
+    ``  path:`` line for an edit or write and a ``  tool:`` line only for a tool name too long for the first row, and
+    last the first line of the text (``  first line:``, hard-wrapped like the agent's note, with a ``…(+N chars)``
+    tail when cut). The first line of a command (bash, host tests) is made of the same tokens as the command block
+    (tabs, non-ASCII and spaces at its end are markers; a space at the cut is a marker too, as the tail follows it)."""
     digest = digest or hashlib.sha256(text.encode("utf-8")).hexdigest()
     first = text.split("\n", 1)[0]
-    cut = len(first) > FIRST_LINE_SHOWN
     head = first[:FIRST_LINE_SHOWN]
-    # the first line of a command (bash, host tests) is marked like the command rows (tabs, non-ASCII); spaces at its
-    # end are a marker whether the line ends there or is cut there (``…(+N chars)`` follows the cut directly, so a
-    # plain space would read as part of that note)
-    shown = (command_line(head) if tool in ("bash", ACTION) else printable(head)) + (
-        f"…(+{len(first) - FIRST_LINE_SHOWN} chars)" if cut else "")
+    tail = f"…(+{len(first) - FIRST_LINE_SHOWN} chars)" if len(first) > FIRST_LINE_SHOWN else ""
     count = text.count("\n") + 1
-    return (f"Check before you answer: tool {printable(tool)}{extra} · {count} line{'s' if count != 1 else ''} · "
-            f"{len(text)} characters · first line: {shown} · hash {digest[:16]}")
+    fields = [f"{count} line{'s' if count != 1 else ''}", f"{len(text)} characters", f"hash {digest[:16]}"]
+    named = f"tool {printable(tool)}"
+    own_lines: list[str] = []
+    if len(f"{FOOTER_HEAD} {named}") <= TERMINAL_COLUMNS:
+        fields.insert(0, named)
+    else:
+        own_lines += labelled_lines("  tool: ", tool)
+    rows = [f"{FOOTER_HEAD} {fields[0]}"]
+    for fact in fields[1:]:
+        joined = f"{rows[-1]} · {fact}"
+        if len(joined) <= TERMINAL_COLUMNS:
+            rows[-1] = joined
+        else:
+            rows.append(f"  {fact}")
+    if path is not None:
+        own_lines += labelled_lines("  path: ", path)
+    tokens = command_tokens(head) if tool in ("bash", ACTION) else None
+    return "\n".join([*rows, *own_lines, *labelled_lines("  first line: ", head, tail, tokens=tokens)])
 
 
 def _number(value: Any, default: float, minimum: float) -> float:

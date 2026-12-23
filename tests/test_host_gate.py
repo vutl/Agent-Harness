@@ -1159,9 +1159,10 @@ def test_the_test_command_approval_summary_shows_tabs_trailing_spaces_and_non_as
 def test_the_host_tests_footer_marks_a_tab_and_a_look_alike_letter_like_the_command_block():
     approval = {"action": hostexec.ACTION, "title": "host tests", "detail": {"command": "make\ttest \u0456x"}}
     footer = hostexec.approval_footer(approval)
-    assert "first line: make⟨TAB⟩test ⟨U+0456⟩x · " in footer and "\t" not in footer and "\u0456" not in footer
+    assert footer.splitlines()[-1] == "  first line: make⟨TAB⟩test ⟨U+0456⟩x"
+    assert "\t" not in footer and "\u0456" not in footer
     typed = hostexec.approval_footer({**approval, "detail": {"command": "make\\ttest"}})
-    assert "first line: make\\ttest · " in typed                                  # typed text stays verbatim
+    assert typed.splitlines()[-1] == "  first line: make\\ttest"                  # typed text stays verbatim
 
 
 def test_approval_summary_says_the_command_runs_code_the_agents_wrote(gated):
@@ -1249,9 +1250,10 @@ def test_cli_approve_prints_a_footer_of_the_stored_command_right_before_the_ques
     assert cli.main(["approve", approval]) == 0
     assert [kind for kind, _ in order] == ["shown", "asked"]            # the footer is the last thing before the prompt
     digest = hashlib.sha256(command.encode()).hexdigest()[:16]
-    assert order[0][1].splitlines()[-1] == (
-        f"Check before you answer: tool host_tests · 7 lines · {len(command)} characters · first line: make test · "
-        f"hash {digest}")
+    assert order[0][1].splitlines()[-3:] == [
+        f"Check before you answer: tool host_tests · 7 lines · {len(command)} characters",
+        f"  hash {digest}",
+        "  first line: make test"]
     assert order[0][1] in capsys.readouterr().out
 
 

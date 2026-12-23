@@ -305,9 +305,9 @@ def test_chat_shows_a_protected_write_in_full_with_the_footer_before_the_questio
     protected, ordinary, shell = asked
     assert "line 999" in protected and "line 0" in protected and "…(+" not in protected   # the whole text
     assert "in full:" in protected
-    footer = ("Check before you answer: tool write · path .git/hooks/pre-commit · 1001 lines · "
-              f"{len(content)} characters")
+    footer = f"Check before you answer: tool write · 1001 lines · {len(content)} characters"
     assert footer in protected and protected.index("line 999") < protected.index(footer)
+    assert protected.index(footer) < protected.index("\n  path: .git/hooks/pre-commit\n  first line: line 0\n")
     assert "line 999" not in ordinary and "Check before you answer" not in ordinary      # an ordinary write: preview
     assert "Check before you answer: tool bash · 1 line · 12 characters" in shell
     assert "   1| mkdir newdir" in shell

@@ -388,9 +388,11 @@ kept. So it only runs when you allow it:
   it is shown as one `⟦N space(s)⟧` marker, so a wrap cannot turn `rm -rf ~/ project` into what reads as
   `rm -rf ~/project`. The `Asked because:` line and the agent's note are shown the same way (ASCII as typed, every
   non-ASCII character, tab and run of 3+ spaces a marker, a newline a visible `\n`) and wrapped on rows that start with
-  `    » ` (`»` is never raw content), so neither can pose as a numbered row of the command. A footer with the line and
-  character counts, the first line (at most 64 characters, a space at the cut is a marker) and a hash prefix comes
-  right before the question.
+  `    » ` (`»` is never raw content), so neither can pose as a numbered row of the command. A footer comes right before
+  the question: the tool, the line and character counts and a hash prefix (several rows, none wider than 80 columns),
+  a `  path:` line for an `edit` or `write`, and last `  first line:` (at most 64 characters, shown with the same
+  markers as the command block, hard-wrapped like the note, so a space is never hidden at a row edge; a space at the
+  cut is a marker, and `…(+N chars)` says how much was left out).
 
 **What the confirmation proves.** The terminal check (`ah approve` needs a tty and a typed `approve <id>`)
 is **same-user trust**, not proof that a human approved. A process running as you can always reach the approval

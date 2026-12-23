@@ -212,9 +212,15 @@ timer merges duplicates and drops stale notes.
   redirecting stdout cannot hide the command, and the summary says that the command runs code the agents wrote
   in that worktree: the command line alone does not say what will execute. The model's note (one logical line,
   clipped to 200 characters, labelled untrusted) comes before the command, runs of more than two blank lines in a
-  command become `⟦N blank lines⟧`, an `edit` or `write` of a protected path is shown in full, and a footer with the
-  tool, the line and character counts, the first line (at most `LINE_SHOWN` characters; a space run touching the cut
-  is a marker) and a hash prefix of the stored call comes right before the question.
+  command become `⟦N blank lines⟧`, an `edit` or `write` of a protected path is shown in full, and a footer of the
+  stored call comes right before the question (`hostexec._footer`, several lines, each at most `TERMINAL_COLUMNS`
+  columns: one terminal soft-wrap of a long single line would hide a space at its wrap column). It is
+  `Check before you answer: tool T · N lines · M characters` and `  hash H` (a fact moves to an indented row when it
+  would pass 80 columns), a `  path:` line for an `edit`/`write` (and `  tool:` for a tool name too long for the
+  first row), and last `  first line:` (at most `FIRST_LINE_SHOWN` characters), built with
+  `labelled_lines(..., tokens=...)`: for `bash` and host tests the tokens are `command_tokens` of the head, the same
+  as the command block (`⟨U+XXXX⟩`, `⟨TAB⟩`, `⟦N spaces⟧`), for other tools `_text_tokens`; it wraps on `    » `
+  rows with the space-at-row-edge rule, and the `…(+N chars)` tail is one token (so it may sit on its own row).
   **Row width and spaces at a row boundary.** A command row shows at most `hostexec.LINE_SHOWN` (64) command
   characters; with the widest prefix any caller uses (indent + line number up to 4 digits) a row is at most 76
   columns, so an 80-column terminal never soft-wraps it (a space at the terminal's own wrap column would be hidden).
