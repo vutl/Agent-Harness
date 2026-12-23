@@ -23,8 +23,8 @@ _BROAD_ROOTS = tuple(map(Path, (
 )))
 _CREDENTIALS = (".ssh", ".aws", ".gnupg", ".config/gh", ".codex", ".claude", ".netrc", ".npmrc", ".pypirc",
                 ".docker", ".kube", "Library")
-# Where these tools keep credentials when the user moved them. KUBECONFIG is a list.
-_CREDENTIAL_ENV = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "GNUPGHOME", "DOCKER_CONFIG", "KUBECONFIG",
+# Where these tools keep credentials when the user moved them.
+_CREDENTIAL_ENV = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "GNUPGHOME", "DOCKER_CONFIG",
                    "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "NETRC", "NPM_CONFIG_USERCONFIG",
                    "npm_config_userconfig")
 _COMMON_READS = ("HEAD", "config", "packed-refs", "shallow", "info/exclude", "objects", "refs")
@@ -34,6 +34,7 @@ _WALK_SECONDS = 5
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _BASE_PATH = (Path("/usr/bin"), Path("/bin"))
 _IDENTITY = "sandbox"
+_RECORDS = ".local/state/agent-harness/sandbox/records"
 
 Command = str | Sequence[str]
 
@@ -51,6 +52,12 @@ class Prepared:
 
 def _same(left: Path, right: Path) -> bool:
     return sandbox.within(left, right) and sandbox.within(right, left)
+
+
+def _inside(path: Path, root: Path) -> bool:
+    """True for a resolved path in ``root`` itself. ``within`` also accepts a root spelled in another case, which is
+    another directory on a case-sensitive volume: right for a refusal, wrong for a permission."""
+    return any(os.path.samefile(parent, root) for parent in (path, *path.parents))
 
 
 @dataclass(frozen=True)
@@ -97,32 +104,18 @@ def _credential_roots(home: Path, accounts: object = None) -> tuple[Path, ...]:
     moved = [value for name in _CREDENTIAL_ENV if (value := os.environ.get(name))]
     if config_home := os.environ.get("XDG_CONFIG_HOME"):
         moved.append(os.path.join(config_home, "gh"))
+    moved.extend(filter(None, os.environ.get("KUBECONFIG", "").split(os.pathsep)))  # the only list among them
     if isinstance(accounts, list):
         moved.extend(account["codex_home"] for account in accounts
                      if isinstance(account, dict) and isinstance(account.get("codex_home"), str))
     for value in moved:
-        for entry in filter(None, value.split(os.pathsep)):
-            path = Path(os.path.abspath(os.path.expanduser(entry)))
-            if path.is_dir() or path.is_file() or not path.exists():  # not /dev/null, which every program needs
-                paths.append(path)
+        path = Path(os.path.abspath(os.path.expanduser(value)))
+        if path.is_dir() or path.is_file() or not path.exists():  # not /dev/null, which every program needs
+            paths.append(path)
     if home.is_dir():
         paths.extend(sorted(path for path in home.iterdir() if path.name.casefold().startswith((".codex", ".claude"))))
     paths.append(Path(os.path.abspath(user_dir())))
     return tuple(dict.fromkeys(sandbox.real_path(path, missing=True) for path in paths))
-
-
-def _check_host_git(untrusted: tuple[Path, ...]) -> None:
-    """The host runs git, with the worktree as its cwd, before the sandbox starts: a worker must not supply it."""
-    for entry in os.get_exec_path():
-        directory = Path(entry)
-        program = directory / "git"
-        if not entry or not directory.is_absolute() or any(
-            sandbox.within(sandbox.real_path(path, missing=True), root)
-            for path in (directory, program) for root in untrusted
-        ):
-            raise PolicyRefused(f"PATH has {entry!r} before git, which a worker can write to; remove it from PATH")
-        if program.is_file() and os.access(program, os.X_OK):
-            return
 
 
 def _check_relative_denies(options: dict, tree: Path) -> None:
@@ -132,7 +125,7 @@ def _check_relative_denies(options: dict, tree: Path) -> None:
 
 
 def _denies(options: dict, checkout: Path, tree: Path, credentials: tuple[Path, ...],
-            records: Path) -> tuple[Path, ...]:
+            internal: tuple[Path, ...]) -> tuple[Path, ...]:
     paths = list(credentials)
     for entry in options.get("deny_roots", []):
         if not entry:
@@ -146,8 +139,8 @@ def _denies(options: dict, checkout: Path, tree: Path, credentials: tuple[Path, 
             raise PolicyRefused(f"deny root {path} is inside the worktree; move the protected path")
         paths.append(sandbox.real_path(path, missing=True))
     for path in paths:
-        if sandbox.overlaps(path, tree) or sandbox.overlaps(path, records):
-            raise PolicyRefused(f"deny root {path} overlaps the worktree or sandbox records; move the protected path")
+        if any(sandbox.overlaps(path, root) for root in (tree, *internal)):
+            raise PolicyRefused(f"deny root {path} overlaps the worktree or sandbox state; move the protected path")
     return tuple(dict.fromkeys(paths))
 
 
@@ -199,7 +192,7 @@ def _dependency(options: dict, scope: _Scope) -> tuple[Path | None, bool, Path |
     node = os.path.lexists(modules)
     if not venv and not node:
         raise PolicyRefused(f"dependency_dir {bundle} needs a pyvenv.cfg or node_modules directory")
-    if node and (not modules.is_dir() or not sandbox.within(sandbox.real_path(modules), bundle)):
+    if node and (not modules.is_dir() or not _inside(sandbox.real_path(modules), bundle)):
         raise PolicyRefused(f"{modules} must be a directory inside dependency_dir")
     base = None
     if venv:
@@ -210,7 +203,7 @@ def _dependency(options: dict, scope: _Scope) -> tuple[Path | None, bool, Path |
         if not (home := fields.get("home")):
             raise PolicyRefused(f"{cfg} needs a base interpreter home; recreate the venv")
         bin_path = bundle / "bin"
-        if not bin_path.is_dir() or not sandbox.within(sandbox.real_path(bin_path), bundle):
+        if not bin_path.is_dir() or not _inside(sandbox.real_path(bin_path), bundle):
             raise PolicyRefused(f"{bin_path} must be a directory inside dependency_dir; recreate the venv")
         bin_dir = sandbox.real_path(home)
         if not any(_same(bin_dir, sandbox.real_path(path)) for path in _BASE_PATH):
@@ -262,7 +255,7 @@ def _scan_dependencies(tree: Path, bundle: Path | None) -> None:
                         target = sandbox.real_path(child)
                     except (OSError, ValueError) as exc:
                         raise PolicyRefused(f"{child} must link into dependency_dir; remove or relink it") from exc
-                    if not any(sandbox.within(target, root) for root in allowed):
+                    if not any(_inside(target, root) for root in allowed):
                         raise PolicyRefused(f"{child} must link into dependency_dir; remove or relink it")
                 if dependency is not None:
                     candidates.append((child, dependency))
@@ -274,7 +267,7 @@ def _scan_dependencies(tree: Path, bundle: Path | None) -> None:
     finally:
         os.close(fd)
     if candidates:
-        tracked = set(gitops.bounded_listing("ls-files", "--cached", "-z", cwd=tree).split("\0"))
+        tracked = set(gitops.git("ls-files", "--cached", "-z", cwd=tree, process=gitops.bounded_process).split("\0"))
         for child, dependency in candidates:
             if child.relative_to(tree).as_posix() not in tracked:
                 raise PolicyRefused(f"{dependency} has mutable dependencies at {child}; remove them or "
@@ -429,9 +422,10 @@ def _environment(scratch: Path, tools: tuple[Path, ...], developer: Path | None,
 
 def _remove_scratch(scratch: Path) -> str:
     def remove_contents(path: str | Path, *, parent: int | None = None) -> None:
+        # A test may leave a directory that even its owner cannot open. Linux cannot chmod without following.
+        os.chmod(path, 0o700, dir_fd=parent, follow_symlinks=os.chmod not in os.supports_follow_symlinks)
         fd = os.open(path, _DIR_FLAGS, dir_fd=parent)
         try:
-            os.fchmod(fd, 0o700)
             with os.scandir(fd) as entries:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
@@ -454,7 +448,7 @@ def _check_tree(options: dict, checkout: Path, tree: Path, bundle: Path | None) 
     # Compare the directories, not their names: on a case-sensitive volume Tree and tree are two.
     if pin is None or not tree.is_dir() or not os.path.samefile(tree, pin.worktree):
         raise PolicyRefused(f"{tree} must be the root of a registered harness worktree for {checkout}")
-    if populated := gitops.populated_gitlinks(tree, read=gitops.bounded_listing):
+    if populated := gitops.populated_gitlinks(tree, process=gitops.bounded_process):
         raise PolicyRefused(f"remove the populated gitlinks before testing: {', '.join(populated[:10])}")
     _check_relative_denies(options, tree)
     _scan_dependencies(tree, bundle)
@@ -484,14 +478,14 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
                 or any(sandbox.overlaps(path, pin.common) for path in peers)
                 or sandbox.overlaps(state, pin.common)):
             raise PolicyRefused(f"{tree} or its state overlaps shared git data or another checkout; use a fresh tree")
-        _check_host_git((tree, state, *peers))
 
         parent = state / "sandbox"
-        records = sandbox.real_path(parent / "records", missing=True, no_symlinks=True)
         home = sandbox.real_path(Path.home(), missing=True)
+        # One for all projects of the user: a run must see the reservation and the quarantine of any other.
+        records = sandbox.real_path(home / _RECORDS, missing=True, no_symlinks=True)
         credentials = _credential_roots(home, settings.data.get("accounts"))
-        denies = _denies(options, checkout, tree, credentials, records)
-        scope = _Scope(home, checkout, (state, pin.common, tree, *peers, *credentials))
+        denies = _denies(options, checkout, tree, credentials, (records.parent, parent))
+        scope = _Scope(home, checkout, (state, records.parent, pin.common, tree, *peers, *credentials))
         bundle, venv, base, modules = _dependency(options, scope)
         _check_tree(options, checkout, tree, bundle)
         reads, tool_path, developer, uv_install, links = _toolchain(options, scope, first, bundle)
@@ -502,6 +496,7 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         if timeout <= 0:
             raise PolicyRefused("set a positive tests.timeout for isolated tests")
 
+        records.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:

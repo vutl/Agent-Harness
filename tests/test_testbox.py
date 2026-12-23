@@ -5,7 +5,9 @@ import os
 import shlex
 import shutil
 import socket
+import subprocess
 import sys
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -157,23 +159,21 @@ def test_the_verified_directory_is_the_one_that_gets_the_grant(box, monkeypatch)
         testbox._check_tree({}, box.settings.root.resolve(), box.tree, None)
 
 
-@pytest.mark.parametrize("entry", ("", "bin", "tree", "peer", "state", "link"))
-def test_host_git_never_comes_from_a_place_a_worker_can_write(box, tmp_path, monkeypatch, entry):
+@pytest.mark.parametrize("entry", ("", "bin", "worktree", "peer", "checkout"))
+def test_host_git_never_comes_from_path(box, tmp_path, monkeypatch, entry):
     ran = tmp_path / "ran"
-    planted = [executable(root / "bin" / "git") for root in (box.tree, box.other, box.settings.state_dir)]
-    planted.append(executable(box.tree / "git"))
-    for path in planted:
-        path.write_text(f"#!/bin/sh\n: > '{ran}'\n")
-    (tmp_path / "link").symlink_to(box.tree / "bin")
-    entry = {"tree": box.tree / "bin", "peer": box.other / "bin", "state": box.settings.state_dir / "bin",
-             "link": tmp_path / "link"}.get(entry, entry)
-    system = str(Path(shutil.which("git")).parent)
-    monkeypatch.setenv("PATH", os.pathsep.join((str(entry), system)))
-    with pytest.raises(testbox.PolicyRefused, match="PATH has .* before git"):
-        testbox.prepare(box.settings, box.tree, ("true",))
-    monkeypatch.setenv("PATH", os.pathsep.join((system, str(entry))))
-    assert not testbox._remove_scratch(testbox.prepare(box.settings, box.tree, ("true",)).scratch)
-    assert not ran.exists()
+    roots = {"worktree": box.tree, "peer": box.other, "checkout": box.settings.root}
+    for path in (box.tree / "git", *(root / "bin" / "git" for root in roots.values())):
+        executable(path).write_text(f"#!/bin/sh\n: > '{ran}'\n")
+    entry = str(roots[entry] / "bin") if entry in roots else entry
+    monkeypatch.setenv("PATH", os.pathsep.join((entry, os.environ["PATH"])))
+    monkeypatch.setenv("GIT_EXEC_PATH", str(box.tree / "bin"))
+    monkeypatch.setattr(gitops, "git_process", lambda *args, **options: pytest.fail("git was looked up on PATH"))
+    prepared = testbox.prepare(box.settings, box.tree, ("true",))
+    prepared.verify()
+    assert not testbox._remove_scratch(prepared.scratch) and not ran.exists()
+    subprocess.run(["git"], cwd=box.tree, check=True)
+    assert ran.exists()  # what a lookup on this PATH would have started
 
 
 def test_worktree_registered_inside_the_shared_git_data_is_refused(box, monkeypatch):
@@ -212,13 +212,52 @@ def test_carriage_return_in_a_git_path_is_kept(box):
         testbox.prepare(box.settings, box.tree, ("true",))
 
 
-@pytest.mark.parametrize(("limit", "value"), (("_LISTING_BYTES", 1), ("_LISTING_SECONDS", 0)))
-def test_git_listings_are_bounded(box, monkeypatch, limit, value):
-    monkeypatch.setattr(gitops, limit, value)
-    if limit == "_LISTING_SECONDS":  # git may win a race against a timer: give it something that waits
-        monkeypatch.setattr(gitops, "_git_call", lambda args, cwd: (["/bin/sleep", "30"], {}))
+def test_host_git_is_bounded_in_output_and_time(box, tmp_path, monkeypatch):
+    git_dir = gitops.bounded_process("rev-parse", "--git-dir", cwd=box.tree)
+    assert git_dir.returncode == 0 and Path(git_dir.stdout.strip()) == gitops.pin_for(box.tree).git_dir
+    assert gitops.bounded_process("rev-parse", "--verify", "-q", "missing", cwd=box.tree).returncode != 0
+    with monkeypatch.context() as patch:
+        patch.setattr(gitops, "_BOUNDED_BYTES", 1)
+        with pytest.raises(gitops.GitError, match="exceeded its limit"):
+            gitops.bounded_process("ls-files", "-s", "-z", cwd=box.tree)
+    # The program exits at once and leaves a child that holds the pipe.
+    slow = executable(tmp_path / "slow-git")
+    slow.write_text(f"#!/bin/sh\n/bin/sleep 60 &\necho $! > '{tmp_path / 'pid'}'\n")
+    monkeypatch.setattr(gitops, "_HOST_GIT", (str(slow),))
+    monkeypatch.setattr(gitops, "_BOUNDED_SECONDS", 1)
+    start = time.monotonic()
     with pytest.raises(gitops.GitError, match="exceeded its limit"):
-        gitops.bounded_listing("ls-files", "-s", "-z", cwd=box.tree)
+        gitops.bounded_process("ls-files", cwd=box.tree)
+    assert time.monotonic() - start < 20
+    pid = int((tmp_path / "pid").read_text())
+    for _ in range(100):  # init reaps it
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("the child that held the pipe survived")
+
+
+def test_pointer_replaced_by_a_fifo_after_its_check_does_not_block(box, monkeypatch):
+    pin = gitops.pin_for(box.tree)
+    pointer = box.tree / ".git"
+    before, lstat = pointer.lstat(), os.lstat
+    pointer.unlink()
+    os.mkfifo(pointer)
+    monkeypatch.setattr(os, "lstat", lambda path, **kw: before if Path(path) == pointer else lstat(path, **kw))
+    with pytest.raises(gitops.GitTamperError, match="regular file"):
+        gitops._check_pin(pin)
+
+
+def test_permission_compares_directories_and_not_names(tmp_path, monkeypatch):
+    root, other = tmp_path / "bundle", tmp_path / "other"
+    for path in (root, other):
+        put(path / "file")
+    monkeypatch.setattr(sandbox, "within", lambda path, root: True)  # as for Bundle and bundle
+    assert testbox._inside(root / "file", root) and testbox._inside(root, root)
+    assert not testbox._inside(other / "file", root) and not testbox._inside(tmp_path, root)
 
 
 @pytest.mark.parametrize("network", ("allow", True, False, 0))
@@ -341,15 +380,17 @@ def test_symlink_directory_is_not_walked(box):
     assert not testbox._remove_scratch(prepared.scratch)
 
 
-@pytest.mark.parametrize("case", ("relative copy", "absolute inside", "record parent", "escaping relative"))
+@pytest.mark.parametrize("case", ("relative copy", "absolute inside", "scratch", "records", "escaping relative"))
 def test_invalid_deny_roots(box, case):
     if case == "relative copy":
         requested = "extra"
         put(box.tree / requested)
     elif case == "absolute inside":
         requested = str(box.tree / "private")
-    elif case == "record parent":
+    elif case == "scratch":
         requested = str(box.settings.state_dir / "sandbox")
+    elif case == "records":
+        requested = str(box.home / testbox._RECORDS)
     else:
         requested = "../extra"
     box.configure(deny_roots=[requested])
@@ -378,17 +419,17 @@ def test_credential_locations_become_deny_roots(box, tmp_path, monkeypatch):
     moved = tmp_path.resolve() / "moved"
     moved.mkdir()
     for name in testbox._CREDENTIAL_ENV:
-        monkeypatch.setenv(name, str(moved / name))
+        monkeypatch.setenv(name, str(moved / f"sdk:{name}"))  # a path, not a list
     monkeypatch.setenv("KUBECONFIG", os.pathsep.join((str(moved / "one"), str(moved / "two"))))
     monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(moved / "config"))
-    box.settings.data["accounts"] = [{"name": "work", "codex_home": str(moved / "account")}]
+    box.settings.data["accounts"] = [{"name": "work", "codex_home": str(moved / "sdk:local" / "account")}]
     extra = box.home / ".codex-second"
     extra.mkdir()
     prepared = testbox.prepare(box.settings, box.tree, ("true",))
     denied = set(prepared.request.policy.deny_roots)
-    expected = {moved / name for name in testbox._CREDENTIAL_ENV} - {moved / "KUBECONFIG", moved / "AWS_CONFIG_FILE"}
-    expected |= {moved / "one", moved / "two", moved / "account", moved / "config" / "gh", extra,
+    expected = {moved / f"sdk:{name}" for name in testbox._CREDENTIAL_ENV if name != "AWS_CONFIG_FILE"}
+    expected |= {moved / "one", moved / "two", moved / "sdk:local" / "account", moved / "config" / "gh", extra,
                  config.user_dir().resolve(), *(box.home / name for name in testbox._CREDENTIALS)}
     assert expected <= denied, expected - denied
     assert Path(os.devnull) not in denied
@@ -494,8 +535,9 @@ def test_exact_environment_and_pinned_git_grants(box, tmp_path, monkeypatch):
     assert request.cwd == request.worktree == box.tree
     assert request.policy.write_roots == (box.tree, scratch)
     assert request.policy.hidden_roots == (box.settings.root.resolve(),)
-    assert request.record_directory == box.settings.state_dir.resolve() / "sandbox" / "records"
-    assert request.record_directory.parent == scratch.parent
+    # The same for every project of the user, and outside the configuration, which is a deny root.
+    assert request.record_directory == box.home / ".local" / "state" / "agent-harness" / "sandbox" / "records"
+    assert scratch.parent == box.settings.state_dir.resolve() / "sandbox"
     assert scratch.stat().st_mode & 0o777 == 0o700
     assert request.policy.timeout == 41 and request.policy.output_cap == 4 * 1024**2
     assert request.policy.rlimits == sandbox.RLimits(open_files=4096, file_size=1024**3)
@@ -538,6 +580,11 @@ def test_scratch_cleanup_is_symlink_safe_and_never_reuses_a_failed_path(box, mon
         readonly = scratch / "readonly"
         put(readonly / "clear")
         readonly.chmod(0o500)
+        locked = scratch / "locked" / "inner"
+        put(locked / "clear")
+        locked.chmod(0)
+        locked.parent.chmod(0)
+        scratch.chmod(0)
         return sandbox.ExecResult("completed", exit_code=0)
 
     expected_cancel = cancel
