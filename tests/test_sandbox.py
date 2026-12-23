@@ -70,6 +70,9 @@ def test_profile_invariants(tmp_path):
     assert "(allow file-read* (subpath \"/\"))" not in lines
     assert '(allow file-read-metadata (literal "/private"))' in lines
     assert '(allow file-read* file-write-data (literal "/dev/null"))' in lines
+    assert lines.index("(allow process-fork process-exec* sysctl-read)") < lines.index(
+        '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
+    )
     assert lines.index("(deny process-info*)") < lines.index("(allow process-info* (target self))")
     assert [line for line in lines if "allow signal" in line] == ["(allow signal (target same-sandbox))"]
     assert "(deny mach*)" in lines

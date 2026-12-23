@@ -132,7 +132,9 @@ def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tupl
     metadata = sorted(ancestors | set(_METADATA))
     rules = [
         "(version 1)", "(deny default)", "(allow process-fork process-exec* sysctl-read)",
+        # Another process's arguments and environment are hidden only when both denials are present.
         "(deny process-info*)", "(allow process-info* (target self))",
+        '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
         "(allow signal (target same-sandbox))", "(deny mach*)",
     ]
     rules.extend(_rule("allow", "file-read* file-map-executable", "subpath", path) for path in _SYSTEM_EXEC)

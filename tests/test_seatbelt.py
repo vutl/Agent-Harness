@@ -271,7 +271,7 @@ token = sys.argv[2].encode()
 call = c.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).sysctl
 call.argtypes = (c.POINTER(c.c_int), c.c_uint, c.c_void_p, c.POINTER(c.c_size_t), c.c_void_p, c.c_size_t)
 call.restype = c.c_int
-mib = (c.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, own fixture PID
+mib = (c.c_int * 3)(1, int(sys.argv[3]), pid)  # CTL_KERN, KERN_PROCARGS or KERN_PROCARGS2, own fixture PID
 buf = c.create_string_buffer(1024 * 1024)
 size = c.c_size_t(len(buf))
 rc = call(mib, len(mib), buf, c.byref(size), None, 0)
@@ -281,12 +281,14 @@ if rc == 0 and pid != __import__("os").getpid() and token not in buf.raw[:size.v
 """
 
 
-def test_outside_process_environment_is_hidden(world):
+@pytest.mark.parametrize("name", [38, 49], ids=["procargs", "procargs2"])
+def test_outside_process_environment_is_hidden(world, name):
     token = "AH_PROC_CONTROL=" + uuid.uuid4().hex
-    with subprocess.Popen(["/bin/sleep", "30"], env=dict([token.split("=", 1)])) as target:
+    with subprocess.Popen([_PYTHON, "-I", "-S", "-c", "import time; time.sleep(30)"],
+                          env=dict([token.split("=", 1)])) as target:
         try:
-            assert host(_PYTHON, "-I", "-S", "-c", _PROCARGS, target.pid, token).stdout == b"token-visible\n"
-            assert world.probe(_PROCARGS, target.pid, token) == b"token-hidden\n"
+            assert host(_PYTHON, "-I", "-S", "-c", _PROCARGS, target.pid, token, name).stdout == b"token-visible\n"
+            assert world.probe(_PROCARGS, target.pid, token, name) == b"token-hidden\n"
             assert target.poll() is None
         finally:
             target.terminate()
@@ -439,11 +441,12 @@ if os.fork() == 0:
             worker("chain-leaf.pid")
         worker("chain-middle.pid")
     worker("chain-root.pid")
-subprocess.Popen(["/usr/bin/nohup", python, "-I", "-S", "-c",
+# /usr/bin/nohup itself needs a Mach service and cannot start in the profile.
+subprocess.Popen(["/bin/sh", "-c", 'trap "" HUP; exec "$@"', "sh", python, "-I", "-S", "-c",
                   "import os, signal, time; from pathlib import Path; "
                   "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                  "Path('nohup.pid').write_text(str(os.getpid())); time.sleep(20)"])
-names = ("setsid", "double", "chain-leaf", "chain-middle", "chain-root", "nohup")
+                  "Path('no-hangup.pid').write_text(str(os.getpid())); time.sleep(20)"])
+names = ("setsid", "double", "chain-leaf", "chain-middle", "chain-root", "no-hangup")
 deadline = time.monotonic() + 6
 while not all(Path(name + ".pid").exists() and Path(name + ".pid").stat().st_size for name in names):
     if time.monotonic() >= deadline:

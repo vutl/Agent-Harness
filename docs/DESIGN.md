@@ -386,7 +386,8 @@ the vendor CLI's OS sandbox where the table says so. H12 is an unwired core.
 **Nothing uses it yet.** A future caller supplies an exact environment, a filesystem policy and a private
 record directory outside its worktree and filesystem roots. Darwin availability requires a passing self-test with
 live controls and an unconfined caller. A missing backend blocks the request. The network, loopback and
-Unix sockets are always denied: there is no setting that opens them. The environment passes through the launcher's
+Unix sockets are always denied: there is no setting that opens them. Programs that need a Mach service do not start,
+`nohup` among them. The environment passes through the launcher's
 argument vector, which other local users can list, so it must never hold a secret.
 
 The core writes a durable running record and scans each write root for links to files outside it before launching
