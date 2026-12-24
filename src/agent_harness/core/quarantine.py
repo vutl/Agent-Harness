@@ -262,9 +262,8 @@ def _blocking(record: Record) -> Record:
     return record
 
 
-def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()) -> list[Record]:
-    """Return overlapping active or quarantined executions, including records of unknown scope."""
-    directory = Path(directory)
+def _records(directory: Path) -> list[Record]:
+    """Every record. A directory that cannot be read gives one record of unknown scope."""
     try:
         _directory(directory)
     except FileNotFoundError:
@@ -272,9 +271,14 @@ def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()
     except (OSError, ValueError):
         return [Record(directory, None, "quarantined", reason="execution record directory is unsafe or unreadable")]
     try:
-        records = sorted(path for path in directory.iterdir() if path.suffix == ".json")
+        paths = sorted(path for path in directory.iterdir() if path.suffix == ".json")
     except OSError:
         return [Record(directory, None, "quarantined", reason="execution record directory cannot be listed")]
+    # An admission deletes clean records, perhaps since the listing: a name that is gone blocks nothing.
+    return [record for path in paths if (record := _read(path)).worktree is not None or os.path.lexists(path)]
+
+
+def _overlapping(records: list[Record], worktree: Path, write_roots: tuple[Path, ...]) -> list[Record]:
     roots = tuple(Path(path).resolve() for path in (worktree, *write_roots))
     inodes = set()
     for path in {parent for root in roots for parent in (root, *root.parents)}:
@@ -284,9 +288,14 @@ def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()
             continue
         if stat.S_ISDIR(info.st_mode):
             inodes.add(info.st_ino)
-    return [_blocking(record) for path in records if (record := _read(path)).state in ("running", "quarantined")
+    return [_blocking(record) for record in records if record.state in ("running", "quarantined")
             and (record.scope is None or any(inode in inodes or any(overlaps(root, recorded) for root in roots)
                                              for recorded, inode in record.scope))]
+
+
+def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()) -> list[Record]:
+    """Return overlapping active or quarantined executions, including records of unknown scope."""
+    return _overlapping(_records(Path(directory)), worktree, write_roots)
 
 
 def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, *,
@@ -299,7 +308,8 @@ def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, 
     if any(overlaps(state_directory, root) for root in roots):
         raise ValueError("execution record directory overlaps the write scope")
     with _locked(directory, cancel):
-        if check(directory, worktree, write_roots=roots[1:]):
+        records = _records(directory)
+        if _overlapping(records, worktree, roots[1:]):
             raise ValueError("write scope has an active or quarantined execution record")
         path = directory / f"{execution_id}.json"
         if os.path.lexists(path):
@@ -311,10 +321,10 @@ def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, 
         scope = tuple((root, root.stat().st_ino) for root in roots)
         record = Record(path, worktree, "running", pid, start, policy_hash, scope=scope)
         # Clean records have served their purpose. Kept, they would slow down every later admission.
-        for old in directory.glob("*.json"):
-            with suppress(OSError):
-                if _read(old).state == "clean":
-                    old.unlink()
+        for old in records:
+            if old.state == "clean":
+                with suppress(OSError):
+                    old.path.unlink()
         # The record directory itself may have been created by this call.
         _sync_directory(directory.parent)
         try:

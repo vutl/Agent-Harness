@@ -318,6 +318,20 @@ def test_admission_prunes_clean_records_only(tmp_path):
     assert [record.state for record in quarantine.check(state, trees[1])] == ["quarantined"]
 
 
+def test_record_deleted_after_the_listing_blocks_nothing(tmp_path, monkeypatch):
+    state, tree = tmp_path / "records", tmp_path / "tree"
+    tree.mkdir()
+    quarantine.finish(quarantine.begin(state, tree, "one", _DIGEST))
+    read = quarantine._read
+
+    def prune_first(path):
+        path.unlink(missing_ok=True)
+        return read(path)
+
+    monkeypatch.setattr(quarantine, "_read", prune_first)
+    assert quarantine.check(state, tree) == []
+
+
 def test_quarantine_failures_are_durable_and_malformed_records_block_globally(tmp_path):
     root = tmp_path.resolve()
     state, tree = root / "records", root / "worktree"

@@ -436,11 +436,11 @@ refuses. A refusal never falls back to a run on the host.
 
 | Rule | Function |
 |---|---|
-| Before and during a run, the host executes nothing that a worker can write. Its git calls on the worktree use `/usr/bin/git`, never one from PATH, fetch nothing, and are limited in time and output. A git before 2.45 blocks the run. | `gitops.bounded_process` |
+| Before and during a run, the host executes nothing that a worker can write. Its git calls on the worktree use `/usr/bin/git`, never one from PATH, get none of the harness's environment, fetch nothing, and are limited in time and output. A git before 2.45 blocks the run. | `gitops.bounded_process` |
 | There is one home directory: the account's. A `HOME` that names another one blocks the run. | `_home` |
-| A path from the configuration or the environment means what it means to the tool that uses it: `~` is expanded and `link/..` is resolved, not shortened. Relative paths are allowed only in `deny_roots`, inside the main checkout. | `_location`, `_configured` |
-| A refusal compares names and ignores case. A permission compares the directories themselves. | `sandbox.within`, `sandbox.overlaps`; `_inside` |
-| The harness keeps records and scratch in directories that belong to the harness user and that nobody else can open. Nobody else can write to the directories above them, up to the home directory or the state directory. Access control lists are not checked. | `_private_directory` |
+| A path from the configuration or the environment means what it means to the tool that uses it: `~` is expanded and `link/..` is resolved, not shortened. Of the test options only `deny_roots` may be relative, inside the main checkout. A credential location from a variable is denied both as written and with `~` expanded, because programs differ. | `_location`, `_configured` |
+| A refusal compares names and ignores case. A permission, or an exception to a refusal, compares the directories themselves. | `sandbox.within`, `sandbox.overlaps`; `_is`, `_inside` |
+| The harness keeps records and scratch in directories that belong to the harness user and that nobody else can open. Nobody else can write to the directories above them, up to the home directory or the state directory, none of them is a symlink, and none lies in a worktree. Access control lists are not checked. | `_private_directory`, `_registered` |
 | What a worker can change is checked twice: before the policy is built and again once the run has reserved the worktree. | `_registered`, `_check_contents` |
 
 **Access.** The worktree needs an intact git pin and no populated gitlinks. The worktree and fresh per-run scratch are
@@ -449,8 +449,8 @@ writable. The worktree's git admin data and the common `HEAD`, `config`, `packed
 get layout-based read grants from the harness PATH, with the Apple developer bin after the user's tools. A tool symlink
 that lies outside every granted directory is recreated in scratch, because the core grants only resolved paths.
 Credential paths and extra deny roots override read grants. Credential paths include the locations that the harness's
-Codex accounts and the usual variables (`CODEX_HOME`, `GH_CONFIG_DIR`, `KUBECONFIG` and others) name. A relative deny
-path that also exists in the writable worktree blocks the run.
+Codex accounts, the token files of its gateways and providers, and the usual variables (`CODEX_HOME`, `GH_CONFIG_DIR`,
+`KUBECONFIG` and others) name. A relative deny path that also exists in the writable worktree blocks the run.
 
 **Secrets in git.** The whole object store is readable: a secret that was ever committed or only staged, in any
 worktree, stays readable until git prunes it. The common git config is readable too. The missing network does not

@@ -56,14 +56,18 @@ class Prepared:
     verify: Callable[[], None]  # repeats the worktree checks once no other run can change the worktree
 
 
-def _same(left: Path, right: Path) -> bool:
-    return sandbox.within(left, right) and sandbox.within(right, left)
+def _is(path: Path, other: Path) -> bool:
+    """True when both resolved paths are the same existing file or directory."""
+    try:
+        return os.path.samestat(path.lstat(), other.lstat())
+    except OSError:
+        return False
 
 
 def _inside(path: Path, root: Path) -> bool:
     """True for a resolved path in ``root`` itself. ``within`` also accepts a root spelled in another case, which is
-    another directory on a case-sensitive volume: right for a refusal, wrong for a permission."""
-    return any(os.path.samefile(parent, root) for parent in (path, *path.parents))
+    another directory on a case-sensitive volume: right for a refusal, wrong for a permission or an exception."""
+    return any(_is(parent, root) for parent in (path, *path.parents))
 
 
 @dataclass(frozen=True)
@@ -74,10 +78,10 @@ class _Scope:
 
     def narrow(self, path: Path) -> Path:
         root = sandbox.real_path(path)
-        if any(_same(root, broad) for broad in _BROAD_ROOTS) or sandbox.within(self.home, root):
+        if any(sandbox.within(broad, root) for broad in (*_BROAD_ROOTS, self.home)):
             raise PolicyRefused(f"{path} resolves to {root}, which is too broad; select the installation or binary")
         if sandbox.within(root, _HOMEBREW) and not any(
-            sandbox.within(root, _HOMEBREW / name) for name in _BREW_READS
+            _inside(root, _HOMEBREW / name) for name in _BREW_READS
         ):
             raise PolicyRefused(f"{path} resolves to {root}, outside the supported Homebrew tool paths")
         return root
@@ -102,24 +106,31 @@ class _Scope:
 
 def _in_checkout(path: Path) -> bool:
     # Homebrew may manage its prefix through Git. The bounded Homebrew layout is handled separately.
-    return any(not _same(parent, _HOMEBREW) and os.path.lexists(parent / ".git") for parent in (path, *path.parents))
+    return any(not _is(parent, _HOMEBREW) and os.path.lexists(parent / ".git") for parent in (path, *path.parents))
 
 
-def _credential_roots(home: Path, accounts: object = None) -> tuple[Path, ...]:
+def _tables(value: object) -> list[dict]:
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return [item for item in items if isinstance(item, dict)]
+
+
+def _credential_roots(home: Path, checkout: Path, data: dict) -> tuple[Path, ...]:
     paths = [home / name for name in _CREDENTIALS]
     moved = [value for name in _CREDENTIAL_ENV if (value := os.environ.get(name))]
     if config_home := os.environ.get("XDG_CONFIG_HOME"):
         moved.append(os.path.join(config_home, "gh"))
     moved.extend(filter(None, os.environ.get("KUBECONFIG", "").split(os.pathsep)))  # the only list among them
-    if isinstance(accounts, list):
-        moved.extend(account["codex_home"] for account in accounts
-                     if isinstance(account, dict) and isinstance(account.get("codex_home"), str))
-    for path in map(_location, moved):
+    # A shell expands ~ in a variable and some programs do too, others take it literally: protect both.
+    places = [place for value in moved for place in (Path.cwd() / value, _location(value))]
+    for tables, key in (("accounts", "codex_home"), ("gateways", "token_file"), ("providers", "token_file")):
+        places.extend(_location(value, checkout) for table in _tables(data.get(tables))
+                      if isinstance(value := table.get(key), str) and value)
+    for path in places:
         if path.is_dir() or path.is_file() or not path.exists():  # not /dev/null, which every program needs
             paths.append(path)
     if home.is_dir():
         paths.extend(sorted(path for path in home.iterdir() if path.name.casefold().startswith((".codex", ".claude"))))
-    paths.append(_location(user_dir()))
+    paths.append(Path.cwd() / user_dir())
     return tuple(dict.fromkeys(sandbox.real_path(path, missing=True) for path in paths))
 
 
@@ -130,7 +141,7 @@ def _home() -> Path:
         home = sandbox.real_path(pwd.getpwuid(os.getuid()).pw_dir)
     except KeyError as exc:
         raise PolicyRefused("the harness user has no account entry, and so no home directory") from exc
-    if not _same(home, sandbox.real_path(Path.home(), missing=True)):
+    if not _is(home, sandbox.real_path(Path.home(), missing=True)):
         raise PolicyRefused(f"HOME names {Path.home()}, but the home directory of this account is {home}; unset HOME")
     return home
 
@@ -153,7 +164,8 @@ def _private_directory(base: Path, path: Path) -> Path:
     """Create ``path`` for the harness user alone. Nobody else may write to a directory from ``base`` down to it, or
     they could put another one in its place."""
     path = sandbox.real_path(path, missing=True, no_symlinks=True)
-    for directory in reversed([path, *(parent for parent in path.parents if sandbox.within(parent, base))]):
+    chain = [path, *path.parents]
+    for directory in reversed(chain[:chain.index(base) + 1]):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = directory.lstat()
         others = 0o077 if directory == path else 0o022
@@ -243,7 +255,7 @@ def _dependency(options: dict, scope: _Scope) -> tuple[Path | None, bool, Path |
         if not bin_path.is_dir() or not _inside(sandbox.real_path(bin_path), bundle):
             raise PolicyRefused(f"{bin_path} must be a directory inside dependency_dir; recreate the venv")
         bin_dir = sandbox.real_path(home)
-        if not any(_same(bin_dir, sandbox.real_path(path)) for path in _BASE_PATH):
+        if not any(_is(bin_dir, sandbox.real_path(path)) for path in _BASE_PATH):
             prefix = _python_prefix(bin_dir)
             if prefix is None:
                 raise PolicyRefused(f"{cfg} names an unsupported Python installation at {bin_dir}; recreate the venv")
@@ -313,13 +325,13 @@ def _scan_dependencies(tree: Path, bundle: Path | None) -> None:
 
 def _brew_roots(scope: _Scope) -> tuple[Path, ...]:
     return tuple(root for name in _BREW_READS if (root := scope.derived(_HOMEBREW / name)) is not None
-                 and sandbox.within(root, _HOMEBREW))
+                 and _inside(root, _HOMEBREW))
 
 
 def _tool_roots(scope: _Scope, name: str, entry: Path, binary: Path) -> tuple[Path, ...]:
-    if sandbox.within(binary, _HOMEBREW):
+    if _inside(binary, _HOMEBREW):
         brew = _brew_roots(scope)
-        return (*brew, binary) if any(sandbox.within(binary, root) for root in brew) else ()
+        return (*brew, binary) if any(_inside(binary, root) for root in brew) else ()
     if name in ("node", "npm"):
         modules = [path.parent.parent / "lib" / "node_modules" for path in (entry, binary)
                    if path.parent.name == "bin"]
@@ -333,7 +345,7 @@ def _tool_roots(scope: _Scope, name: str, entry: Path, binary: Path) -> tuple[Pa
 
 
 def _other_venv(path: Path, bundle: Path | None) -> bool:
-    return any(os.path.lexists(parent / "pyvenv.cfg") and (bundle is None or not sandbox.within(parent, bundle))
+    return any(os.path.lexists(parent / "pyvenv.cfg") and (bundle is None or not _inside(parent, bundle))
                for parent in path.parents)
 
 
@@ -383,7 +395,7 @@ def _toolchain(options: dict, scope: _Scope, first: str, bundle: Path | None
             grants = _tool_roots(scope, name, entry, binary)
             if not grants:
                 continue
-            if resolved_dir in _BASE_PATH or (developer is not None and sandbox.within(resolved_dir, developer)):
+            if resolved_dir in _BASE_PATH or (developer is not None and _inside(resolved_dir, developer)):
                 continue
             reads.extend(grants)
             directories[directory] = resolved_dir
@@ -392,7 +404,7 @@ def _toolchain(options: dict, scope: _Scope, first: str, bundle: Path | None
             break
     # The core grants only resolved paths, so a link outside every granted directory cannot be followed.
     links = {name: binary for name, (entry, binary) in symlinked.items()
-             if not any(root.is_dir() and sandbox.within(entry, root) for root in reads)}
+             if not any(root.is_dir() and _inside(entry.parent, root) for root in reads)}
     ordered = dict.fromkeys(directories[path] for path in search if path in directories)
     return tuple(reads), tuple(ordered), developer, uv_install, links
 
@@ -486,8 +498,9 @@ def _remove_scratch(scratch: Path) -> str:
     return ""
 
 
-def _registered(checkout: Path, state: Path, tree: Path) -> tuple[gitops.WorktreePin, tuple[Path, ...]]:
-    """Which worktree this is: its verified git pin and its peers."""
+def _registered(checkout: Path, state: Path, tree: Path,
+                private: tuple[Path, ...]) -> tuple[gitops.WorktreePin, tuple[Path, ...]]:
+    """Which worktree this is: its verified git pin and its peers. No worker may write to ``private``."""
     pin = gitops.verified_worktree_pin(tree, root=checkout)
     # Compare the directories, not their names: on a case-sensitive volume Tree and tree are two.
     if pin is None or not tree.is_dir() or not os.path.samefile(tree, pin.worktree):
@@ -496,7 +509,8 @@ def _registered(checkout: Path, state: Path, tree: Path) -> tuple[gitops.Worktre
     if (sandbox.within(checkout, tree) or sandbox.within(state, tree)
             or any(sandbox.overlaps(tree, path) for path in (pin.common, *peers))
             or any(sandbox.overlaps(path, pin.common) for path in peers)
-            or sandbox.overlaps(state, pin.common)):
+            or sandbox.overlaps(state, pin.common)
+            or any(sandbox.overlaps(path, root) for path in private for root in (tree, *peers))):
         raise PolicyRefused(f"{tree} or its state overlaps shared git data or another checkout; use a fresh tree")
     return pin, peers
 
@@ -523,19 +537,18 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         tree = sandbox.real_path(worktree)
         state = checkout / settings.state_dir.relative_to(settings.root)
         state = sandbox.real_path(state, missing=True, no_symlinks=True)
-        pin, peers = _registered(checkout, state, tree)
-
-        parent = state / "sandbox"
         home = _home()
+        parent, records = state / "sandbox", home / _RECORDS
+        pin, peers = _registered(checkout, state, tree, (parent, records))
         # One for all projects of the user: a run must see the reservation and the quarantine of any other.
-        records = _private_directory(home, (home / _RECORDS).parent) / Path(_RECORDS).name
-        credentials = _credential_roots(home, settings.data.get("accounts"))
+        records = _private_directory(home, records)
+        credentials = _credential_roots(home, checkout, settings.data)
         denies = _denies(options, checkout, tree, credentials, (records.parent, parent))
         scope = _Scope(home, checkout, (state, records.parent, pin.common, tree, *peers, *credentials))
         bundle, venv, base, modules = _dependency(options, scope)
         _check_contents(options, tree, bundle)
         reads, tool_path, developer, uv_install, links = _toolchain(options, scope, first, bundle)
-        if base is not None and sandbox.within(base, _HOMEBREW):
+        if base is not None and _inside(base, _HOMEBREW):
             reads = (*reads, *_brew_roots(scope))  # its libraries live elsewhere in the prefix
         reads = (*_git_reads(pin), *reads, *(path for path in (bundle, base) if path is not None))
         timeout = tests_timeout(settings)
@@ -549,7 +562,7 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         denies = (*denies, *(pin.git_dir / name for name in ("hooks", "logs", "modules")))
         policy = sandbox.ExecPolicy(
             read_roots=tuple(dict.fromkeys(reads)), write_roots=(tree, scratch), deny_roots=denies,
-            hidden_roots=(home if sandbox.within(checkout, home) else checkout,),
+            hidden_roots=(home if _inside(checkout, home) else checkout,),
             env=env, timeout=timeout, output_cap=4 * 1024 * 1024,
             rlimits=sandbox.RLimits(open_files=4096, file_size=1024 * 1024 * 1024),
         )
@@ -558,12 +571,15 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
 
         def verify() -> None:
             try:
-                changed = _registered(checkout, state, tree)[0] != pin
+                now, others = _registered(checkout, state, tree, (parent, records))
+                if now != pin:
+                    raise PolicyRefused(f"{tree} was registered again while its tests were being prepared; try again")
+                # A worktree created since then is fine, but not inside something this run may read.
+                if any(sandbox.overlaps(path, root) for path in others for root in policy.read_roots):
+                    raise PolicyRefused("a new worktree overlaps what this run may read; try again")
                 _check_contents(options, tree, bundle)
             except gitops.GitError as exc:
                 raise PolicyRefused(f"cannot verify the worktree: {exc}") from exc
-            if changed:
-                raise PolicyRefused(f"{tree} was registered again while its tests were being prepared; try again")
 
         return Prepared(sandbox.validate_request(request), scratch, verify)
     except (OSError, ValueError, TypeError, OverflowError, gitops.GitError) as exc:

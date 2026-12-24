@@ -161,9 +161,8 @@ def test_the_verified_directory_is_the_one_that_gets_the_grant(box, monkeypatch)
     verified = gitops.verified_worktree_pin
     monkeypatch.setattr(gitops, "verified_worktree_pin",
                         lambda tree, **options: replace(verified(tree, **options), worktree=box.other))
-    monkeypatch.setattr(testbox, "_same", lambda left, right: True)
     with pytest.raises(testbox.PolicyRefused, match="registered harness worktree"):
-        testbox._registered(box.settings.root.resolve(), box.settings.state_dir.resolve(), box.tree)
+        testbox._registered(box.settings.root.resolve(), box.settings.state_dir.resolve(), box.tree, ())
 
 
 @pytest.mark.parametrize("entry", ("", "bin", "worktree", "peer", "checkout"))
@@ -195,7 +194,7 @@ def test_harness_directories_must_be_private(box):
     assert records == box.home / testbox._RECORDS
     assert not testbox._remove_scratch(prepared.scratch)
     state = box.settings.state_dir
-    leaves, above = (records.parent, state / "sandbox"), (records.parents[2], state)
+    leaves, above = (records, state / "sandbox"), (records.parent, records.parents[2], state)
     for path, mode in (*((path, 0o750) for path in leaves), *((path, 0o770) for path in above)):
         before = path.stat().st_mode & 0o777
         path.chmod(mode)
@@ -203,6 +202,37 @@ def test_harness_directories_must_be_private(box):
             testbox.prepare(box.settings, box.tree, ("true",))
         path.chmod(before)
     assert not testbox._remove_scratch(testbox.prepare(box.settings, box.tree, ("true",)).scratch)
+
+
+@pytest.mark.parametrize("name", ("records", "scratch"))
+def test_harness_directories_are_not_symlinks_and_not_in_a_worktree(box, tmp_path, monkeypatch, name):
+    own = box.home / testbox._RECORDS if name == "records" else box.settings.state_dir.resolve() / "sandbox"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.symlink_to(elsewhere)
+    with pytest.raises(testbox.PolicyRefused, match="symlink"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+    assert not any(elsewhere.iterdir())
+    own.unlink()
+    monkeypatch.setattr(gitops, "sibling_worktrees", lambda _: (own,))  # as registered there by a person
+    with pytest.raises(testbox.PolicyRefused, match="its state overlaps"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+    assert not own.exists()
+
+
+def test_worktree_created_during_preparation_must_not_be_readable(box, tmp_path, monkeypatch):
+    tool = put(tmp_path.resolve() / "tools" / "sdk" / "file").parent
+    box.configure(toolchain_roots=[str(tool)])
+    prepared = testbox.prepare(box.settings, box.tree, ("true",))
+    siblings = gitops.sibling_worktrees
+    new = tmp_path.resolve() / "new"
+    monkeypatch.setattr(gitops, "sibling_worktrees", lambda pin: (*siblings(pin), new))
+    prepared.verify()
+    new = tool / "new"
+    with pytest.raises(testbox.PolicyRefused, match="new worktree overlaps"):
+        prepared.verify()
+    assert not testbox._remove_scratch(prepared.scratch)
 
 
 def test_configured_paths_expand_the_home_directory(box):
@@ -270,15 +300,16 @@ def test_host_git_is_bounded_in_output_and_time(box, tmp_path, monkeypatch):
     with pytest.raises(gitops.GitError, match="exceeded its limit"):
         gitops.bounded_process("ls-files", cwd=box.tree)
     assert time.monotonic() - start < 20
-    # A pipe that always has more to read does not extend the time either.
-    noisy = executable(tmp_path / "noisy-git")
-    noisy.write_text("#!/bin/sh\nwhile :; do echo x; sleep 0.01; done\n")
-    with monkeypatch.context() as patch:
-        patch.setattr(gitops, "_HOST_GIT", str(noisy))
-        start = time.monotonic()
-        with pytest.raises(gitops.GitError, match="exceeded its limit"):
-            gitops.bounded_process("ls-files", cwd=box.tree)
-        assert time.monotonic() - start < 20
+    # Time that ran out counts even when output, or its end, is there to read.
+    for script, clock in (("echo x", (0, 2)), ("exit 0", (0, 0, 2))):
+        ready = executable(tmp_path / "ready-git")
+        ready.write_text(f"#!/bin/sh\n{script}\n")
+        times = iter(clock)
+        with monkeypatch.context() as patch:
+            patch.setattr(gitops, "_HOST_GIT", str(ready))
+            patch.setattr(gitops, "time", SimpleNamespace(monotonic=lambda times=times: next(times, 2)))
+            with pytest.raises(gitops.GitError, match="exceeded its limit"):
+                gitops.bounded_process("ls-files", cwd=box.tree)
     pid = int((tmp_path / "pid").read_text())
     for _ in range(100):  # init reaps it
         try:
@@ -288,6 +319,17 @@ def test_host_git_is_bounded_in_output_and_time(box, tmp_path, monkeypatch):
         time.sleep(0.05)
     else:
         pytest.fail("the child that held the pipe survived")
+
+
+def test_host_git_gets_no_environment_of_the_harness(box, tmp_path, monkeypatch):
+    printer = executable(tmp_path / "printer")
+    printer.write_text("#!/bin/sh\nexec /usr/bin/env\n")
+    monkeypatch.setattr(gitops, "_HOST_GIT", str(printer))
+    for name in ("LD_LIBRARY_PATH", "LD_PRELOAD", "GIT_EXEC_PATH", "GIT_TRACE", "DEVELOPER_DIR"):
+        monkeypatch.setenv(name, "")
+    lines = gitops.bounded_process("ls-files", cwd=box.tree).stdout.splitlines()
+    names = {line.partition("=")[0] for line in lines} - {"PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
+    assert names == {*gitops._BOUNDED_ENV, "PATH", "GIT_CONFIG_GLOBAL"}
 
 
 def test_pointer_replaced_by_a_fifo_after_its_check_does_not_block(box, monkeypatch):
@@ -479,11 +521,17 @@ def test_credential_locations_become_deny_roots(box, tmp_path, monkeypatch):
     (moved / "link").symlink_to(tmp_path / "sdk" / "bin")
     box.settings.data["accounts"] = [{"name": "work", "codex_home": str(moved / "sdk:local" / "account")},
                                      {"name": "linked", "codex_home": f"{moved}/link/../account"}]
+    monkeypatch.setenv("NETRC", "~/moved-netrc")  # one program expands it, another does not
+    box.settings.data["gateways"] = {"local": {"token_file": "secrets/gateway.env"}}
+    box.settings.data["providers"] = {"other": {"token_file": "~/provider.env"}, "none": {"token_file": ""}}
     extra = box.home / ".codex-second"
     extra.mkdir()
     prepared = testbox.prepare(box.settings, box.tree, ("true",))
     denied = set(prepared.request.policy.deny_roots)
-    expected = {moved / f"sdk:{name}" for name in testbox._CREDENTIAL_ENV if name != "AWS_CONFIG_FILE"}
+    expected = {moved / f"sdk:{name}" for name in testbox._CREDENTIAL_ENV
+                if name not in ("AWS_CONFIG_FILE", "NETRC")}
+    expected |= {box.home / "moved-netrc", (Path.cwd() / "~" / "moved-netrc").resolve(), box.home / "provider.env",
+                 box.settings.root.resolve() / "secrets" / "gateway.env"}
     expected |= {tmp_path.resolve() / "sdk" / "account", moved / "one", moved / "two",
                  moved / "sdk:local" / "account", moved / "config" / "gh", extra,
                  config.user_dir().resolve(), *(box.home / name for name in testbox._CREDENTIALS)}
@@ -537,7 +585,7 @@ def test_toolchain_derivation_from_synthetic_layouts(box, tmp_path, monkeypatch)
     monkeypatch.setattr(testbox, "_search_path", lambda: (
         venv / "bin", other_checkout / "bin", outside, node / "bin", python / "bin", brew / "bin",
     ))
-    credentials = testbox._credential_roots(box.home)
+    credentials = testbox._credential_roots(box.home, box.settings.root.resolve(), {})
     scope = testbox._Scope(box.home, box.settings.root.resolve(), (box.settings.state_dir.resolve(), *credentials))
     reads, paths, selected, managed, links = testbox._toolchain({}, scope, "runner", None)
     assert links == {"npm": npm}  # node/bin is not granted; brew/bin is, so its uv link needs no copy
@@ -636,11 +684,6 @@ def test_scratch_cleanup_is_symlink_safe_and_never_reuses_a_failed_path(box, mon
         readonly = scratch / "readonly"
         put(readonly / "clear")
         readonly.chmod(0o500)
-        if os.chmod in os.supports_follow_symlinks:  # as on macOS; elsewhere such scratch is reported and kept
-            locked = scratch / "locked" / "inner"
-            put(locked / "clear")
-            for path in (locked, locked.parent, scratch):
-                path.chmod(0)
         return sandbox.ExecResult("completed", exit_code=0)
 
     expected_cancel = cancel
@@ -658,6 +701,19 @@ def test_scratch_cleanup_is_symlink_safe_and_never_reuses_a_failed_path(box, mon
     assert third.exit_code == 0 and len(set(visited)) == 3
     assert visited[1].exists() and not visited[2].exists() and outside.read_text() == "keep"
     assert not remove(visited[1])
+
+
+def test_scratch_that_nobody_can_open_is_repaired_or_reported(tmp_path):
+    scratch = tmp_path / "scratch"
+    locked = scratch / "locked"
+    put(locked / "inner" / "file")
+    locked.chmod(0)
+    reason = testbox._remove_scratch(scratch)
+    if os.chmod in os.supports_follow_symlinks:  # as on macOS
+        assert not reason and not scratch.exists()
+    else:
+        assert str(scratch) in reason and locked.is_dir()
+        locked.chmod(0o700)
 
 
 def test_quarantine_keeps_scratch_and_unavailable_backend_does_not(box, monkeypatch):

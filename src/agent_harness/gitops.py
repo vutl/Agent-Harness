@@ -70,6 +70,8 @@ _SUBMODULE_CONFIG = ("-c", "diff.ignoreSubmodules=all", "-c", "submodule.recurse
                      "-c", "fetch.recurseSubmodules=no")
 # For ``bounded_process``: the system's own. PATH and user-installed links can lead to files that a worker writes to.
 _HOST_GIT = "/usr/bin/git"
+_BOUNDED_ENV = ("GIT_CONFIG_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS", "GIT_LITERAL_PATHSPECS", "GIT_DIR", "GIT_COMMON_DIR",
+                "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES")
 _BOUNDED_SECONDS = 10
 _BOUNDED_BYTES = 64 * 1024 * 1024
 NESTED_REASON = "nested repository or submodule"
@@ -417,9 +419,9 @@ def bounded_process(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     if not os.access(_HOST_GIT, os.X_OK):
         raise GitError(f"no git at {_HOST_GIT}")
     argv, env = _git_call(args, cwd)
-    for name in ("GIT_EXEC_PATH", "DEVELOPER_DIR"):
-        env.pop(name, None)
-    env["PATH"] = "/usr/bin:/bin"
+    # Nothing else of the environment: a loader path, for one, could name a directory that a worker writes to.
+    env = {name: env[name] for name in _BOUNDED_ENV if name in env}
+    env.update(PATH="/usr/bin:/bin", GIT_CONFIG_GLOBAL=os.devnull)
     deadline = time.monotonic() + _BOUNDED_SECONDS
     data = bytearray()
     process = subprocess.Popen([_HOST_GIT, "--no-lazy-fetch", *argv[1:]], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -432,11 +434,9 @@ def bounded_process(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
                 data += chunk
                 if len(data) > _BOUNDED_BYTES:
                     break
-                if not chunk:
-                    code = process.wait(max(0, deadline - time.monotonic()))
-                    if time.monotonic() < deadline:
-                        return subprocess.CompletedProcess(argv, code, os.fsdecode(bytes(data)), "")
-                    break
+                if not chunk and (left := deadline - time.monotonic()) > 0:
+                    code = process.wait(left)
+                    return subprocess.CompletedProcess(argv, code, os.fsdecode(bytes(data)), "")
     except subprocess.TimeoutExpired:
         pass
     finally:
