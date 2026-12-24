@@ -332,6 +332,31 @@ def test_record_deleted_after_the_listing_blocks_nothing(tmp_path, monkeypatch):
     assert quarantine.check(state, tree) == []
 
 
+def test_record_that_cannot_be_looked_up_still_blocks(tmp_path, monkeypatch):
+    state, tree = tmp_path / "records", tmp_path / "tree"
+    tree.mkdir()
+    record = quarantine.begin(state, tree, "one", _DIGEST)
+    quarantine.finish(record, reason="survivor")
+    real_open, lstat = os.open, Path.lstat
+
+    def broken_open(path, *args, **kwargs):
+        if path == record.path:
+            raise OSError(errno.EIO, "injected")
+        return real_open(path, *args, **kwargs)
+
+    def broken_lstat(path):
+        if path == record.path:
+            raise OSError(errno.EIO, "injected")
+        return lstat(path)
+
+    monkeypatch.setattr(quarantine.os, "open", broken_open)
+    monkeypatch.setattr(Path, "lstat", broken_lstat)
+    blocked, = quarantine.check(state, tree)
+    assert blocked.state == "quarantined" and blocked.scope is None
+    with pytest.raises(ValueError, match="quarantined"):
+        quarantine.begin(state, tree, "two", _DIGEST)
+
+
 def test_quarantine_failures_are_durable_and_malformed_records_block_globally(tmp_path):
     root = tmp_path.resolve()
     state, tree = root / "records", root / "worktree"

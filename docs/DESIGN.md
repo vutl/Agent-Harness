@@ -452,6 +452,10 @@ Credential paths and extra deny roots override read grants. Credential paths inc
 Codex accounts, the token files of its gateways and providers, and the usual variables (`CODEX_HOME`, `GH_CONFIG_DIR`,
 `KUBECONFIG` and others) name. A relative deny path that also exists in the writable worktree blocks the run.
 
+**Trusted input.** The user's configuration, environment and installed tools are trusted. The policy does not detect a
+configured tool or credential path that leads through a worker's worktree, or a worktree of another project that was
+placed around the records or the scratch of this one.
+
 **Secrets in git.** The whole object store is readable: a secret that was ever committed or only staged, in any
 worktree, stays readable until git prunes it. The common git config is readable too. The missing network does not
 contain such a secret, because test output goes back to the models that work on the task. Slice 3 redacts secrets it

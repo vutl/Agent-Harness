@@ -221,6 +221,14 @@ def test_harness_directories_are_not_symlinks_and_not_in_a_worktree(box, tmp_pat
     assert not own.exists()
 
 
+def test_harness_directory_is_the_one_that_was_checked(tmp_path, monkeypatch):
+    base = tmp_path.resolve()
+    monkeypatch.setattr(sandbox, "real_path", lambda path, **options: base / "elsewhere")  # a link put there meanwhile
+    with pytest.raises(testbox.PolicyRefused, match="symlink"):
+        testbox._private_directory(base, base / "own")
+    assert not any(base.iterdir())
+
+
 def test_worktree_created_during_preparation_must_not_be_readable(box, tmp_path, monkeypatch):
     tool = put(tmp_path.resolve() / "tools" / "sdk" / "file").parent
     box.configure(toolchain_roots=[str(tool)])
@@ -520,7 +528,9 @@ def test_credential_locations_become_deny_roots(box, tmp_path, monkeypatch):
     (tmp_path / "sdk" / "bin").mkdir(parents=True)
     (moved / "link").symlink_to(tmp_path / "sdk" / "bin")
     box.settings.data["accounts"] = [{"name": "work", "codex_home": str(moved / "sdk:local" / "account")},
-                                     {"name": "linked", "codex_home": f"{moved}/link/../account"}]
+                                     {"name": "linked", "codex_home": f"{moved}/link/../account"},
+                                     {"name": "relative", "codex_home": "accounts/one"}]
+    monkeypatch.chdir(moved)  # accounts are read from here, token files from the checkout
     monkeypatch.setenv("NETRC", "~/moved-netrc")  # one program expands it, another does not
     box.settings.data["gateways"] = {"local": {"token_file": "secrets/gateway.env"}}
     box.settings.data["providers"] = {"other": {"token_file": "~/provider.env"}, "none": {"token_file": ""}}
@@ -530,7 +540,8 @@ def test_credential_locations_become_deny_roots(box, tmp_path, monkeypatch):
     denied = set(prepared.request.policy.deny_roots)
     expected = {moved / f"sdk:{name}" for name in testbox._CREDENTIAL_ENV
                 if name not in ("AWS_CONFIG_FILE", "NETRC")}
-    expected |= {box.home / "moved-netrc", (Path.cwd() / "~" / "moved-netrc").resolve(), box.home / "provider.env",
+    expected |= {moved / "accounts" / "one", box.home / "moved-netrc",
+                 (Path.cwd() / "~" / "moved-netrc").resolve(), box.home / "provider.env",
                  box.settings.root.resolve() / "secrets" / "gateway.env"}
     expected |= {tmp_path.resolve() / "sdk" / "account", moved / "one", moved / "two",
                  moved / "sdk:local" / "account", moved / "config" / "gh", extra,

@@ -122,8 +122,10 @@ def _credential_roots(home: Path, checkout: Path, data: dict) -> tuple[Path, ...
     moved.extend(filter(None, os.environ.get("KUBECONFIG", "").split(os.pathsep)))  # the only list among them
     # A shell expands ~ in a variable and some programs do too, others take it literally: protect both.
     places = [place for value in moved for place in (Path.cwd() / value, _location(value))]
-    for tables, key in (("accounts", "codex_home"), ("gateways", "token_file"), ("providers", "token_file")):
-        places.extend(_location(value, checkout) for table in _tables(data.get(tables))
+    # Each as its reader in ``engines`` and ``core.providers`` finds it.
+    for tables, key, base in (("accounts", "codex_home", None), ("gateways", "token_file", checkout),
+                              ("providers", "token_file", checkout)):
+        places.extend(_location(value, base) for table in _tables(data.get(tables))
                       if isinstance(value := table.get(key), str) and value)
     for path in places:
         if path.is_dir() or path.is_file() or not path.exists():  # not /dev/null, which every program needs
@@ -163,7 +165,8 @@ def _configured(name: str, entry: str, base: Path | None = None) -> Path:
 def _private_directory(base: Path, path: Path) -> Path:
     """Create ``path`` for the harness user alone. Nobody else may write to a directory from ``base`` down to it, or
     they could put another one in its place."""
-    path = sandbox.real_path(path, missing=True, no_symlinks=True)
+    if sandbox.real_path(path, missing=True, no_symlinks=True) != path:  # else other directories would be checked
+        raise PolicyRefused(f"{path} must not lead through a symlink")
     chain = [path, *path.parents]
     for directory in reversed(chain[:chain.index(base) + 1]):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)

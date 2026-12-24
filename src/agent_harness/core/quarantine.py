@@ -262,6 +262,16 @@ def _blocking(record: Record) -> Record:
     return record
 
 
+def _gone(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass  # it may still be there
+    return False
+
+
 def _records(directory: Path) -> list[Record]:
     """Every record. A directory that cannot be read gives one record of unknown scope."""
     try:
@@ -275,7 +285,7 @@ def _records(directory: Path) -> list[Record]:
     except OSError:
         return [Record(directory, None, "quarantined", reason="execution record directory cannot be listed")]
     # An admission deletes clean records, perhaps since the listing: a name that is gone blocks nothing.
-    return [record for path in paths if (record := _read(path)).worktree is not None or os.path.lexists(path)]
+    return [record for path in paths if (record := _read(path)).worktree is not None or not _gone(path)]
 
 
 def _overlapping(records: list[Record], worktree: Path, write_roots: tuple[Path, ...]) -> list[Record]:
