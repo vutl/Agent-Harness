@@ -4,6 +4,7 @@ import ctypes
 import errno
 import json
 import os
+import resource
 import select
 import selectors
 import signal
@@ -16,7 +17,8 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack, closing, suppress
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
@@ -45,13 +47,18 @@ _METADATA = ("/tmp", "/var", "/etc", "/private")
 _SCAN_ENTRIES = 200_000
 _SCAN_SECONDS = 5
 _STARTUP_SECONDS = 5
-_CLEANUP_SECONDS = 3
+_CLEANUP_SECONDS = 30
+_FILL_SECONDS = 0.3
 _OUTPUT_SECONDS = 2
+_PROCESS_RESERVE = 128  # processes that the user can still start while a run uses all of its own
+_PROCESS_MINIMUM = 64
+_PROCESS_MARGIN = 64  # the user's own programs come and go during a cleanup
 _INVOKED_PYTHON = Path(os.path.abspath(sys.executable))
 _PYTHON = _INVOKED_PYTHON.resolve()
 _PACKAGE = Path(__file__).absolute().parents[1]
 _SELF_TEST_LOCK = threading.Lock()
-_SELF_TEST_FAILURE: str | None = None  # None: not run yet, "": passed
+_SELF_TEST_FAILURE: str | None = None  # None: not run yet, "": passed, otherwise why the last one failed
+_SELF_TESTS = 0
 
 
 def _reset_self_test() -> None:
@@ -76,16 +83,15 @@ import resource
 import sys
 
 def limit(name, value):
-    if value == "-":
-        return
     kind = getattr(resource, name)
     requested = int(value)
-    soft, hard = resource.getrlimit(kind)
-    ceiling = min(bound for bound in (requested, soft, hard) if bound != resource.RLIM_INFINITY)
+    _, hard = resource.getrlimit(kind)
+    ceiling = requested if hard == resource.RLIM_INFINITY else min(requested, hard)
     resource.setrlimit(kind, (ceiling, ceiling))
 
 for name, value in zip(("RLIMIT_CORE", "RLIMIT_NOFILE", "RLIMIT_FSIZE", "RLIMIT_NPROC"), sys.argv[1:5]):
     limit(name, value)
+os.nice(5)  # the user's programs and the harness, which has to stop this, come first
 lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
 lib.task_set_special_port.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_uint)
@@ -93,6 +99,25 @@ lib.task_set_special_port.restype = ctypes.c_int
 if not task.value or lib.task_set_special_port(task, 4, 0) != 0:
     raise SystemExit("could not clear the task bootstrap port")
 os.execve("/usr/bin/sandbox-exec", sys.argv[5:], {})
+"""
+
+# Runs outside the sandbox. Ended processes count for RLIMIT_NPROC until their parent reaps them.
+_FILLER = """\
+import os
+import resource
+import select
+import signal
+import sys
+
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+resource.setrlimit(resource.RLIMIT_NPROC, (int(sys.argv[1]), resource.getrlimit(resource.RLIMIT_NPROC)[1]))
+while True:
+    try:
+        if os.fork() == 0:
+            os._exit(0)
+    except BlockingIOError:
+        if select.select([0], [], [], 0.002)[0]:
+            break  # the harness has finished or is gone
 """
 
 _TRAMPOLINE = 'exec "$@"'
@@ -129,6 +154,12 @@ def _read_grant(path: Path) -> str:
     return _rule("allow", "file-read* file-map-executable", "subpath" if path.is_dir() else "literal", path)
 
 
+def _hide(root: Path, markers: tuple[Path, Path]) -> str:
+    # A rule that covered the markers would deny the negative one even in a permissive profile.
+    return (f"(deny file-read* (require-all (subpath {_quote(root)}) "
+            f"(require-not (subpath {_quote(markers[0].parent)}))) (with errno ENOENT))")
+
+
 def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tuple[Path, ...] = ()) -> str:
     policy = validate_policy(policy)
     roots = (*policy.read_roots, *policy.write_roots, *runtime)
@@ -136,7 +167,9 @@ def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tupl
     ancestors = {str(parent) for path in (*roots, *markers, *builtins) for parent in path.parents}
     metadata = sorted(ancestors | set(_METADATA))
     rules = [
-        "(version 1)", "(deny default)", "(allow process-fork process-exec* sysctl-read)",
+        "(version 1)", "(deny default)",
+        *(_hide(path, markers) for path in policy.hidden_roots),  # before every grant: the last match wins
+        "(allow process-fork process-exec* sysctl-read)",
         # Close both process-info and sysctl routes to outside process details.
         "(deny process-info*)", "(allow process-info* (target self))",
         '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
@@ -149,6 +182,8 @@ def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tupl
     rules.append(_rule("allow", "file-read* file-write-data", "literal", "/dev/null"))
     rules.extend(_read_grant(path) for path in roots)
     rules.extend(_rule("allow", "file-write*", "subpath", path) for path in policy.write_roots)
+    # The roots themselves stay in place: a worktree swapped for a link would mislead the next admission.
+    rules.extend(_rule("deny", "file-write-unlink", "literal", path) for path in policy.write_roots)
     # The negative marker depends on default deny and detects a permissive profile.
     rules.append(_rule("allow", "file-read-data", "literal", markers[0]))
     rules.extend(_rule("deny", "file-read* file-write* file-map-executable", "subpath", path)
@@ -183,16 +218,18 @@ def _audit_signal():
     return send
 
 
-def _signal_generation(pid: int, version: int, sig: int) -> None:
+def _signal_generation(pid: int, version: int, sig: int) -> bool:
+    """Whether that generation was still there."""
     token = (ctypes.c_uint32 * 8)()
     token[5], token[7] = pid, version
     error = _audit_signal()(token, sig)
     if error not in (0, errno.ESRCH):
         raise OSError(error, f"cannot signal PID {pid}: {os.strerror(error)}")
+    return error == 0
 
 
 def available() -> bool:
-    global _SELF_TEST_FAILURE
+    global _SELF_TEST_FAILURE, _SELF_TESTS
     if sys.platform != "darwin" or not os.access(SANDBOX_EXEC, os.X_OK):
         return False
     try:
@@ -202,12 +239,15 @@ def available() -> bool:
         _audit_signal()
     except (OSError, AttributeError, ValueError):
         return False
+    before = _SELF_TESTS
     with _SELF_TEST_LOCK:
-        if _SELF_TEST_FAILURE is None:
+        # Only success lasts, because a busy or full host can recover. Who waited here shares the result.
+        if _SELF_TEST_FAILURE is None or _SELF_TEST_FAILURE and _SELF_TESTS == before:
             try:
                 _SELF_TEST_FAILURE = _self_test()
             except Exception as exc:
                 _SELF_TEST_FAILURE = f"{type(exc).__name__}: {exc}"
+            _SELF_TESTS += 1
         return not _SELF_TEST_FAILURE
 
 
@@ -362,50 +402,169 @@ class _Output:
         return result
 
 
-def _all_pids() -> list[int]:
-    list_pids = quarantine._libproc().proc_listallpids
-    count = list_pids(None, 0)
-    if count <= 0:
+def _own_pids() -> list[int]:
+    """Of this user. A confined process cannot become another user's: it may not run a setuid program."""
+    list_pids = quarantine._libproc().proc_listpids
+    size = list_pids(5, os.getuid(), None, 0)  # PROC_RUID_ONLY; without a buffer, the size for all processes
+    if size <= 0:
         raise OSError("cannot size process enumeration")
-    buffer = (ctypes.c_int * (count + 128))()
-    size = list_pids(buffer, ctypes.sizeof(buffer))
-    if not 0 < size < len(buffer):
+    width = ctypes.sizeof(ctypes.c_int)
+    buffer = (ctypes.c_int * (2 * size // width + 1024))()
+    used = list_pids(5, os.getuid(), buffer, ctypes.sizeof(buffer))
+    if not 0 < used < ctypes.sizeof(buffer):
         raise OSError("failed or incomplete process enumeration")
-    return [pid for pid in buffer[:size] if pid > 0]
+    return [pid for pid in buffer[:used // width] if pid > 0]
 
 
-def _scan(markers: tuple[Path, Path], deadline: float) -> list[int]:
-    found = []
-    uid = os.getuid()
-    for pid in _all_pids():
-        if time.monotonic() >= deadline:
-            raise OSError("process enumeration exceeded cleanup deadline")
-        credentials = quarantine._darwin_credentials(pid)
-        if credentials is None or uid not in credentials:
-            continue
-        pair = _marker_pair(pid, markers)
-        if pair not in {(0, 1), (0, 0), (1, 1)}:
+def _process_limits(extra: int) -> tuple[int, int]:
+    """The RLIMIT_NPROC that lets a run add `extra` processes, and the number of processes at which none of them can
+    fork any more, not even after all others of the run were killed. The kernel compares the limit with all processes
+    of the user."""
+    if os.getuid() == 0:
+        raise ValueError("a process limit has no effect on root; run as an ordinary user")
+    present = len(_own_pids())
+    room = resource.getrlimit(resource.RLIMIT_NPROC)[0] - _PROCESS_RESERVE - present
+    share = min(extra, (room - _PROCESS_MARGIN) // 2)
+    if share < min(extra, _PROCESS_MINIMUM):
+        raise ValueError(f"too many processes are running ({present}) to start another run")
+    return present + share, present + 2 * share + _PROCESS_MARGIN
+
+
+@cache
+def _sysctl():
+    read = ctypes.CDLL("/usr/lib/libSystem.B.dylib").sysctlbyname
+    read.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+                     ctypes.c_size_t)
+    read.restype = ctypes.c_int
+    return read
+
+
+def _memory_pressure() -> int:
+    """As macOS reports it: 1 is normal, 2 a warning and 4 critical."""
+    level, size = ctypes.c_int(), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    if _sysctl()(b"kern.memorystatus_vm_pressure_level", ctypes.byref(level), ctypes.byref(size), None, 0):
+        raise OSError("cannot read the memory pressure")
+    return level.value
+
+
+def _shortage(policy: ExecPolicy) -> str:
+    """What the host is too short of for a run to start or to go on, or an empty string."""
+    for root in policy.write_roots:
+        volume = os.statvfs(root)
+        if volume.f_bavail * volume.f_frsize < policy.rlimits.free_space:
+            return f"less than {policy.rlimits.free_space / 1024**3:.1f} GiB is free on the volume of {root}"
+    return "the system is critically short of memory" if _memory_pressure() >= 4 else ""
+
+
+class _Hunt:
+    """Finds and kills the processes of one run.
+
+    A process belongs to the run if its parent does. It does not if it is older than the launched process, or if the
+    generation of its creator shows that a process outside the run created it. When neither is known, because its
+    creator has ended, the markers decide. Asking for them is slow, above all while a run forks in a loop.
+    """
+
+    def __init__(self, markers: tuple[Path, Path], launched: quarantine.Identity | None):
+        self.markers = markers
+        self.launched = launched  # as it was before the command was released; if unknown, only the markers decide
+        self.ours = {launched.number} if launched else set()
+        self.others: set[int] = set()
+        self.creators: set[int] = set()  # generations of others
+        self.ended: set[int] = set()
+        self.passed: set[int] = set()  # PIDs, which can be used again
+        self.busy = False
+
+    def _kill(self, pid: int, process: quarantine.Identity) -> bool:
+        with suppress(OSError):  # every scan finds it again until the deadline
+            return _signal_generation(pid, process.generation, signal.SIGKILL)
+        return False
+
+    def _claim(self, process: quarantine.Identity) -> bool:
+        if process.number in self.ours or process.parent in self.ours:
+            self.ours.add(process.number)
+            return True
+        return False
+
+    def _foreign(self, process: quarantine.Identity) -> bool:
+        if process.number in self.others or self.launched and (
+            process.number < self.launched.number or process.creator < self.launched.generation
+            or process.creator in self.creators
+        ):
+            self.others.add(process.number)
+            self.creators.add(process.generation)
+            return True
+        return False
+
+    def _outside(self, pid: int, process: quarantine.Identity) -> bool:
+        """Kill it unless the markers show that it does not belong to the run."""
+        pair = _marker_pair(pid, self.markers)
+        if pair == (0, 1):
+            pair = _marker_pair(pid, self.markers)  # one that confines itself in between looks like this once
+        if pair == (0, 1):
+            if self._kill(pid, process):  # so it was this process that the markers were checked for
+                self.ours.add(process.number)
+            return False
+        if quarantine._darwin_idversion(pid) != process.generation:
+            return False
+        if pair not in {(0, 0), (1, 1)}:
             raise OSError("unexpected Seatbelt marker result")
-        # A process that exits, or confines itself, between the two queries can look like this once.
-        if pair == (0, 1) and _marker_pair(pid, markers) == pair:
-            found.append(pid)
-    return found
+        self.others.add(process.number)
+        return True
+
+    def scan(self, deadline: float) -> bool:
+        """Kill what is found of the run. True if there was nothing and nothing can have been missed: a process that
+        had ended, or was not ready yet, when it was looked at may have a child that is not in the list.
+
+        Every question to the kernel can take long while a run forks in a loop. A scan that cannot be the last one,
+        because it or the one before found something, therefore leaves out the PIDs of processes it knows."""
+        quick, busy = self.busy, False
+        undecided = []
+        for pid in _own_pids():
+            if time.monotonic() >= deadline:
+                raise OSError("process enumeration exceeded cleanup deadline")
+            if (quick or busy) and pid in self.passed:
+                continue
+            process = quarantine._darwin_identity(pid, ended=True)
+            if process is None:
+                busy = True
+            elif process.number in self.ended or not self._claim(process) and self._foreign(process):
+                self.passed.add(pid)
+            elif process.number in self.ours and self._kill(pid, process):
+                busy = True
+            else:
+                undecided.append((process, pid))
+        for process, pid in sorted(undecided):  # parents before their children
+            if time.monotonic() >= deadline:
+                raise OSError("process enumeration exceeded cleanup deadline")
+            if self._claim(process):
+                self._kill(pid, process)
+            elif self._foreign(process) or quarantine._darwin_idversion(pid) and self._outside(pid, process):
+                continue
+            busy = True
+            if quarantine._darwin_exited(pid):
+                self.ended.add(process.number)  # its children are in the next list
+        self.busy = busy
+        return not (quick or busy)
 
 
-def _signal(pid: int, sig: int, markers: tuple[Path, Path]) -> None:
-    version = quarantine._darwin_idversion(pid)
-    if version is None:
-        return
-    pair = _marker_pair(pid, markers)
-    if pair == (0, 1):
-        _signal_generation(pid, version, sig)
-    elif pair not in {(0, 0), (1, 1)}:
-        raise OSError(f"unexpected Seatbelt marker result for PID {pid}")
+@contextmanager
+def _full(processes: int) -> Iterator[subprocess.Popen]:
+    """Keep the user at this number of processes, with some that have ended and are not reaped."""
+    filler = subprocess.Popen([str(_PYTHON), "-I", "-S", "-c", _FILLER, str(processes)], cwd="/", env={},
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+    try:
+        yield filler
+    finally:
+        filler.kill()
+        filler.stdin.close()
+        filler.wait()
 
 
 class _Child:
     def __init__(self, process: subprocess.Popen):
         self.process = process
+        self.launched: quarantine.Identity | None = None
         self.status_lost = False
 
     def reap(self) -> bool:
@@ -430,7 +589,7 @@ class _Child:
             _signal_generation(self.process.pid, version, sig)
 
 
-def _cleanup(child: _Child, markers: tuple[Path, Path]) -> str:
+def _cleanup(child: _Child, markers: tuple[Path, Path], full: int) -> str:
     deadline = time.monotonic() + _CLEANUP_SECONDS
     failure = ""
     try:
@@ -444,37 +603,36 @@ def _cleanup(child: _Child, markers: tuple[Path, Path]) -> str:
                 time.sleep(0.025)
     except OSError as exc:
         failure = str(exc)
-    start = time.monotonic()
+    hunt = _Hunt(markers, child.launched)
     empty = 0
-    while time.monotonic() < deadline:
-        try:
-            exited = child.reap()
-            if not exited:
-                try:
-                    child.signal(signal.SIGKILL)
-                except OSError as exc:
-                    failure = str(exc)
-            found = _scan(markers, deadline)
-            if found:
-                empty = 0
-                sig = signal.SIGTERM if time.monotonic() - start < 0.2 else signal.SIGKILL
-                for pid in found:
-                    if pid == child.process.pid and not exited:
-                        continue  # The unreaped child is already being stopped separately.
+    filler = None
+    fill_at = time.monotonic() + _FILL_SECONDS
+    with ExitStack() as stack:
+        while time.monotonic() < deadline:
+            pause = True
+            try:
+                exited = child.reap()
+                if not exited:
                     try:
-                        _signal(pid, sig, markers)
+                        child.signal(signal.SIGKILL)
                     except OSError as exc:
                         failure = str(exc)
-            elif exited:
-                empty += 1
+                pause = nothing = hunt.scan(deadline)
+                empty = empty + 1 if exited and nothing else 0
                 if empty == 2:
                     return failure
-            else:
+            except OSError as exc:
+                failure = str(exc)
                 empty = 0
-        except OSError as exc:
-            failure = str(exc)
-            empty = 0
-        time.sleep(0.025)
+            # A killed process makes room for a new one, and killing alone may never come to an end. Without room no
+            # process of the run can fork, whatever else it does.
+            if time.monotonic() >= fill_at:
+                if filler is None or filler.poll() is not None:
+                    with suppress(OSError):  # the run may have used up something else: try again
+                        filler = stack.enter_context(_full(full))
+                fill_at = time.monotonic() + _FILL_SECONDS
+            if pause:
+                time.sleep(0.01)
     return failure or "sandbox processes survived the cleanup deadline"
 
 
@@ -505,26 +663,28 @@ def _did_exec(queue) -> bool:
     return any(event.fflags & select.KQ_NOTE_EXEC for event in queue.control(None, 2, 0))
 
 
-def _wait(child: _Child, queue, deadline: float, cancel: Cancellation | None) -> tuple[Status, bool]:
+def _wait(child: _Child, queue, deadline: float, cancel: Cancellation | None,
+          policy: ExecPolicy) -> tuple[Status, str, bool]:
     started = False
     while True:
         exited = child.reap()
         started = _did_exec(queue) or started
         if exited:
-            return ("completed" if started else "blocked"), started
+            return ("completed", "", True) if started else ("blocked", "could not verify command exec", False)
         if cancel is not None and cancel.is_set():
-            return "cancelled", started
+            return "cancelled", "", started
         if time.monotonic() >= deadline:
-            return "timeout", started
+            return "timeout", "", started
+        if short := _shortage(policy):
+            return "blocked", f"stopped: {short}", started
         time.sleep(0.01)
 
 
-def _launch(request: ExecRequest, profile: str, ack: int, release: int) -> subprocess.Popen:
+def _launch(request: ExecRequest, profile: str, processes: int, ack: int, release: int) -> subprocess.Popen:
     limits = request.policy.rlimits
     python = str(_PYTHON)
     argv = [
-        python, "-I", "-S", "-c", _LAUNCHER, "0", str(limits.open_files), str(limits.file_size),
-        "-" if limits.processes is None else str(limits.processes),
+        python, "-I", "-S", "-c", _LAUNCHER, "0", str(limits.open_files), str(limits.file_size), str(processes),
         SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", _TRAMPOLINE, "sandbox-trampoline",
         python, "-I", "-S", "-c", _EXEC_SHIM, str(ack), str(release), str(request.cwd),
         json.dumps(dict(request.policy.env)), *request.argv,
@@ -534,7 +694,8 @@ def _launch(request: ExecRequest, profile: str, ack: int, release: int) -> subpr
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
 
-def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) -> ExecResult:
+def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
+             verify: Callable[[], None] | None = None) -> ExecResult:
     digest = policy_hash(request.policy)
     result = ExecResult("blocked", backend="seatbelt", policy_hash=digest)
     runtime = _runtime()
@@ -547,12 +708,18 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
         return replace(result, reason="record directory or write root overlaps trusted launcher files")
     record = quarantine.begin(request.record_directory, request.worktree, request.execution_id, digest,
                               write_roots=request.policy.write_roots, cancel=cancel)
+    result = replace(result, admitted=True)
     cleanup_reason = ""
     marker_dir = None
     try:
+        if verify is not None:
+            verify()
         _scan_write_roots(request.policy.write_roots)
         if cancel is not None and cancel.is_set():
             raise _Cancelled
+        if short := _shortage(request.policy):
+            raise ValueError(short)
+        processes, full = _process_limits(request.policy.rlimits.processes)
         marker_dir = Path(tempfile.mkdtemp(prefix=".markers-", dir=request.record_directory))
         markers = marker_dir / "allow", marker_dir / "deny"
         for path in markers:
@@ -567,9 +734,12 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
             child = None
             cleanup_reason = "cleanup did not complete"
             try:
-                process = _launch(request, profile, ack_out.fileno(), release_in.fileno())
+                process = _launch(request, profile, processes, ack_out.fileno(), release_in.fileno())
                 child = _Child(process)
                 stack.enter_context(process.stdout)
+                launched = quarantine._darwin_identity(process.pid, ended=True)
+                if launched and launched.creator == quarantine._darwin_idversion(os.getpid()):
+                    child.launched = launched  # before macOS 15.4 the kernel does not tell the creator
                 ack_out.close()
                 release_in.close()
                 output.start(process.stdout.fileno())
@@ -583,6 +753,8 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
                     result = replace(result, reason="sandbox trampoline did not acknowledge")
                 elif _marker_pair(process.pid, markers) != (0, 1):
                     result = replace(result, reason="sandbox marker check failed")
+                elif child.launched is None:
+                    result = replace(result, reason="cannot tell which process created another: needs macOS 15.4")
                 else:
                     _watch_exec(queue, process.pid)
                     if cancel is not None and cancel.is_set():
@@ -593,8 +765,7 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
                         release_out.write(b"R")
                         released = True
                         release_out.close()
-                        status, started = _wait(child, queue, deadline, cancel)
-                        reason = "could not verify command exec" if status == "blocked" else ""
+                        status, reason, started = _wait(child, queue, deadline, cancel, request.policy)
                         result = replace(result, status=status, reason=reason)
             except Exception as exc:
                 if child is None:
@@ -604,7 +775,7 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
                 try:
                     release_out.close()
                     if child is not None:
-                        cleanup_reason = _cleanup(child, markers)
+                        cleanup_reason = _cleanup(child, markers, full)
                     if released:
                         started = _did_exec(queue) or started
                 except Exception:
@@ -640,7 +811,8 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float) ->
     return replace(result, duration=time.monotonic() - start)
 
 
-def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResult:
+def run(request: ExecRequest, *, cancel: Cancellation | None = None,
+        verify: Callable[[], None] | None = None) -> ExecResult:
     start = time.monotonic()
     digest = ""
     quarantined = False
@@ -654,7 +826,7 @@ def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResu
         elif cancel is not None and cancel.is_set():
             return ExecResult("cancelled", backend="seatbelt", policy_hash=digest, duration=time.monotonic() - start)
         elif available():
-            return _execute(request, cancel, start)
+            return _execute(request, cancel, start, verify)
         else:
             reason = "Seatbelt is unavailable or its self-test failed"
             if _SELF_TEST_FAILURE:

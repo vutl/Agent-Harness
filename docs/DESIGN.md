@@ -391,33 +391,133 @@ them. The environment passes through the launcher's argument vector, which other
 never hold a secret.
 
 The core records the run and scans each write root for hard links to entries outside it, including linked special
-files. The caller trusts read roots, which can contain hard links. Deny rules match by path, so another name for a
-denied file inside a read root stays readable. Write roots cannot overlap the invoked or resolved harness interpreter,
-its Python prefix or runtime, the harness package, or a symlink on the way to them. The launcher uses the interpreter
+files. A caller can pass a check that runs once the run has reserved its write scope, when no other run can change it.
+The caller trusts read roots, which can contain hard links. Deny rules match by path, so another name for a denied
+file inside a read root stays readable. Write roots cannot overlap the invoked or resolved harness interpreter, its
+Python prefix or runtime, the harness package, or a symlink on the way to them. The launcher uses the interpreter
 resolved at import, with `-I -S`, an empty environment, two control pipes and a capture pipe. It applies resource
-limits, clears the task's Mach bootstrap port and execs `sandbox-exec`. The fixed shell trampoline hands off to a
-Python exec shim in the same PID. The host checks both markers with `sandbox_check` before releasing the shim. The
-negative marker depends on default deny. The shim closes its control descriptors and execs the requested argv with the
-exact environment. A Darwin exec event confirms startup. The profile denies `kern.proc` sysctls, including the process
-list. The optional `RLIMIT_NPROC` counts processes per user, across executions.
+limits, lowers its priority, clears the task's Mach bootstrap port and execs `sandbox-exec`. The fixed shell
+trampoline hands off to a Python exec shim in the same PID. The host checks both markers with `sandbox_check` before
+releasing the shim. The negative marker depends on default deny. The shim closes its control descriptors and execs the
+requested argv with the exact environment. A Darwin exec event confirms startup. The profile denies `kern.proc`
+sysctls, including the process list.
 
-Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It reads each process's
-generation before checking the markers and signals through a libproc audit token bound to that generation. An exec or
-PID reuse can invalidate the token and prompt a rescan. Cleanup requires two empty scans within a deadline. A lost
-exit status blocks the result. Capture must reach EOF within two seconds after cleanup, or the result is blocked,
-marked truncated and quarantined. The private Seatbelt APIs and profile operations need real macOS probes. A process
-can fork during a scan, a concurrent host writer can race the hard-link scan, and SIGKILL of the harness can leave
-descendants.
+A run may add 256 processes to those the user has when it starts, unless the policy says otherwise. macOS compares
+`RLIMIT_NPROC` with all processes of the user, so the limit is computed for each run. It keeps 128 back for the user
+and as many again as the run may use, which cleanup needs. A run gets fewer processes when many are in use, is refused
+when fewer than 64 are left for it, and as root, where the limit has no effect. A policy can also reserve disk space:
+a run does not start, and ends as blocked, when a volume it writes to has less free space than that. The same happens
+when macOS reports critical memory pressure. The files a stopped run wrote to the worktree stay there. Not limited are
+threads, open files over all processes together, and memory below the critical level: there a run can slow the machine
+down until its time is over. A run that uses up its processes can make a fork in another run fail.
+
+Hidden roots grant nothing. Inside one, a read that no other rule grants fails with ENOENT instead of EPERM, so a tool
+that searches parent directories for configuration carries on. Writes still fail with EPERM and deny roots override
+hidden roots. The rule leaves out the marker directory: a rule that covered it would deny the negative marker even in
+a permissive profile, and the host check would pass without a sandbox.
+
+Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It finds the others by
+ancestry: the kernel gives each process a number that is never used again, and records that of its parent. An exec
+replaces the latter with the current parent, launchd for an orphan, so a parent outside the run proves nothing. That a
+process does not belong to the run is shown by the generation of its creator, which never changes. The kernel tells it
+since macOS 15.4; if it does not name the harness as the creator of the launched process, the command is not released.
+When neither is known, the markers decide, which is slow. It signals through a libproc audit token bound to the
+generation of the process that was identified, which an exec or a reused PID invalidates. A killed process makes room
+for a new one under the process limit, so killing alone may never end a run that forks in a loop. When cleanup takes
+longer than usual, a helper of the harness fills the room with processes that have ended and that it does not reap.
+They cost almost nothing but count for the limit, so that no process of the run can fork any more. Stopping processes
+with SIGSTOP instead does not work: one that signals its own group wakes itself up again. Tracing must stay denied,
+because a stopped process whose tracer does not answer ignores SIGKILL. Cleanup requires two empty scans within a
+deadline. A scan in which a process ended before it was identified does not count as empty: its child may be missing
+in the list, as in a chain of processes that each fork once and exit. Neither does one in which a process of the run
+is still exiting, because its threads can finish system calls that change the worktree. Without two such scans within
+30 seconds the run is quarantined. Processes that are left then have no limits any more, neither of time nor of disk
+space, until a person stops them. A lost exit status blocks the result. Capture must reach EOF within two seconds
+after cleanup, or the result is blocked, marked truncated and quarantined. The private Seatbelt APIs and profile
+operations need real macOS probes. A concurrent host writer can race the hard-link scan, and SIGKILL of the harness
+can leave descendants. The self-test runs again until it has passed once.
+
+A run can change everything in its write roots but cannot move, replace or remove the roots themselves.
 
 Records store paths and directory inodes for the worktree and all write roots, including scratch outside the worktree.
+They name the paths that the policy grants: an admission refuses a path that leads through a symlink, and a check
+compares a path both as given and resolved.
 All callers must share one record directory: runs that use different ones do not see each other. A check matches
 overlapping paths or an inode in the queried directory's ancestry, including after a rename. A copy to another volume
-or a query about a parent of the moved tree can escape the inode check. Records are atomically replaced and synced
+or a query about a parent of the moved tree can escape the inode check. The device is not compared, because its number
+can change at a restart: an equal inode on another volume blocks a run needlessly until a person releases the record.
+An admission deletes older `clean` records. Records are atomically replaced and synced
 under a lock with a five-second acquisition deadline. `running` becomes `clean` after verified cleanup or
 `quarantined` when cleanup is doubtful. A failed clean write triggers a quarantine write. A lock timeout during finish
 leaves the running record in place. A stale owner blocks its scope. An unreadable or older active record with unknown
 scope blocks all queries. A person can release a quarantined record with a note. Slice 3 wires `check` into commit,
 merge, cleanup, resume and removal.
+
+### Test policy (S3a-1 slice 2)
+
+No command uses the policy yet. `testbox.py` builds one sandbox request for a test command in a harness worktree, or
+refuses. A refusal never falls back to a run on the host.
+
+**Rules.** Each has one function that applies it. New code uses that function instead of a check of its own.
+
+| Rule | Function |
+|---|---|
+| Before and during a run, the host executes nothing that a worker can write. Its git calls on the worktree use `/usr/bin/git`, never one from PATH, get a constructed environment, fetch nothing, and are limited in time and output. | `gitops.bounded_process` |
+| There is one home directory: the account's. A `HOME` that names another one blocks the run. | `_home` |
+| A path from the configuration or the environment means what it means to the tool that uses it: `~` is expanded and `link/..` is resolved, not shortened. Of the test options only `deny_roots` may be relative, inside the main checkout. A credential location from a variable is denied both as written and with `~` expanded, because programs differ. | `_location`, `_configured` |
+| A refusal compares names and ignores case. A permission, or an exception to a refusal, compares the directories themselves. | `sandbox.within`, `sandbox.overlaps`; `_is`, `_inside` |
+| The harness keeps records and scratch in directories that belong to the harness user and that nobody else can open. Nobody else can write to the directories above them, up to the home directory or the state directory, none of them is a symlink, and none lies in a worktree. Access control lists are not checked. | `_private_directory`, `_registered` |
+| What a worker can change is checked twice: before the policy is built and again once the run has reserved the worktree. The checks have limits, follow no more symlinks than the kernel does, and never wait for the worker, not even at a FIFO. | `_registered`, `_check_contents`; `sandbox.follow` |
+
+**Access.** The worktree needs an intact git pin and no populated gitlinks. The worktree and fresh per-run scratch are
+writable. The worktree's git admin data and the common `HEAD`, `config`, `packed-refs`, `shallow`, `info/exclude`,
+`objects` and `refs` are read-only. The policy grants no additional paths for git object alternates. Tool installations
+get layout-based read grants from the harness PATH, with the Apple developer bin after the user's tools. A tool symlink
+that lies outside every granted directory is recreated in scratch, because the core grants only resolved paths.
+Credential paths and extra deny roots override read grants. Credential paths include the locations that the harness's
+Codex accounts, the token files of its gateways and providers, and the usual variables (`CODEX_HOME`, `GH_CONFIG_DIR`,
+`KUBECONFIG` and others) name. A relative deny path that also exists in the writable worktree blocks the run.
+
+**Trusted input.** The user's configuration, environment and installed tools are trusted. The policy does not detect a
+configured tool or credential path that leads through a worker's worktree, or a worktree of another project that was
+placed around the records or the scratch of this one.
+
+**Secrets in git.** The whole object store is readable: a secret that was ever committed or only staged, in any
+worktree, stays readable until git prunes it. The common git config is readable too. The missing network does not
+contain such a secret, because test output goes back to the models that work on the task. Slice 3 redacts secrets it
+recognises, which is no guarantee. Revoke a secret that has been in the repository.
+
+**Records.** Execution records live in `~/.local/state/agent-harness/sandbox/records`, one directory for all projects of
+the user, so a run sees every other run's reservation and quarantine. An unreadable record there therefore blocks every
+project.
+
+**What a run leaves behind.** Files a run leaves in the worktree stay there, ignored ones included. A bytecode file it
+planted under `__pycache__` runs in any Python that does not honour `PYTHONPYCACHEPREFIX`: in a later sandboxed run one
+started with `-E` or `-I`, and outside the sandbox any Python a person starts in that worktree. The worker could have
+written the same file before the test. Scratch is removed after verified cleanup and retained for quarantined results.
+A test can prevent the removal with a file flag, an access control list or very deep directories. The result then names
+the directory that is left.
+
+**Limits.** 4096 open files per process, 1 GiB per file, 256 processes, and 5 GiB of free disk space that a run leaves
+alone. The free space is checked every few milliseconds, so a run can use a little of it before it is stopped.
+
+**Hidden files.** Whatever is not granted in the main checkout, or in the home directory when that contains the
+checkout, looks absent. pytest, for one, stops with an error when it may not read a `pyproject.toml` above the worktree.
+A test that needs an ungranted file there therefore reports it as missing, not as forbidden. Configuration above a
+checkout that lies outside the home directory still fails with EPERM.
+
+**Configuration.** The user can set `dependency_dir`, `toolchain_roots` and `deny_roots` in `[tests]` or in the
+project's user test table. A dependency bundle can provide a read-only venv, `node_modules`, or both. The user
+provisions the bundle and keeps it current. The policy performs no lock-file verification. A bounded, symlink-free walk
+blocks mutable dependency environments with untracked or ignored entries. Dependency symlinks must resolve into the
+bundle. uv operates offline and `uv run --with` requires cached dependencies.
+
+**Environment and limits.** The child receives a constructed environment with a scratch home, temporary directory,
+caches, Python bytecode prefix and neutral git identity. A tool installation or bundle is granted as a whole: another
+checkout inside it is readable. The policy uses the configured test timeout, captures up to 4 MiB, and requests a 1 GiB
+file limit and 4,096 open files subject to the hard limits. Seatbelt denies network access and POSIX semaphores,
+including those needed by `multiprocessing.Queue`. Xcode compiler support is out of scope. Developer-directory reads
+alone are insufficient for Xcode's compiler.
 
 **Open paths (what the hotfix did not close; B2 is closed by the change that follows it, the rest stays open).**
 

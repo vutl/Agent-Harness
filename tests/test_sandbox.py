@@ -3,10 +3,13 @@ import errno
 import fcntl
 import json
 import os
+import signal
 import stat
 import sys
 import threading
+import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,6 +63,23 @@ def test_quoting_and_deny_precedence(tmp_path):
     for char in ("\0", "\n", "\r", "\x1b", "\udcff", "\u2028"):
         with pytest.raises(ValueError, match="unsupported character"):
             seatbelt.render_profile(replace(policy, deny_roots=(root / f"bad{char}path",)), markers)
+
+
+def test_hidden_roots_grant_nothing_and_leave_the_markers_out(tmp_path):
+    root = tmp_path.resolve()
+    tree, records = root / "tree", root / "records"
+    tree.mkdir()
+    markers = records / "allow", records / "deny"
+    policy = sandbox.ExecPolicy(write_roots=(tree,), deny_roots=(root / "secret",))
+    plain = seatbelt.render_profile(policy, markers).splitlines()
+    hidden = replace(policy, hidden_roots=(root,))
+    lines = seatbelt.render_profile(hidden, markers).splitlines()
+    rule = (f"(deny file-read* (require-all (subpath {json.dumps(str(root))}) "
+            f"(require-not (subpath {json.dumps(str(records))}))) (with errno ENOENT))")
+    assert lines == [*plain[:2], rule, *plain[2:]] and plain[1] == "(deny default)"
+    assert sandbox.policy_hash(hidden) != sandbox.policy_hash(policy)
+    with pytest.raises(FileNotFoundError):
+        sandbox.validate_policy(replace(policy, hidden_roots=(root / "missing",)))
 
 
 def test_profile_invariants(tmp_path):
@@ -231,7 +251,9 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
     markers = tmp_path / "allow", tmp_path / "deny"
     version = 1
     sent = []
-    monkeypatch.setattr(quarantine, "_darwin_idversion", lambda pid: version)
+    monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, ended=False: quarantine.Identity(77, 5, version, 4))
+    monkeypatch.setattr(quarantine, "_darwin_exited", lambda pid: False)
+    monkeypatch.setattr(seatbelt, "_own_pids", lambda: [123])
 
     def marker_pair(pid, paths):
         nonlocal version
@@ -247,19 +269,245 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
 
     monkeypatch.setattr(seatbelt, "_marker_pair", marker_pair)
     monkeypatch.setattr(seatbelt, "_audit_signal", lambda: audit_signal)
-    seatbelt._signal(123, 15, markers)
-    assert sent == []
-    scans = iter((None, [], []))
+    hunt = seatbelt._Hunt(markers, None)
+    assert not hunt.scan(time.monotonic() + 60)
+    assert sent == [] and hunt.ours == hunt.others == set()
+    scans = iter((None, True, True))
 
-    def scan(paths, deadline):
+    def scan(hunt, deadline):
         result = next(scans)
         if result is None:
             raise OSError("injected scan failure")
         return result
 
-    monkeypatch.setattr(seatbelt, "_scan", scan)
+    monkeypatch.setattr(seatbelt._Hunt, "scan", scan)
     child = seatbelt._Child(SimpleNamespace(pid=123, returncode=0))
-    assert seatbelt._cleanup(child, markers) == "injected scan failure"
+    assert seatbelt._cleanup(child, markers, 1000) == "injected scan failure"
+
+
+class Processes:
+    """Made-up processes by PID: number, number of the parent, generation, and generation of the creator."""
+
+    launched = quarantine.Identity(100, 10, 1000, 20)
+
+    def __init__(self, monkeypatch, tmp_path, launched=launched):
+        self.table, self.pairs, self.killed, self.asked = {}, {}, [], []
+        self.exiting, self.zombies = set(), set()
+        self.hunt = seatbelt._Hunt((tmp_path / "allow", tmp_path / "deny"), launched)
+        monkeypatch.setattr(seatbelt, "_own_pids", lambda: sorted(self.table, reverse=True))
+        monkeypatch.setattr(seatbelt, "_marker_pair", self.marker_pair)
+        monkeypatch.setattr(seatbelt, "_signal_generation", self.signal)
+        monkeypatch.setattr(quarantine, "_darwin_identity", self.identity)
+        monkeypatch.setattr(quarantine, "_darwin_exited", self.zombies.__contains__)
+
+    def identity(self, pid, *, ended=False):
+        if self.table[pid] is None or not ended and pid in self.exiting | self.zombies:
+            return None
+        return quarantine.Identity(*self.table[pid])
+
+    def marker_pair(self, pid, markers):
+        self.asked.append(pid)
+        return self.pairs[pid].pop(0) if isinstance(self.pairs[pid], list) else self.pairs[pid]
+
+    def signal(self, pid, generation, sig):
+        assert sig == signal.SIGKILL
+        if pid in self.exiting | self.zombies or self.table[pid][2] != generation:
+            return False
+        self.killed.append(pid)
+        return True
+
+    def scan(self):
+        """Whether nothing is left, what was killed, and for which processes the markers were checked."""
+        self.killed, self.asked = [], []
+        return self.hunt.scan(time.monotonic() + 60), sorted(self.killed), self.asked
+
+
+NOTHING_FOUND, NOTHING_LEFT = (False, [], []), (True, [], [])
+
+
+def test_scan_goes_by_ancestry(tmp_path, monkeypatch):
+    processes = Processes(monkeypatch, tmp_path)
+    processes.table.update({
+        1: (1, 0, 1, 0), 2: (10, 1, 20, 1),  # launchd and a program of the user
+        3: (101, 10, 1001, 20), 4: (102, 101, 1002, 1001),  # what it started since, and a child of that
+        5: (103, 100, 1003, 1000), 6: (104, 103, 1004, 1003), 7: (105, 104, 1005, 1004),  # three levels of the run
+    })
+    assert processes.scan() == (False, [5, 6, 7], [])
+    for pid in (5, 6, 7):
+        del processes.table[pid]
+    processes.table[8] = (106, 105, 1006, 1005)  # born of a killed one
+    assert processes.scan() == (False, [8], [])
+    del processes.table[8]
+    processes.table[4] = (107, 106, 1007, 1006)  # one of the run gets the PID of a program that was seen before
+    assert processes.scan() == NOTHING_FOUND  # it leaves out known PIDs, so it proves nothing
+    assert processes.scan() == (False, [4], [])
+    del processes.table[4]
+    assert processes.scan() == NOTHING_FOUND and processes.scan() == processes.scan() == NOTHING_LEFT
+
+
+def test_scan_does_not_trust_the_parent_of_an_orphan(tmp_path, monkeypatch):
+    """After an exec, an orphan has launchd as its parent. The generation of its creator still tells the truth."""
+    processes = Processes(monkeypatch, tmp_path)
+    processes.table.update({1: (1, 0, 1, 0), 2: (10, 1, 20, 1), 3: (101, 10, 1001, 20)})
+    assert processes.scan() == NOTHING_LEFT
+    processes.table.update({
+        3: (101, 10, 1010, 20), 4: (102, 1, 1011, 1010), 5: (103, 1, 1012, 20),  # started by 3 after an exec, and by 2
+        6: (104, 1, 1013, 1005), 7: (105, 104, 1014, 1013),  # of the run: its creator was never seen
+        8: (106, 1, 1015, 1006),  # of the user, but nothing except the markers can tell
+    })
+    processes.pairs.update({6: (0, 1), 8: (0, 0)})
+    assert processes.scan() == (False, [6, 7], [6, 6, 8])
+    del processes.table[6], processes.table[7]
+    assert processes.scan() == NOTHING_FOUND and processes.scan() == NOTHING_LEFT
+
+
+def test_scan_does_not_wait_for_programs_of_the_user_that_exit_slowly(tmp_path, monkeypatch):
+    processes = Processes(monkeypatch, tmp_path)
+    processes.table.update({2: (10, 1, 20, 1), 3: (101, 10, 1001, 20), 4: (102, 101, 1002, 1001)})
+    processes.exiting.update((3, 4))
+    assert processes.scan() == processes.scan() == NOTHING_LEFT  # 4 is listed before its parent, but decided after it
+
+
+@pytest.mark.parametrize("identity", ((103, 100, 1003, 1000), (104, 1, 1004, 1002)), ids=("child", "orphan"))
+def test_scan_waits_until_a_process_of_the_run_has_ended_for_good(tmp_path, monkeypatch, identity):
+    """While it is exiting, its threads can still finish system calls."""
+    processes = Processes(monkeypatch, tmp_path)
+    processes.table.update({2: (10, 1, 20, 1), 5: identity})
+    processes.exiting.add(5)
+    assert [processes.scan() for _ in range(5)] == [NOTHING_FOUND] * 5
+    processes.zombies.add(5)
+    assert [processes.scan() for _ in range(3)] == [NOTHING_FOUND, NOTHING_FOUND, NOTHING_LEFT]
+
+
+def test_scan_asks_for_the_markers_when_nothing_else_is_known(tmp_path, monkeypatch):
+    processes = Processes(monkeypatch, tmp_path, launched=None)
+    processes.table.update({1: (110, 8, 1, 90), 2: (111, 9, 2, 90), 3: (112, 111, 3, 2), 4: (113, 7, 4, 90),
+                            5: (114, 113, 5, 4)})
+    # 1 confines itself between the two queries; 4 belongs to the run and 5 is its child
+    processes.pairs.update({1: [(0, 1), (1, 1)], 2: (0, 0), 3: (0, 0), 4: (0, 1)})
+    assert processes.scan() == (False, [4, 5], [1, 1, 2, 3, 4, 4])
+    del processes.table[4], processes.table[5]
+    assert processes.scan() == NOTHING_FOUND and processes.scan() == NOTHING_LEFT
+    processes.table[6] = None  # vanished, or not ready yet: it may have a child that is not in the list
+    assert processes.scan() == processes.scan() == NOTHING_FOUND
+    processes.table[6], processes.pairs[6] = (116, 6, 7, 90), (1, 0)
+    with pytest.raises(OSError, match="marker"):
+        processes.scan()
+
+
+@pytest.mark.parametrize(("passes", "fillers"), (
+    ((True, False, True, True), ()),
+    ((False, "wait", False, True, True), ("runs",)),
+    ((False, "wait", False, "wait", False, "wait", False, "wait", True, True), ("fails", "ends", "runs")),
+))
+def test_cleanup_needs_two_empty_passes_and_leaves_no_room_for_a_storm(tmp_path, monkeypatch, passes, fillers):
+    passes, outcomes, entered, left = iter(passes), iter(fillers), [], []
+
+    def scan(hunt, deadline):
+        if (result := next(passes)) == "wait":
+            time.sleep(seatbelt._FILL_SECONDS)
+            result = next(passes)
+        return result
+
+    @contextmanager
+    def full(processes):
+        assert processes == 1000
+        if (outcome := next(outcomes)) == "fails":
+            raise BlockingIOError
+        entered.append(outcome)
+        yield SimpleNamespace(poll=lambda: None if outcome == "runs" else 1)
+        left.append(outcome)
+
+    monkeypatch.setattr(seatbelt._Hunt, "scan", scan)
+    monkeypatch.setattr(seatbelt, "_full", full)
+    child = seatbelt._Child(SimpleNamespace(pid=123, returncode=0))
+    assert seatbelt._cleanup(child, (tmp_path / "allow", tmp_path / "deny"), 1000) == ""
+    assert next(passes, None) is next(outcomes, None) is None
+    assert entered == left[::-1] == [outcome for outcome in fillers if outcome != "fails"]
+
+
+def test_process_limits_leave_room_for_the_user(monkeypatch):
+    soft = 2666
+    monkeypatch.setattr(seatbelt.os, "getuid", lambda: 501)
+    monkeypatch.setattr(seatbelt, "_own_pids", lambda: [1] * 400)
+    monkeypatch.setattr(seatbelt.resource, "getrlimit", lambda kind: (soft, 4000))
+    assert seatbelt._process_limits(512) == (912, 1488) and seatbelt._process_limits(1) == (401, 466)
+    soft = 1333
+    limit, full = seatbelt._process_limits(512)
+    assert limit == 770 and full <= soft - seatbelt._PROCESS_RESERVE
+    # Even when all processes of the run are gone, the user is above the limit of the run.
+    assert full - (limit - 400) > limit
+    soft = 700
+    with pytest.raises(ValueError, match="too many processes"):
+        seatbelt._process_limits(512)
+    monkeypatch.setattr(seatbelt.os, "getuid", lambda: 0)
+    with pytest.raises(ValueError, match="root"):
+        seatbelt._process_limits(512)
+
+
+def test_shortage_of_disk_and_memory(tmp_path, monkeypatch):
+    monkeypatch.setattr(seatbelt, "_memory_pressure", lambda: 2)
+    policy = sandbox.ExecPolicy(write_roots=(tmp_path,))
+    assert seatbelt._shortage(policy) == ""
+    full = replace(policy, rlimits=sandbox.RLimits(free_space=1 << 62))
+    assert "is free on the volume" in seatbelt._shortage(full)
+    monkeypatch.setattr(seatbelt, "_memory_pressure", lambda: 4)
+    assert "short of memory" in seatbelt._shortage(policy)
+
+
+@pytest.mark.parametrize("limits", ({"processes": 0}, {"processes": None}, {"free_space": -1}, {"free_space": True}))
+def test_wrong_limits_are_refused(limits):
+    with pytest.raises(ValueError, match="limits|free space"):
+        sandbox.validate_policy(sandbox.ExecPolicy(rlimits=sandbox.RLimits(**limits)))
+
+
+def test_long_chain_of_links_is_refused(tmp_path):
+    root = tmp_path.resolve()
+    (root / "0").mkdir()
+    for number in range(1, 3001):
+        (root / str(number)).symlink_to(str(number - 1))
+    assert sandbox.real_path(root / "20") == root / "0"
+    for missing in (False, True):
+        with pytest.raises((OSError, ValueError)):
+            sandbox.real_path(root / "3000", missing=missing)
+    with pytest.raises((OSError, ValueError)):
+        quarantine.check(root / "none", root / "3000")
+
+
+def test_only_a_passed_self_test_is_remembered(monkeypatch):
+    results = iter(("a full host", "", None))
+    monkeypatch.setattr(seatbelt.sys, "platform", "darwin")
+    monkeypatch.setattr(seatbelt.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(seatbelt, "_sandbox_api", lambda: (lambda *args: 0, 0))
+    monkeypatch.setattr(seatbelt, "_audit_signal", lambda: None)
+    monkeypatch.setattr(seatbelt, "_SELF_TEST_FAILURE", None)
+    monkeypatch.setattr(seatbelt, "_self_test", lambda: next(results))
+    assert not seatbelt.available() and seatbelt._SELF_TEST_FAILURE == "a full host"
+    assert seatbelt.available() and seatbelt.available()
+    assert next(results, "called again") is None
+
+
+def test_callers_that_wait_for_a_self_test_share_its_failure(monkeypatch):
+    waiting, calls = threading.Barrier(2), []
+
+    def self_test():
+        calls.append(1)
+        waiting.wait(10)
+        time.sleep(0.2)  # the second caller reaches the lock
+        return "a slow host"
+
+    monkeypatch.setattr(seatbelt.sys, "platform", "darwin")
+    monkeypatch.setattr(seatbelt.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(seatbelt, "_sandbox_api", lambda: (lambda *args: 0, 0))
+    monkeypatch.setattr(seatbelt, "_audit_signal", lambda: None)
+    monkeypatch.setattr(seatbelt, "_SELF_TEST_FAILURE", None)
+    monkeypatch.setattr(seatbelt, "_self_test", self_test)
+    first = threading.Thread(target=seatbelt.available)
+    first.start()
+    waiting.wait(10)
+    assert not seatbelt.available()
+    first.join(10)
+    assert calls == [1]
 
 
 def test_quarantine_states_and_scopes(tmp_path, monkeypatch):
@@ -284,6 +532,78 @@ def test_quarantine_states_and_scopes(tmp_path, monkeypatch):
     quarantine.release(crashed, "owner terminated and worktree inspected")
     assert quarantine.check(state, tree) == []
     assert json.loads(record.path.read_text())["state"] == "released"
+
+
+def test_admission_prunes_clean_records_only(tmp_path):
+    state = tmp_path / "records"
+    trees = [tmp_path / name for name in ("a", "b", "c")]
+    for tree in trees:
+        tree.mkdir()
+    for tree, name, reason in zip(trees, ("clean", "dirty", "released"), ("", "survivor", "survivor"), strict=True):
+        quarantine.finish(quarantine.begin(state, tree, name, _DIGEST), reason=reason)
+    record, = quarantine.check(state, trees[2])
+    quarantine.release(record, "checked")
+    (tmp_path / "d").mkdir()
+    quarantine.begin(state, tmp_path / "d", "new", _DIGEST)
+    assert sorted(path.stem for path in state.glob("*.json")) == ["dirty", "new", "released"]
+    assert [record.state for record in quarantine.check(state, trees[1])] == ["quarantined"]
+
+
+def test_record_deleted_after_the_listing_blocks_nothing(tmp_path, monkeypatch):
+    state, tree = tmp_path / "records", tmp_path / "tree"
+    tree.mkdir()
+    quarantine.finish(quarantine.begin(state, tree, "one", _DIGEST))
+    read = quarantine._read
+
+    def prune_first(path):
+        path.unlink(missing_ok=True)
+        return read(path)
+
+    monkeypatch.setattr(quarantine, "_read", prune_first)
+    assert quarantine.check(state, tree) == []
+
+
+def test_record_that_cannot_be_looked_up_still_blocks(tmp_path, monkeypatch):
+    state, tree = tmp_path / "records", tmp_path / "tree"
+    tree.mkdir()
+    record = quarantine.begin(state, tree, "one", _DIGEST)
+    quarantine.finish(record, reason="survivor")
+    real_open, lstat = os.open, os.lstat
+
+    def broken_open(path, *args, **kwargs):
+        if path == record.path:
+            raise OSError(errno.EIO, "injected")
+        return real_open(path, *args, **kwargs)
+
+    def broken_lstat(path, **kwargs):
+        if path == record.path:
+            raise OSError(errno.EIO, "injected")
+        return lstat(path, **kwargs)
+
+    monkeypatch.setattr(quarantine.os, "open", broken_open)
+    monkeypatch.setattr(quarantine.os, "lstat", broken_lstat)
+    blocked, = quarantine.check(state, tree)
+    assert blocked.state == "quarantined" and blocked.scope is None
+    with pytest.raises(ValueError, match="quarantined"):
+        quarantine.begin(state, tree, "two", _DIGEST)
+
+
+def test_link_in_place_of_a_worktree_neither_hides_nor_misplaces_a_record(tmp_path):
+    root = tmp_path.resolve()
+    state, tree, other = root / "records", root / "tree", root / "other"
+    for path in (tree, other):
+        path.mkdir()
+    record = quarantine.begin(state, tree, "one", _DIGEST)
+    tree.rename(root / "moved")
+    tree.symlink_to(other)
+    assert quarantine.check(state, tree) == [record]
+    with pytest.raises(ValueError, match="active"):
+        quarantine.begin(state, tree, "two", _DIGEST)
+    quarantine.finish(record)
+    for worktree, roots in ((tree, ()), (other, (tree,))):
+        with pytest.raises(ValueError, match="symlink"):
+            quarantine.begin(state, worktree, "two", _DIGEST, write_roots=roots)
+    assert not (state / "two.json").exists() and quarantine.check(state, other) == []
 
 
 def test_quarantine_failures_are_durable_and_malformed_records_block_globally(tmp_path):
@@ -471,15 +791,31 @@ def test_record_lock_timeout_is_bounded(tmp_path, monkeypatch, when):
         os.close(fd)
 
 
-def test_existing_harness_modules_do_not_import_sandbox_core():
+@pytest.mark.parametrize(("hard", "requested", "expected"), ((512, 400, 400), (256, 400, 256), (-1, 400, 400)))
+def test_launcher_resource_limit_uses_requested_and_hard_not_soft(hard, requested, expected):
+    limits = []
+    resource = SimpleNamespace(
+        RLIMIT_NOFILE=8, RLIM_INFINITY=-1, getrlimit=lambda kind: (128, hard),
+        setrlimit=lambda kind, value: limits.append((kind, value)),
+    )
+    tree = ast.parse(seatbelt._LAUNCHER)
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "limit")
+    scope = {"resource": resource}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "<sandbox limit>", "exec"), scope)
+    scope["limit"]("RLIMIT_NOFILE", str(requested))
+    assert limits == [(resource.RLIMIT_NOFILE, (expected, expected))]
+
+
+def test_existing_harness_modules_do_not_import_sandbox_core_or_testbox():
     package = Path(__file__).resolve().parents[1] / "src" / "agent_harness"
-    new = {"sandbox", "seatbelt", "quarantine"}
+    core = {"sandbox", "seatbelt", "quarantine"}
     for file in package.rglob("*.py"):
-        if file.parent == package / "core" and file.stem in new:
-            continue
+        forbidden = {"testbox"}
+        if file != package / "testbox.py" and not (file.parent == package / "core" and file.stem in core):
+            forbidden.update(core)
         for node in ast.walk(ast.parse(file.read_text())):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 names = {part for alias in node.names for part in alias.name.split(".")}
                 if isinstance(node, ast.ImportFrom) and node.module:
                     names.update(node.module.split("."))
-                assert not names & new, f"{file} imports sandbox core: {names & new}"
+                assert not names & forbidden, f"{file} imports an unwired sandbox module: {names & forbidden}"

@@ -23,6 +23,25 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: git config --global user.email ci@example.com && git config --global user.name CI
+      - uses: actions/setup-node@v4
+        if: runner.os == 'macOS'
+        with:
+          node-version: '22'
+      - name: Provision the Seatbelt test bundle
+        if: runner.os == 'macOS'
+        run: |
+          uv python install '${{ matrix.python }}'
+          # --system: setup-uv leaves a venv in the checkout, which the policy rejects as a tool.
+          base_python="$(uv python find --system --managed-python '${{ matrix.python }}')"
+          test -x "$base_python" || { echo "Missing managed interpreter at $base_python"; exit 1; }
+          dirname "$base_python" >> "$GITHUB_PATH"
+          echo "UV_PYTHON_INSTALL_DIR=$(uv python dir)" >> "$GITHUB_ENV"
+          bundle="$(mktemp -d "$RUNNER_TEMP/ah-test-bundle.XXXXXX")"
+          uv venv --python "$base_python" "$bundle"
+          uv pip install --python "$bundle/bin/python" pytest
+          mkdir -p "$bundle/node_modules/testbox-dep"
+          echo 'module.exports = "bundle";' > "$bundle/node_modules/testbox-dep/index.js"
+          echo "AH_TESTBOX_BUNDLE=$bundle" >> "$GITHUB_ENV"
       - name: Real Seatbelt probes (no skips)
         if: runner.os == 'macOS'
         run: |
@@ -49,7 +68,10 @@ jobs:
                             f"Skipped {self.skipped}.")
                       session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
-          raise SystemExit(pytest.main(["-vv", "-rf", "-m", "seatbelt", "tests/test_seatbelt.py"], plugins=[RequireProbes()]))
+          raise SystemExit(pytest.main(
+              ["-vv", "-rf", "-m", "seatbelt", "tests/test_seatbelt.py", "tests/test_testbox.py"],
+              plugins=[RequireProbes()],
+          ))
           PY
       - name: Unit tests
         if: ${{ !cancelled() }}

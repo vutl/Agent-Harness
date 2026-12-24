@@ -1,6 +1,7 @@
 """Real Seatbelt probes. Every denial has a live or successful host control."""
 
 import ctypes
+import errno
 import fcntl
 import mmap
 import os
@@ -78,6 +79,13 @@ def host(*argv, check=True, **kwargs):
     return subprocess.run(list(map(str, argv)), check=check, capture_output=True, timeout=10, **kwargs)
 
 
+def kill_left_over(world, pid):
+    version = quarantine._darwin_idversion(pid)
+    if version is not None and any(seatbelt._marker_pair(pid, (directory / "allow", directory / "deny")) == (0, 1)
+                                   for directory in world.records.glob(".markers-*")):
+        seatbelt._signal_generation(pid, version, signal.SIGKILL)
+
+
 def eventually(predicate, seconds=5):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -145,6 +153,44 @@ control, private = map(Path, sys.argv[1:])
 assert control.read_bytes() == b"control"
 denied(private.read_bytes)
 """, control, private, read_roots=(quoted,), deny_roots=(deny,))
+
+
+def test_hidden_root_looks_absent_and_keeps_the_marker_check(world, monkeypatch):
+    inside, outside, readonly = world.tree / "inside", world.outside / "outside", world.readonly / "read"
+    denied = world.outside / "denied"
+    for path in (inside, outside, readonly, denied):
+        path.write_bytes(b"control")
+        assert path.read_bytes() == b"control"
+    policy = {"hidden_roots": (world.tree.parent,), "deny_roots": (denied,)}
+    source = _DENIAL + """\
+import os
+import sys
+from pathlib import Path
+
+inside, outside, readonly, forbidden = map(Path, sys.argv[1:])
+assert inside.read_bytes() == readonly.read_bytes() == b"control"
+inside.write_bytes(b"changed")
+assert Path.cwd() == inside.parent and os.listdir(readonly.parent) == ["read"]
+for operation in (outside.read_bytes, outside.stat, lambda: os.listdir(outside.parent.parent)):
+    denied(operation, errno.ENOENT)
+assert not outside.is_file()
+denied(forbidden.read_bytes)
+for path in (outside, outside.with_name("new"), readonly, forbidden):
+    denied(lambda: path.write_bytes(b"unexpected"))
+print("hidden probe ran")
+"""
+    arguments = inside, outside, readonly, denied
+    assert world.probe(source, *arguments, **policy) == b"hidden probe ran\n"
+    assert outside.read_bytes() == readonly.read_bytes() == denied.read_bytes() == b"control"
+    assert not outside.with_name("new").exists()
+    render = seatbelt.render_profile
+    monkeypatch.setattr(seatbelt, "render_profile", lambda *args: render(*args).replace(
+        "(deny default)", "(allow default)", 1,
+    ))
+    inside.write_bytes(b"control")
+    result = sandbox.run(world.python(source, *arguments, **policy))
+    assert result.status == "blocked" and "sandbox marker check failed" in result.reason, result
+    assert inside.read_bytes() == b"control"
 
 
 def test_preexisting_external_hard_link_blocks_before_command(world):
@@ -569,7 +615,9 @@ def test_detached_children_are_reaped_without_signalling_unrelated_process(world
             unrelated.terminate()
 
 
-@pytest.mark.parametrize("fault", ["permissive", "allow-default", "broken", "no-ack", "unreadable-root"])
+@pytest.mark.parametrize("fault", [
+    "permissive", "allow-default", "broken", "no-ack", "unreadable-root", "unidentified", "no-creator",
+])
 def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
     sentinel = world.tree / "sentinel"
     request = world.python("import sys; from pathlib import Path; Path(sys.argv[1]).touch()", sentinel)
@@ -590,14 +638,48 @@ def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
         monkeypatch.setattr(seatbelt, "render_profile", lambda *args: render(*args).replace(
             '(allow file-read* (literal "/"))', '(deny file-read* (literal "/"))',
         ))
+    elif fault == "unidentified":
+        launch, identity, launched = seatbelt._launch, quarantine._darwin_identity, []
+        monkeypatch.setattr(seatbelt, "_launch", lambda *args: launched.append(launch(*args)) or launched[0])
+        monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, **options: (
+            None if launched and pid == launched[0].pid else identity(pid, **options)
+        ))
+    elif fault == "no-creator":  # as before macOS 15.4
+        identity = quarantine._darwin_identity
+        monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, **options: (
+            (found := identity(pid, **options)) and found._replace(creator=0)
+        ))
     else:
         monkeypatch.setattr(seatbelt, "_TRAMPOLINE", "printf A; exec /bin/sleep 15")
         monkeypatch.setattr(seatbelt, "_STARTUP_SECONDS", 0.5)
     result = sandbox.run(replace(request, execution_id=uuid.uuid4().hex))
-    assert result.status == "blocked" and result.exit_code is None, result
+    assert result.status == "blocked" and result.exit_code is None and not result.quarantined, result
     assert not sentinel.exists()
     if fault == "allow-default":
         assert "sandbox marker check failed" in result.reason, result
+    if fault in ("unidentified", "no-creator"):
+        assert "which process created another" in result.reason, result
+
+
+def test_verify_runs_while_the_write_scope_is_reserved(world):
+    sentinel = world.tree / "sentinel"
+    request = world.python("import sys; from pathlib import Path; Path(sys.argv[1]).touch()", sentinel)
+    states = []
+
+    def verify():
+        states.extend(record.state for record in quarantine.check(world.records, world.tree))
+        if refuse:
+            raise ValueError("the tree changed")
+
+    refuse = True
+    result = sandbox.run(request, verify=verify)
+    assert result.status == "blocked" and result.reason == "the tree changed" and result.exit_code is None, result
+    assert result.admitted and not result.quarantined and not sentinel.exists()
+    refuse = False
+    result = sandbox.run(replace(request, execution_id=uuid.uuid4().hex), verify=verify)
+    completed(result)
+    assert result.admitted and sentinel.exists() and states == ["running", "running"]
+    assert quarantine.check(world.records, world.tree) == []
 
 
 def test_cancel_before_release_never_runs_the_command(world, monkeypatch):
@@ -633,7 +715,7 @@ def test_cancel_while_the_host_verifies_the_sandbox(world, monkeypatch):
 
 def test_survivor_missed_by_the_scan_but_holding_the_output_is_quarantined(world, monkeypatch):
     assert seatbelt.available()
-    monkeypatch.setattr(seatbelt, "_scan", lambda markers, deadline: [])
+    monkeypatch.setattr(seatbelt._Hunt, "scan", lambda hunt, deadline: True)
     monkeypatch.setattr(seatbelt, "_OUTPUT_SECONDS", 0.3)
     pid_file = world.tree / "survivor.pid"
     try:
@@ -656,8 +738,245 @@ while not Path("survivor.pid").exists():
         assert record.state == "quarantined"
     finally:
         if pid_file.exists():
-            for directory in world.records.glob(".markers-*"):
-                seatbelt._signal(int(pid_file.read_text()), signal.SIGKILL, (directory / "allow", directory / "deny"))
+            kill_left_over(world, int(pid_file.read_text()))
+
+
+_STORM = """\
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static void touch(const char *name) {
+    int fd = open(name, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    write(fd, "x", 1);
+    close(fd);
+}
+
+int main(int argc, char **argv) {
+    const char *mode = argv[1];
+    time_t end = time(0) + 50;  /* it ends by itself if cleanup fails */
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+    for (unsigned turn = 0, full = 0; time(0) < end; turn++) {
+        if (turn % 64 == 0) touch("beat");
+        if (!strcmp(mode, "resume")) kill(0, SIGCONT);
+        pid_t child = fork();
+        if (child < 0 && !full++) touch("full");
+        if (child > 0 && !strcmp(mode, "chain")) _exit(0);
+        if (child == 0 && !strcmp(mode, "sessions")) setsid();
+        if (child == 0 && !strcmp(mode, "groups")) setpgid(0, 0);
+    }
+    return 0;
+}
+"""
+
+
+@pytest.mark.parametrize(("mode", "processes"), (
+    ("tree", 100), ("sessions", 256), ("groups", 256), ("resume", 100), ("resume", 256), ("chain", 100),
+))
+def test_fork_storm_is_limited_and_nothing_is_left(world, monkeypatch, capsys, mode, processes):
+    """`resume` keeps waking all others up; in `chain` every process forks once and ends."""
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    scans, killed, filled = [], [], []
+    scan, send, full = seatbelt._Hunt.scan, seatbelt._signal_generation, seatbelt._full
+
+    def timed_scan(*args):
+        start = time.monotonic()
+        try:
+            return scan(*args)
+        finally:
+            scans.append((start, time.monotonic()))
+
+    def counted_signal(*args):
+        delivered = send(*args)
+        killed.extend([args] * delivered)
+        return delivered
+
+    monkeypatch.setattr(seatbelt._Hunt, "scan", timed_scan)
+    monkeypatch.setattr(seatbelt, "_signal_generation", counted_signal)
+    monkeypatch.setattr(seatbelt, "_full", lambda count: filled.append(time.monotonic()) or full(count))
+    source, storm, beat = world.outside / "storm.c", world.tree / "storm", world.tree / "beat"
+    source.write_text(_STORM)
+    host("/usr/bin/cc", "-O1", "-o", storm, source)
+    present = len(seatbelt._own_pids())
+    cancelled, results = threading.Event(), []
+    request = world.request((storm, mode), timeout=20, rlimits=sandbox.RLimits(processes=processes))
+    runner = threading.Thread(target=lambda: results.append(sandbox.run(request, cancel=cancelled)), daemon=True)
+    runner.start()
+    try:
+        if mode == "chain":  # the command itself ends at once
+            runner.join(timeout=30)
+        else:
+            assert eventually((world.tree / "full").exists, seconds=15), (results, len(seatbelt._own_pids()))
+            assert len(seatbelt._own_pids()) <= present + processes + 20  # other programs come and go
+            host("/usr/bin/true")  # the user can still start programs
+            last = beat.stat().st_mtime_ns
+            assert eventually(lambda: beat.stat().st_mtime_ns != last)
+    finally:
+        cancelled.set()
+        runner.join(timeout=50)
+    result, = results
+    with capsys.disabled():
+        print(f" cleanup {scans[-1][1] - scans[0][0]:.2f}s, {len(scans)} scans, the longest "
+              f"{max(end - start for start, end in scans):.2f}s, {len(killed)} killed, filled {bool(filled)}", end=" ")
+    assert result.status == ("completed" if mode == "chain" else "cancelled") and not result.quarantined, result
+    last = beat.stat().st_mtime_ns
+    time.sleep(0.5)
+    assert beat.stat().st_mtime_ns == last
+    assert quarantine.check(world.records, world.tree) == []
+    assert eventually(lambda: len(seatbelt._own_pids()) <= present + 20), len(seatbelt._own_pids())
+
+
+def test_kernel_numbers_identify_descendants():
+    """What cleanup relies on: numbers and generations ascend. An exec changes the generation, and the parent of an
+    orphan, but neither the number of a process nor the generation of its creator."""
+    source = """\
+import os
+import time
+if os.fork() == 0:
+    os.setsid()
+    print(os.getpid(), flush=True)
+    while os.getppid() != 1:
+        time.sleep(0.001)
+    os.execv("/bin/sleep", ["sleep", "5"])
+os.read(0, 1)
+"""
+    identity, own = quarantine._darwin_identity, quarantine._darwin_identity(os.getpid())
+    with subprocess.Popen([_PYTHON, "-I", "-S", "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as middle:
+        pid = int(middle.stdout.readline())
+        first, second = identity(middle.pid), identity(pid)
+        assert own.number == first.parent < first.number == second.parent < second.number
+        assert own.generation == first.creator < first.generation == second.creator < second.generation
+        assert not quarantine._darwin_exited(middle.pid)
+        middle.stdin.write(b"x")
+        middle.stdin.flush()
+        assert eventually(lambda: quarantine._darwin_exited(middle.pid))
+        assert identity(middle.pid) is None and identity(middle.pid, ended=True).number == first.number
+        assert eventually(lambda: identity(pid).generation != second.generation)
+        third = identity(pid)
+        assert (third.number, third.parent, third.creator) == (second.number, 1, second.creator)
+        assert third.generation > second.generation
+        middle.wait()
+        assert identity(middle.pid, ended=True) is None and identity(pid) == third
+        os.kill(pid, signal.SIGKILL)
+
+
+def test_orphan_that_starts_another_program_is_killed(world, monkeypatch):
+    """It gets launchd as its parent while the command still runs, and nothing else shows that it was left behind."""
+    killed, send = [], seatbelt._signal_generation
+
+    def noted_signal(pid, *args):
+        delivered = send(pid, *args)
+        killed.extend([pid] * delivered)
+        return delivered
+
+    monkeypatch.setattr(seatbelt, "_signal_generation", noted_signal)
+    pid = int(world.probe("""\
+import os
+import time
+running, report = os.pipe()
+if os.fork() == 0:
+    if os.fork() == 0:
+        os.setsid()
+        while os.getppid() != 1:
+            time.sleep(0.001)
+        print(os.getpid(), flush=True)
+        null = os.open("/dev/null", os.O_RDWR)
+        for descriptor in range(3):
+            os.dup2(null, descriptor)
+        os.execv("/bin/sleep", ["sleep", "20"])
+    os._exit(0)
+os.close(report)
+os.read(running, 1)  # returns when the exec closes the other end
+"""))
+    assert pid in killed and not _alive(pid)
+    assert quarantine.check(world.records, world.tree) == []
+
+
+def test_run_waits_for_the_system_calls_of_killed_processes(world, monkeypatch):
+    cleanup, clone, seen = seatbelt._cleanup, world.tree / "clone", []
+
+    def noted_cleanup(*args):
+        failure = cleanup(*args)
+        seen.append(clone.exists())
+        return failure
+
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    monkeypatch.setattr(seatbelt, "_cleanup", noted_cleanup)
+    world.probe("""\
+import ctypes
+import os
+import threading
+import time
+os.mkdir("many")
+for number in range(20_000):  # a copy takes much longer than it takes to kill the process
+    os.close(os.open(f"many/{number}", os.O_CREAT | os.O_WRONLY))
+system = ctypes.CDLL(None)
+os.mkdir("few")
+assert system.clonefile(b"few", b"copy", 0) == 0
+running, report = os.pipe()
+if os.fork() == 0:
+    null = os.open("/dev/null", os.O_RDWR)
+    for descriptor in range(3):
+        os.dup2(null, descriptor)
+    threading.Thread(target=lambda: (os.write(report, b"x"), system.clonefile(b"many", b"clone", 0))).start()
+    time.sleep(20)
+    os._exit(0)
+os.read(running, 1)
+time.sleep(0.01)
+""", timeout=60)
+    time.sleep(1)
+    assert seen == [clone.exists()]
+
+
+def test_run_cannot_have_its_processes_traced(world):
+    """A stopped process whose tracer does not answer ignores SIGKILL: cleanup could never end it."""
+    source = """\
+import ctypes
+import os
+import sys
+lib = ctypes.CDLL(None, use_errno=True)
+child = os.fork()
+if child == 0:
+    result = lib.ptrace(0, 0, None, 0)  # PT_TRACE_ME
+    os._exit(0 if result == 0 else ctypes.get_errno())
+print(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+    assert host(_PYTHON, "-I", "-S", "-c", source).stdout == b"0\n"
+    assert world.probe(source) == b"%d\n" % errno.EPERM
+
+
+def test_run_ends_before_the_disk_is_full(world):
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    refused = sandbox.run(world.request(("/usr/bin/touch", "started"), rlimits=sandbox.RLimits(free_space=1 << 62)))
+    assert refused.status == "blocked" and "is free on the volume" in refused.reason, refused
+    assert not refused.quarantined and not (world.tree / "started").exists()
+    volume = os.statvfs(world.tree)
+    reserve = volume.f_bavail * volume.f_frsize - 300 * 1024**2
+    result = sandbox.run(world.python("""\
+import os
+import time
+block = os.urandom(8 * 1024**2)
+for number in range(200):
+    with open(f"part-{number}", "wb") as file:
+        file.write(block)
+    time.sleep(0.03)
+""", timeout=30, rlimits=sandbox.RLimits(free_space=reserve)))
+    assert result.status == "blocked" and "stopped: less than" in result.reason and not result.quarantined, result
+    assert 0 < len(list(world.tree.glob("part-*"))) < 200
+
+
+def test_run_ends_when_memory_is_critically_short(world, monkeypatch):
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    assert seatbelt._memory_pressure() in (1, 2, 4)
+    started = world.tree / "started"
+    monkeypatch.setattr(seatbelt, "_memory_pressure", lambda: 4 if started.exists() else 1)
+    result = sandbox.run(world.request(("/bin/sh", "-c", "touch started; exec sleep 8")))
+    assert result.status == "blocked" and "stopped: the system is critically short of memory" in result.reason, result
+    assert not result.quarantined
 
 
 def test_exit_65_exec_failure_and_forged_ack(world):
@@ -692,10 +1011,10 @@ print("lost exit status blocked")
 def test_cleanup_kills_direct_child_when_every_scan_fails(world, monkeypatch):
     assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
 
-    def fail_scan(markers, deadline):
+    def fail_scan(hunt, deadline):
         raise OSError("injected process scan failure")
 
-    monkeypatch.setattr(seatbelt, "_scan", fail_scan)
+    monkeypatch.setattr(seatbelt._Hunt, "scan", fail_scan)
     monkeypatch.setattr(seatbelt, "_CLEANUP_SECONDS", 0.6)
     result = sandbox.run(world.python("""\
 import os
@@ -732,7 +1051,10 @@ import resource
 assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
 assert resource.getrlimit(resource.RLIMIT_NOFILE) == (96, 96)
 assert resource.getrlimit(resource.RLIMIT_FSIZE) == (1024, 1024)
-""", rlimits=sandbox.RLimits(open_files=96, file_size=1024))
+import os
+import sys
+assert os.getpriority(os.PRIO_PROCESS, 0) == int(sys.argv[1]) + 5, (os.getpriority(os.PRIO_PROCESS, 0), sys.argv)
+""", os.getpriority(os.PRIO_PROCESS, 0), rlimits=sandbox.RLimits(open_files=96, file_size=1024))
 
 
 def test_nested_run_is_blocked(world):
@@ -795,8 +1117,7 @@ raise AssertionError(result)
             if marker.exists() and marker.stat().st_size:
                 pid = int(marker.read_text())
                 if _alive(pid):
-                    for directory in world.records.glob(".markers-*"):
-                        seatbelt._signal(pid, signal.SIGKILL, (directory / "allow", directory / "deny"))
+                    kill_left_over(world, pid)
 
 
 _POSIX_IPC = """\

@@ -8,7 +8,7 @@ import re
 import sys
 import time
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -22,8 +22,10 @@ EXECUTION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 class RLimits:
     open_files: int = 256
     file_size: int = 64 * 1024 * 1024
-    # RLIMIT_NPROC counts processes per user, across executions.
-    processes: int | None = None
+    # How many processes the run may add to those the user has when it starts.
+    processes: int = 256
+    # Less free space than this on a volume with a write root blocks the run, or ends it.
+    free_space: int = 0
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,9 @@ class ExecPolicy:
     read_roots: tuple[Path, ...] = ()
     write_roots: tuple[Path, ...] = ()
     deny_roots: tuple[Path, ...] = ()
+    # Grants nothing. What no other rule grants in here looks missing (ENOENT) instead of forbidden, so
+    # that a tool which searches parent directories for its configuration carries on. May contain other roots.
+    hidden_roots: tuple[Path, ...] = ()
     # Opening the network is a separate permission that no one has yet. An unrestricted rule would
     # also reach Unix sockets (container daemons, credential agents), which is a way out.
     network: Literal["deny"] = "deny"
@@ -42,7 +47,7 @@ class ExecPolicy:
     rlimits: RLimits = field(default_factory=RLimits)
 
     def __post_init__(self):
-        for name in ("read_roots", "write_roots", "deny_roots"):
+        for name in ("read_roots", "write_roots", "deny_roots", "hidden_roots"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
 
@@ -76,6 +81,8 @@ class ExecResult:
     backend: str = ""
     policy_hash: str = ""
     quarantined: bool = False
+    # This run reserved its write scope. A quarantined result without it reports an earlier run's quarantine.
+    admitted: bool = False
 
 
 class Cancellation(Protocol):
@@ -85,7 +92,8 @@ class Cancellation(Protocol):
 class Backend(Protocol):
     def available(self) -> bool: ...
 
-    def run(self, request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResult: ...
+    def run(self, request: ExecRequest, *, cancel: Cancellation | None = None,
+            verify: Callable[[], None] | None = None) -> ExecResult: ...
 
 
 def path_text(path: Path | str) -> str:
@@ -93,6 +101,20 @@ def path_text(path: Path | str) -> str:
     if any(unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in value):
         raise ValueError("path contains an unsupported character")
     return value
+
+
+def follow(path: Path | str, *, missing: bool = False) -> Path:
+    """Resolve symlinks, but no more of them than the kernel follows: realpath sets no limit of its own, and a
+    long enough chain exhausts Python's stack."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        if not missing:
+            raise
+    try:
+        return Path(os.path.realpath(path, strict=not missing))
+    except RecursionError as exc:  # the chain appeared since
+        raise ValueError("path leads through too many symlinks") from exc
 
 
 def real_path(path: Path | str, *, missing: bool = False, no_symlinks: bool = False) -> Path:
@@ -105,7 +127,7 @@ def real_path(path: Path | str, *, missing: bool = False, no_symlinks: bool = Fa
             current /= part
             if current.is_symlink():
                 raise ValueError("write root traverses a symlink")
-    resolved = Path(path_text(os.path.realpath(value, strict=not missing)))
+    resolved = Path(path_text(follow(value, missing=missing)))
     # Admit missing leaves while still rejecting loops and inaccessible ancestors.
     for ancestor in (resolved, *resolved.parents):
         try:
@@ -120,7 +142,8 @@ def real_path(path: Path | str, *, missing: bool = False, no_symlinks: bool = Fa
         # caller used different case or Unicode normalization on an APFS volume.
         import fcntl
 
-        fd = os.open(ancestor, os.O_EVTONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: a worker can put a FIFO here, and even an O_EVTONLY open waits for its writer.
+        fd = os.open(ancestor, os.O_EVTONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             raw = fcntl.fcntl(fd, 50, bytes(1024))  # F_GETPATH, MAXPATHLEN
         finally:
@@ -148,6 +171,7 @@ def validate_policy(policy: ExecPolicy) -> ExecPolicy:
     reads = tuple(real_path(path) for path in policy.read_roots)
     writes = tuple(real_path(path, no_symlinks=True) for path in policy.write_roots)
     denies = tuple(real_path(path, missing=True) for path in policy.deny_roots)
+    hidden = tuple(real_path(path) for path in policy.hidden_roots)
     home = Path.home().resolve()
     for path in writes:
         if not path.is_dir():
@@ -163,21 +187,20 @@ def validate_policy(policy: ExecPolicy) -> ExecPolicy:
     if type(policy.output_cap) is not int or policy.output_cap < 0:
         raise ValueError("output cap must be a nonnegative integer")
     limits = policy.rlimits
-    active = (limits.open_files, limits.file_size)
-    if limits.processes is not None:
-        active += (limits.processes,)
-    for limit in active:
+    for limit in (limits.open_files, limits.file_size, limits.processes):
         if type(limit) is not int or not 0 < limit < (1 << 63):
             raise ValueError("resource limits must be positive integers")
+    if type(limits.free_space) is not int or limits.free_space < 0:
+        raise ValueError("free space must be a nonnegative integer")
     for key, value in policy.env.items():
         if not isinstance(key, str) or not isinstance(value, str) or not key or "=" in key or "\0" in key + value:
             raise ValueError("invalid environment entry")
-    return replace(policy, read_roots=reads, write_roots=writes, deny_roots=denies)
+    return replace(policy, read_roots=reads, write_roots=writes, deny_roots=denies, hidden_roots=hidden)
 
 
 def policy_hash(policy: ExecPolicy) -> str:
-    fields = (policy.read_roots, policy.write_roots, policy.deny_roots, policy.network, dict(policy.env),
-              policy.timeout, policy.output_cap, vars(policy.rlimits))
+    fields = (policy.read_roots, policy.write_roots, policy.deny_roots, policy.hidden_roots, policy.network,
+              dict(policy.env), policy.timeout, policy.output_cap, vars(policy.rlimits))
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=os.fspath).encode()).hexdigest()
 
 
@@ -209,7 +232,10 @@ def _backend() -> Backend | None:
     return None
 
 
-def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResult:
+def run(request: ExecRequest, *, cancel: Cancellation | None = None,
+        verify: Callable[[], None] | None = None) -> ExecResult:
+    """Run once. ``verify`` is called when no other run can hold the write scope any more, before anything starts;
+    a ValueError or OSError from it blocks the run."""
     start = time.monotonic()
     try:
         backend = _backend()
@@ -223,4 +249,4 @@ def run(request: ExecRequest, *, cancel: Cancellation | None = None) -> ExecResu
         except (OSError, TypeError, ValueError, OverflowError) as exc:
             reason = str(exc)
         return ExecResult("blocked", reason=reason, policy_hash=digest, duration=time.monotonic() - start)
-    return backend.run(request, cancel=cancel)
+    return backend.run(request, cancel=cancel, verify=verify)

@@ -126,11 +126,40 @@ class Settings:
         return str(name or (self.root.name if self.root else "this repository"))
 
 
-_TEST_OPT_OUTS = ("unsandboxed", "network")
+_TEST_PATH_OPTIONS = ("dependency_dir", "toolchain_roots", "deny_roots")
+_TEST_OPT_OUTS = ("unsandboxed", "network", *_TEST_PATH_OPTIONS)
 
 
 def _table(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def project_tests(settings: Settings) -> dict[str, Any]:
+    project = str(settings.root.resolve()) if settings.root is not None else ""
+    return _table(_table(_table(settings.data.get("projects")).get(project)).get("tests"))
+
+
+def tests_timeout(settings: Settings) -> int:
+    """The project-specific test timeout, falling back to the general test timeout."""
+    default = settings.section("tests").get("timeout", 1800)
+    own = project_tests(settings).get("timeout")
+    if isinstance(own, bool) or not isinstance(own, int | float) or own < 0:
+        own = None
+    return int(default if own is None else own)
+
+
+def _validate_test_paths(options: dict[str, Any], prefix: str) -> None:
+    for key in _TEST_PATH_OPTIONS:
+        if key not in options:
+            continue
+        value = options[key]
+        if key == "dependency_dir":
+            valid, expected = isinstance(value, str), "a path string"
+        else:
+            valid = isinstance(value, list) and all(isinstance(path, str) for path in value)
+            expected = "a list of path strings"
+        if not valid:
+            raise ConfigError(f"{prefix}.{key} in the user layer must be {expected}")
 
 
 def _extract_test_options(layer: dict[str, Any], *, pin_command: bool = False) -> dict[str, Any]:
@@ -611,8 +640,15 @@ def load(start: Path | None = None) -> Settings:
         for key in _key_paths(repo.pop("supervisor"), "supervisor"):
             warnings.append(f"ignored repository {key}; configure it in the user layer")
 
+    repo_defaults = _table(repo.get("tests"))
+    for key in _TEST_PATH_OPTIONS:
+        _table(package.get("tests")).pop(key, None)
+        _ignore_repo(repo_defaults, key, f"tests.{key}", warnings)
+    _validate_test_paths(_table(user.get("tests")), "tests")
     _extract_test_options(package)
     user_tests = _extract_test_options(user, pin_command=True)
+    for project, config in user_tests.items():
+        _validate_test_paths(config["tests"], f'projects."{project}".tests')
     repo_tests = _extract_test_options(repo)
     for project, config in repo_tests.items():
         for key in config["tests"]:

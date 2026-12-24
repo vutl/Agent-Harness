@@ -36,11 +36,15 @@ import fnmatch
 import hashlib
 import os
 import secrets
+import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -64,6 +68,15 @@ SUBMODULES_SKIP = "--ignore-submodules=all"
 _SUBMODULE_CONFIG = ("-c", "diff.ignoreSubmodules=all", "-c", "submodule.recurse=false",
                      "-c", "status.submoduleSummary=false", "-c", "push.recurseSubmodules=no",
                      "-c", "fetch.recurseSubmodules=no")
+# For ``bounded_process``: the system's own. PATH and user-installed links can lead to files that a worker writes to.
+_HOST_GIT = "/usr/bin/git"
+_BOUNDED_ENV = ("GIT_CONFIG_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS", "GIT_LITERAL_PATHSPECS", "GIT_DIR", "GIT_COMMON_DIR",
+                "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "HOME")
+# Git before 2.45 may ignore GIT_NO_LAZY_FETCH. With no protocol allowed, a fetch it starts fails before it connects.
+_BOUNDED_SETTINGS = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_LAZY_FETCH": "1",
+                     "GIT_ALLOW_PROTOCOL": "none"}
+_BOUNDED_SECONDS = 10
+_BOUNDED_BYTES = 64 * 1024 * 1024
 NESTED_REASON = "nested repository or submodule"
 # ``<PROJECT_DIR>/state/wt`` (``config.PROJECT_DIR``): where ``Settings.state_dir`` puts the worktrees of a checkout.
 _WORKTREE_DIRS = (".agent-harness", "state", "wt")
@@ -106,6 +119,9 @@ _REPOSITORY_ENV = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CEILING_DIRECTORIES",
 )
+
+
+GitProcess = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
 @dataclass(frozen=True)
@@ -255,8 +271,11 @@ def _check_pin(pin: WorktreePin) -> None:
     if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
         raise GitTamperError(f"{dotgit} is not the small regular file 'gitdir: {expected}'")
     try:
-        descriptor = os.open(dotgit, os.O_RDONLY | os.O_NOFOLLOW)
+        # Not blocking, and checked again once open: a running worker could put a FIFO here after the check above.
+        descriptor = os.open(dotgit, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise GitTamperError(f"{dotgit} is not the small regular file 'gitdir: {expected}'")
             text = os.read(descriptor, 4097).decode("utf-8")
         finally:
             os.close(descriptor)
@@ -281,14 +300,29 @@ def _check_pin(pin: WorktreePin) -> None:
             raise GitTamperError(f"{expected / name} exists; the harness never creates a per-worktree git config")
 
 
-def verify_worktree(worktree: Path) -> Path | None:
-    """The git directory ``worktree`` is pinned to, after checking it; None when it is not a harness worktree.
-    Raises ``GitTamperError`` when ``.git`` or the registration is not what git left."""
+def verified_worktree_pin(worktree: Path, *, root: Path | None = None) -> WorktreePin | None:
+    """Check the pin, optionally requiring it to belong to the trusted main checkout ``root``."""
     pin = pin_for(worktree)
     if pin is None:
         return None
+    if root is not None:
+        trusted = _TRUSTED.get(_real(root))
+        if trusted is None or pin.common != trusted.common:
+            return None
     _check_pin(pin)
-    return pin.git_dir
+    return pin
+
+
+def verify_worktree(worktree: Path) -> Path | None:
+    """The verified git directory, or None when there is no pin."""
+    pin = verified_worktree_pin(worktree)
+    return pin.git_dir if pin else None
+
+
+def sibling_worktrees(pin: WorktreePin) -> tuple[Path, ...]:
+    """Other registered paths from the same trusted git directory."""
+    return tuple(path for _, tree in _registered_worktrees(pin.common)
+                 if (path := _real(tree)) != pin.worktree)
 
 
 def expected_git_dir(worktree: Path) -> Path | None:
@@ -362,6 +396,12 @@ def _checked_pin(cwd: Path) -> WorktreePin | None:
     return None
 
 
+def _git_call(args: tuple[str, ...], cwd: Path) -> tuple[list[str], dict[str, str]]:
+    pin = _checked_pin(cwd)
+    return (["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *_SUBMODULE_CONFIG, *args],
+            _environment(cwd, pin))
+
+
 def git_process(*args: str, cwd: Path, check: bool = False,
                 errors: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run git. ``errors="replace"`` decodes the output as UTF-8 with replacement characters, for text that only
@@ -370,16 +410,51 @@ def git_process(*args: str, cwd: Path, check: bool = False,
     In a harness worktree the call is pinned to the git directory git registered for it and refused with
     ``GitTamperError`` when the worktree's ``.git`` is no longer the pointer git wrote (see the module docstring).
     Every other call is a main-checkout call: user configuration applies, discovery stops at the checkout."""
-    pin = _checked_pin(cwd)
+    argv, env = _git_call(args, cwd)
     decoding: dict[str, Any] = {"encoding": "utf-8", "errors": errors} if errors else {"text": True}
-    return subprocess.run(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *_SUBMODULE_CONFIG, *args],
-        cwd=cwd, capture_output=True, check=check, **decoding, env=_environment(cwd, pin),
-    )
+    return subprocess.run(argv, cwd=cwd, capture_output=True, check=check, **decoding, env=env)
 
 
-def git(*args: str, cwd: Path, check: bool = True) -> str:
-    completed = git_process(*args, cwd=cwd)
+def bounded_process(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """``git_process`` for a worktree whose code runs unattended: the system's git, limited in time and output, that
+    fetches nothing. Unlike text mode it keeps a carriage return in a file name."""
+    if not os.access(_HOST_GIT, os.X_OK):
+        raise GitError(f"no git at {_HOST_GIT}")
+    argv, env = _git_call(args, cwd)
+    # Nothing else of the environment: a loader path, for one, could name a directory that a worker writes to.
+    env = {name: env[name] for name in _BOUNDED_ENV if name in env} | _BOUNDED_SETTINGS
+    deadline = time.monotonic() + _BOUNDED_SECONDS
+    process = subprocess.Popen([_HOST_GIT, *argv[1:]], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    output, errors = bytearray(), bytearray()
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ, output)
+            selector.register(process.stderr, selectors.EVENT_READ, errors)
+            while (left := deadline - time.monotonic()) > 0 and len(output) + len(errors) <= _BOUNDED_BYTES:
+                if not selector.get_map():
+                    code = process.wait(left)
+                    return subprocess.CompletedProcess(argv, code, os.fsdecode(bytes(output)),
+                                                       os.fsdecode(bytes(errors[-2000:])))
+                for key, _ in selector.select(left):
+                    if chunk := os.read(key.fd, 65536):
+                        key.data.extend(chunk)
+                    else:
+                        selector.unregister(key.fileobj)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        if process.returncode is None:  # not reaped, so its process group cannot be another one's
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        process.stdout.close()
+        process.stderr.close()
+    raise GitError(f"git {args[0]} exceeded its limit of {_BOUNDED_SECONDS} s or {_BOUNDED_BYTES} bytes")
+
+
+def git(*args: str, cwd: Path, check: bool = True, process: GitProcess | None = None) -> str:
+    completed = (process or git_process)(*args, cwd=cwd)
     if check and completed.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {completed.stderr.strip() or completed.stdout.strip()}")
     return completed.stdout if "-z" in args else completed.stdout.strip()
@@ -658,15 +733,16 @@ def changed_paths(cwd: Path, *, untracked: bool = True) -> list[tuple[str, str]]
     return result
 
 
-def _unborn_head(cwd: Path) -> bool:
+def _unborn_head(cwd: Path, process: GitProcess | None = None) -> bool:
     """True when HEAD names a branch that has no commit yet. A HEAD that is broken in any other way (a detached
     hash with no object, garbage) is not unborn: the caller then goes on to ``ls-tree`` and gets a ``GitError``."""
-    if git_process("rev-parse", "--verify", "-q", "HEAD", cwd=cwd).returncode == 0:
+    process = process or git_process
+    if process("rev-parse", "--verify", "-q", "HEAD", cwd=cwd).returncode == 0:
         return False
-    return git_process("symbolic-ref", "-q", "HEAD", cwd=cwd).returncode == 0
+    return process("symbolic-ref", "-q", "HEAD", cwd=cwd).returncode == 0
 
 
-def gitlink_paths(cwd: Path) -> set[str]:
+def gitlink_paths(cwd: Path, *, process: GitProcess | None = None) -> set[str]:
     """Paths that are a gitlink (mode 160000) in the index or in HEAD, exactly as git lists them.
 
     It can only list git's own data and says nothing about the paths: a tree entry may be named ``..`` (``git mktree``
@@ -675,9 +751,9 @@ def gitlink_paths(cwd: Path) -> set[str]:
     other failure (a HEAD that cannot be resolved and is not an unborn branch, a failing ``ls-tree``) raises
     ``GitError``."""
     found: set[str] = set()
-    listings = [git("ls-files", "-s", "-z", cwd=cwd)]
-    if not _unborn_head(cwd):
-        listings.append(git("ls-tree", "-r", "-z", "HEAD", cwd=cwd))
+    listings = [git("ls-files", "-s", "-z", cwd=cwd, process=process)]
+    if not _unborn_head(cwd, process):
+        listings.append(git("ls-tree", "-r", "-z", "HEAD", cwd=cwd, process=process))
     for listing in listings:
         for entry in listing.split("\0"):
             meta, _, path = entry.partition("\t")
@@ -694,14 +770,14 @@ def _unsafe_gitlink_path(path: str) -> bool:
     return any(part in ("", ".", "..") or part.lower() == ".git" for part in path.split("/"))
 
 
-def populated_gitlinks(cwd: Path) -> list[str]:
+def populated_gitlinks(cwd: Path, *, process: GitProcess | None = None) -> list[str]:
     """Gitlink paths (index or HEAD) whose work-tree directory has a ``.git`` (a file, a directory or a symlink).
 
     In that state git starts a child ``git status`` inside the directory. ``git worktree add`` never populates a
     submodule, so in a harness worktree it is something a worker did. ``cwd`` is the root of the work tree.
     A path that is unsafe (``_unsafe_gitlink_path``) is always reported and the file system is not touched for it:
     it fails closed, the run is blocked."""
-    return sorted(link for link in gitlink_paths(cwd)
+    return sorted(link for link in gitlink_paths(cwd, process=process)
                   if _unsafe_gitlink_path(link) or os.path.lexists(cwd / link / ".git"))
 
 

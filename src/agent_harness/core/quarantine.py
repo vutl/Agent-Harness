@@ -15,9 +15,9 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
-from .sandbox import EXECUTION_ID, Cancellation, overlaps, path_text
+from .sandbox import EXECUTION_ID, Cancellation, follow, overlaps, path_text
 
 State = Literal["running", "clean", "quarantined", "released"]
 _MAX_RECORD = 32 * 1024
@@ -47,7 +47,7 @@ class _ProcShortBSDInfo(ctypes.Structure):
 class _ProcUniqueIdentifierInfo(ctypes.Structure):
     _fields_ = (
         ("uuid", ctypes.c_ubyte * 16), ("uniqueid", ctypes.c_uint64), ("parent_uniqueid", ctypes.c_uint64),
-        ("idversion", ctypes.c_int32), ("original_parent_idversion", ctypes.c_uint32),
+        ("idversion", ctypes.c_uint32), ("original_parent_idversion", ctypes.c_uint32),
         ("reserved", ctypes.c_uint64 * 2),
     )
 
@@ -57,14 +57,14 @@ def _libproc() -> ctypes.CDLL:
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
     lib.proc_pidinfo.restype = ctypes.c_int
-    lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    lib.proc_listallpids.restype = ctypes.c_int
+    lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_listpids.restype = ctypes.c_int
     return lib
 
 
-def _darwin_info(pid: int, flavor: int, info) -> bool:
+def _darwin_info(pid: int, flavor: int, info, arg: int = 0) -> bool:
     ctypes.set_errno(0)
-    size = _libproc().proc_pidinfo(pid, flavor, 0, ctypes.byref(info), ctypes.sizeof(info))
+    size = _libproc().proc_pidinfo(pid, flavor, arg, ctypes.byref(info), ctypes.sizeof(info))
     if size == ctypes.sizeof(info):
         return True
     if size <= 0 and ctypes.get_errno() == errno.ESRCH:
@@ -72,16 +72,34 @@ def _darwin_info(pid: int, flavor: int, info) -> bool:
     raise OSError(f"cannot read process identity for PID {pid}")
 
 
-def _darwin_credentials(pid: int) -> tuple[int, int] | None:
-    info = _ProcShortBSDInfo()
-    if _darwin_info(pid, 13, info) and info.status != 5:  # PROC_PIDT_SHORTBSDINFO, SZOMB
-        return info.uid, info.ruid
-    return None
+class Identity(NamedTuple):
+    """The kernel counts numbers and generations up and uses none twice. A process keeps its number. An exec gives it
+    a new generation, and the number of its parent at that time, which for an orphan is launchd. The generation that
+    its creator had when it created the process never changes."""
+
+    number: int
+    parent: int
+    generation: int
+    creator: int
+
+
+def _darwin_identity(pid: int, *, ended: bool = False) -> Identity | None:
+    """With `ended`, also of a process that is exiting or was not reaped yet."""
+    info = _ProcUniqueIdentifierInfo()
+    if not _darwin_info(pid, 17, info, int(ended)):  # PROC_PIDUNIQIDENTIFIERINFO
+        return None
+    return Identity(info.uniqueid, info.parent_uniqueid, info.idversion, info.original_parent_idversion)
 
 
 def _darwin_idversion(pid: int) -> int | None:
-    info = _ProcUniqueIdentifierInfo()
-    return info.idversion if _darwin_info(pid, 17, info) else None  # PROC_PIDUNIQIDENTIFIERINFO
+    identity = _darwin_identity(pid)
+    return None if identity is None else identity.generation
+
+
+def _darwin_exited(pid: int) -> bool:
+    """It has ended for good. Before that, an exiting process can still finish the system calls of its threads."""
+    info = _ProcShortBSDInfo()
+    return _darwin_info(pid, 13, info, 1) and info.status == 5  # PROC_PIDT_SHORTBSDINFO with zombies, SZOMB
 
 
 def _start(info: _ProcBSDInfo) -> str:
@@ -262,9 +280,18 @@ def _blocking(record: Record) -> Record:
     return record
 
 
-def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()) -> list[Record]:
-    """Return overlapping active or quarantined executions, including records of unknown scope."""
-    directory = Path(directory)
+def _gone(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass  # it may still be there
+    return False
+
+
+def _records(directory: Path) -> list[Record]:
+    """Every record. A directory that cannot be read gives one record of unknown scope."""
     try:
         _directory(directory)
     except FileNotFoundError:
@@ -272,10 +299,17 @@ def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()
     except (OSError, ValueError):
         return [Record(directory, None, "quarantined", reason="execution record directory is unsafe or unreadable")]
     try:
-        records = sorted(path for path in directory.iterdir() if path.suffix == ".json")
+        paths = sorted(path for path in directory.iterdir() if path.suffix == ".json")
     except OSError:
         return [Record(directory, None, "quarantined", reason="execution record directory cannot be listed")]
-    roots = tuple(Path(path).resolve() for path in (worktree, *write_roots))
+    # An admission deletes clean records, perhaps since the listing: a name that is gone blocks nothing.
+    return [record for path in paths if (record := _read(path)).worktree is not None or not _gone(path)]
+
+
+def _overlapping(records: list[Record], worktree: Path, write_roots: tuple[Path, ...]) -> list[Record]:
+    # Also as given: a link put there since must not hide the record of what was there.
+    roots = {root for path in map(Path, (worktree, *write_roots))
+             for root in (path.absolute(), follow(path, missing=True))}
     inodes = set()
     for path in {parent for root in roots for parent in (root, *root.parents)}:
         try:
@@ -284,22 +318,35 @@ def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()
             continue
         if stat.S_ISDIR(info.st_mode):
             inodes.add(info.st_ino)
-    return [_blocking(record) for path in records if (record := _read(path)).state in ("running", "quarantined")
+    return [_blocking(record) for record in records if record.state in ("running", "quarantined")
             and (record.scope is None or any(inode in inodes or any(overlaps(root, recorded) for root in roots)
                                              for recorded, inode in record.scope))]
+
+
+def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()) -> list[Record]:
+    """Return overlapping active or quarantined executions, including records of unknown scope."""
+    return _overlapping(_records(Path(directory)), worktree, write_roots)
+
+
+def _inode(root: Path) -> int:
+    """Of a directory that the policy grants. The record must name that path and not what a link leads to."""
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or follow(root) != root:
+        raise ValueError(f"write scope {root} must be a directory and not lead through a symlink")
+    return info.st_ino
 
 
 def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, *,
           write_roots: tuple[Path, ...] = (), cancel: Cancellation | None = None) -> Record:
     if not EXECUTION_ID.fullmatch(execution_id):
         raise ValueError("invalid execution id")
-    worktree = worktree.resolve()
-    roots = tuple(dict.fromkeys((worktree, *(root.resolve() for root in write_roots))))
+    roots = tuple(dict.fromkeys((worktree, *write_roots)))
     state_directory = directory.resolve()
     if any(overlaps(state_directory, root) for root in roots):
         raise ValueError("execution record directory overlaps the write scope")
     with _locked(directory, cancel):
-        if check(directory, worktree, write_roots=roots[1:]):
+        records = _records(directory)
+        if _overlapping(records, worktree, roots[1:]):
             raise ValueError("write scope has an active or quarantined execution record")
         path = directory / f"{execution_id}.json"
         if os.path.lexists(path):
@@ -308,8 +355,13 @@ def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, 
         start = process_start(pid)
         if start is None:
             raise OSError("cannot identify execution owner")
-        scope = tuple((root, root.stat().st_ino) for root in roots)
+        scope = tuple((root, _inode(root)) for root in roots)
         record = Record(path, worktree, "running", pid, start, policy_hash, scope=scope)
+        # Clean records have served their purpose. Kept, they would slow down every later admission.
+        for old in records:
+            if old.state == "clean":
+                with suppress(OSError):
+                    old.path.unlink()
         # The record directory itself may have been created by this call.
         _sync_directory(directory.parent)
         try:
