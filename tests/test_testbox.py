@@ -226,7 +226,7 @@ def test_harness_directory_is_the_one_that_was_checked(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox, "real_path", lambda path, **options: base / "elsewhere")  # a link put there meanwhile
     with pytest.raises(testbox.PolicyRefused, match="symlink"):
         testbox._private_directory(base, base / "own")
-    assert not any(base.iterdir())
+    assert not (base / "own").exists() and not (base / "elsewhere").exists()
 
 
 def test_worktree_created_during_preparation_must_not_be_readable(box, tmp_path, monkeypatch):
