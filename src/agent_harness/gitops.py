@@ -71,7 +71,10 @@ _SUBMODULE_CONFIG = ("-c", "diff.ignoreSubmodules=all", "-c", "submodule.recurse
 # For ``bounded_process``: the system's own. PATH and user-installed links can lead to files that a worker writes to.
 _HOST_GIT = "/usr/bin/git"
 _BOUNDED_ENV = ("GIT_CONFIG_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS", "GIT_LITERAL_PATHSPECS", "GIT_DIR", "GIT_COMMON_DIR",
-                "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES")
+                "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "HOME")
+# Git before 2.45 may ignore GIT_NO_LAZY_FETCH. With no protocol allowed, a fetch it starts fails before it connects.
+_BOUNDED_SETTINGS = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_LAZY_FETCH": "1",
+                     "GIT_ALLOW_PROTOCOL": "none"}
 _BOUNDED_SECONDS = 10
 _BOUNDED_BYTES = 64 * 1024 * 1024
 NESTED_REASON = "nested repository or submodule"
@@ -414,29 +417,30 @@ def git_process(*args: str, cwd: Path, check: bool = False,
 
 def bounded_process(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     """``git_process`` for a worktree whose code runs unattended: the system's git, limited in time and output, that
-    fetches nothing (git before 2.45 does not know the option and fails). Unlike text mode it keeps a carriage return
-    in a file name. No stderr is kept."""
+    fetches nothing. Unlike text mode it keeps a carriage return in a file name."""
     if not os.access(_HOST_GIT, os.X_OK):
         raise GitError(f"no git at {_HOST_GIT}")
     argv, env = _git_call(args, cwd)
     # Nothing else of the environment: a loader path, for one, could name a directory that a worker writes to.
-    env = {name: env[name] for name in _BOUNDED_ENV if name in env}
-    env.update(PATH="/usr/bin:/bin", GIT_CONFIG_GLOBAL=os.devnull)
+    env = {name: env[name] for name in _BOUNDED_ENV if name in env} | _BOUNDED_SETTINGS
     deadline = time.monotonic() + _BOUNDED_SECONDS
-    data = bytearray()
-    process = subprocess.Popen([_HOST_GIT, "--no-lazy-fetch", *argv[1:]], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    process = subprocess.Popen([_HOST_GIT, *argv[1:]], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    output, errors = bytearray(), bytearray()
     try:
         with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while (left := deadline - time.monotonic()) > 0 and selector.select(left):
-                chunk = os.read(process.stdout.fileno(), 65536)
-                data += chunk
-                if len(data) > _BOUNDED_BYTES:
-                    break
-                if not chunk and (left := deadline - time.monotonic()) > 0:
+            selector.register(process.stdout, selectors.EVENT_READ, output)
+            selector.register(process.stderr, selectors.EVENT_READ, errors)
+            while (left := deadline - time.monotonic()) > 0 and len(output) + len(errors) <= _BOUNDED_BYTES:
+                if not selector.get_map():
                     code = process.wait(left)
-                    return subprocess.CompletedProcess(argv, code, os.fsdecode(bytes(data)), "")
+                    return subprocess.CompletedProcess(argv, code, os.fsdecode(bytes(output)),
+                                                       os.fsdecode(bytes(errors[-2000:])))
+                for key, _ in selector.select(left):
+                    if chunk := os.read(key.fd, 65536):
+                        key.data.extend(chunk)
+                    else:
+                        selector.unregister(key.fileobj)
     except subprocess.TimeoutExpired:
         pass
     finally:
@@ -445,6 +449,7 @@ def bounded_process(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
         process.stdout.close()
+        process.stderr.close()
     raise GitError(f"git {args[0]} exceeded its limit of {_BOUNDED_SECONDS} s or {_BOUNDED_BYTES} bytes")
 
 

@@ -337,24 +337,42 @@ def test_record_that_cannot_be_looked_up_still_blocks(tmp_path, monkeypatch):
     tree.mkdir()
     record = quarantine.begin(state, tree, "one", _DIGEST)
     quarantine.finish(record, reason="survivor")
-    real_open, lstat = os.open, Path.lstat
+    real_open, lstat = os.open, os.lstat
 
     def broken_open(path, *args, **kwargs):
         if path == record.path:
             raise OSError(errno.EIO, "injected")
         return real_open(path, *args, **kwargs)
 
-    def broken_lstat(path):
+    def broken_lstat(path, **kwargs):
         if path == record.path:
             raise OSError(errno.EIO, "injected")
-        return lstat(path)
+        return lstat(path, **kwargs)
 
     monkeypatch.setattr(quarantine.os, "open", broken_open)
-    monkeypatch.setattr(Path, "lstat", broken_lstat)
+    monkeypatch.setattr(quarantine.os, "lstat", broken_lstat)
     blocked, = quarantine.check(state, tree)
     assert blocked.state == "quarantined" and blocked.scope is None
     with pytest.raises(ValueError, match="quarantined"):
         quarantine.begin(state, tree, "two", _DIGEST)
+
+
+def test_link_in_place_of_a_worktree_neither_hides_nor_misplaces_a_record(tmp_path):
+    root = tmp_path.resolve()
+    state, tree, other = root / "records", root / "tree", root / "other"
+    for path in (tree, other):
+        path.mkdir()
+    record = quarantine.begin(state, tree, "one", _DIGEST)
+    tree.rename(root / "moved")
+    tree.symlink_to(other)
+    assert quarantine.check(state, tree) == [record]
+    with pytest.raises(ValueError, match="active"):
+        quarantine.begin(state, tree, "two", _DIGEST)
+    quarantine.finish(record)
+    for worktree, roots in ((tree, ()), (other, (tree,))):
+        with pytest.raises(ValueError, match="symlink"):
+            quarantine.begin(state, worktree, "two", _DIGEST, write_roots=roots)
+    assert not (state / "two.json").exists() and quarantine.check(state, other) == []
 
 
 def test_quarantine_failures_are_durable_and_malformed_records_block_globally(tmp_path):

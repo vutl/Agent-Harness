@@ -126,7 +126,8 @@ def real_path(path: Path | str, *, missing: bool = False, no_symlinks: bool = Fa
         # caller used different case or Unicode normalization on an APFS volume.
         import fcntl
 
-        fd = os.open(ancestor, os.O_EVTONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: a worker can put a FIFO here, and even an O_EVTONLY open waits for its writer.
+        fd = os.open(ancestor, os.O_EVTONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             raw = fcntl.fcntl(fd, 50, bytes(1024))  # F_GETPATH, MAXPATHLEN
         finally:

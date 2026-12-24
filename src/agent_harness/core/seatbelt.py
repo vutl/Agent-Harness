@@ -158,6 +158,8 @@ def render_profile(policy: ExecPolicy, markers: tuple[Path, Path], runtime: tupl
     rules.append(_rule("allow", "file-read* file-write-data", "literal", "/dev/null"))
     rules.extend(_read_grant(path) for path in roots)
     rules.extend(_rule("allow", "file-write*", "subpath", path) for path in policy.write_roots)
+    # The roots themselves stay in place: a worktree swapped for a link would mislead the next admission.
+    rules.extend(_rule("deny", "file-write-unlink", "literal", path) for path in policy.write_roots)
     # The negative marker depends on default deny and detects a permissive profile.
     rules.append(_rule("allow", "file-read-data", "literal", markers[0]))
     rules.extend(_rule("deny", "file-read* file-write* file-map-executable", "subpath", path)

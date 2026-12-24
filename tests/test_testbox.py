@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -337,7 +338,39 @@ def test_host_git_gets_no_environment_of_the_harness(box, tmp_path, monkeypatch)
         monkeypatch.setenv(name, "")
     lines = gitops.bounded_process("ls-files", cwd=box.tree).stdout.splitlines()
     names = {line.partition("=")[0] for line in lines} - {"PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
-    assert names == {*gitops._BOUNDED_ENV, "PATH", "GIT_CONFIG_GLOBAL"}
+    assert names == {*gitops._BOUNDED_ENV, *gitops._BOUNDED_SETTINGS}
+
+
+@pytest.mark.parametrize("ignored", ("", "GIT_NO_LAZY_FETCH"))  # as in a git that does not know it
+def test_host_git_fetches_nothing(tmp_path, monkeypatch, ignored):
+    source, clone, ran = tmp_path / "source", tmp_path / "clone", tmp_path / "ran"
+    put(source / "directory" / "file")
+    git(source, "init", "-q")
+    git(source, "add", ".")
+    git(source, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qm", "fixture")
+    git(source, "config", "uploadpack.allowFilter", "true")
+    git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+    git(tmp_path, "clone", "-q", "--no-checkout", "--filter=tree:0", source.as_uri(), str(clone))
+    server = executable(tmp_path / "server")
+    server.write_text(f"#!/bin/sh\n: > '{ran}'\nexec git-upload-pack \"$@\"\n")
+    git(clone, "config", "remote.origin.uploadpack", str(server))
+    monkeypatch.setattr(gitops, "_BOUNDED_SETTINGS",
+                        {name: value for name, value in gitops._BOUNDED_SETTINGS.items() if name != ignored})
+    listing = "ls-tree", "-r", "-z", "HEAD"
+    result = gitops.bounded_process(*listing, cwd=clone)
+    assert result.returncode != 0 and result.stderr and not ran.exists()
+    git(clone, *listing)
+    assert ran.exists()  # what git does by default
+
+
+def test_host_git_reads_the_repository_configuration_and_says_why_it_fails(box, tmp_path, monkeypatch):
+    git(box.settings.root, "config", "include.path", "~/missing.gitconfig")  # needs a home directory
+    assert not testbox._remove_scratch(testbox.prepare(box.settings, box.tree, ("true",)).scratch)
+    broken = executable(tmp_path / "broken-git")
+    broken.write_text("#!/bin/sh\necho 'accept the licence first' >&2\nexit 69\n")
+    monkeypatch.setattr(gitops, "_HOST_GIT", str(broken))
+    with pytest.raises(testbox.PolicyRefused, match="accept the licence first"):
+        testbox.prepare(box.settings, box.tree, ("true",))
 
 
 def test_pointer_replaced_by_a_fifo_after_its_check_does_not_block(box, monkeypatch):
@@ -470,6 +503,19 @@ def test_dependency_scan_is_bounded_and_names_path(box, monkeypatch, limit, valu
     monkeypatch.setattr(testbox, limit, value)
     with pytest.raises(testbox.PolicyRefused, match="scan limit.*worktree"):
         testbox.prepare(box.settings, box.tree, ("true",))
+
+
+def test_link_to_a_fifo_is_refused_and_not_waited_for(box):
+    os.mkfifo(box.tree / "fifo")
+    (box.tree / "node_modules").symlink_to(box.tree / "fifo")
+    before = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("the scan waits for a writer"))
+    signal.alarm(30)
+    try:
+        with pytest.raises(testbox.PolicyRefused, match="node_modules must link into dependency_dir"):
+            testbox.prepare(box.settings, box.tree, ("true",))
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
 
 
 def test_symlink_directory_is_not_walked(box):
@@ -825,6 +871,30 @@ for i in (3, 5, 9, 10):
         assert _completed(box.run("git", "log", "-1", "--format=%s")).strip() == b"init"
         _completed(box.run("git", "status", "--short"))
         assert {path: path.read_bytes() for path in targets} == unchanged
+
+    def test_run_cannot_move_or_replace_its_own_roots(self, box):
+        _probe(box, _DENIED + """\
+import ctypes, os
+from pathlib import Path
+libc = ctypes.CDLL(None, use_errno=True)
+def swap(left, right):
+    if libc.renameatx_np(-2, os.fsencode(left), -2, os.fsencode(right), 2):  # AT_FDCWD, RENAME_SWAP
+        raise OSError(ctypes.get_errno(), "swap")
+tree, scratch = Path.cwd(), Path(os.environ["HOME"]).parent
+for root, other in ((tree, scratch), (scratch, tree)):
+    link, inner = other / "link", root / "inner"
+    link.symlink_to("/usr")
+    inner.mkdir()
+    swap(inner, link)
+    swap(inner, link)
+    inner.rename(other / "inner")
+    (other / "inner").rmdir()
+    denied(lambda: swap(root, link), root)
+    denied(lambda: root.rename(other / "moved"), root)
+    denied(root.rmdir, root)
+    link.unlink()
+    assert root.is_dir() and not root.is_symlink()
+""")
 
     def test_git_can_make_a_scratch_repository(self, box):
         assert _probe(box, """\

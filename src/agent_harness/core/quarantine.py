@@ -264,7 +264,7 @@ def _blocking(record: Record) -> Record:
 
 def _gone(path: Path) -> bool:
     try:
-        path.lstat()
+        os.lstat(path)
     except FileNotFoundError:
         return True
     except OSError:
@@ -289,7 +289,8 @@ def _records(directory: Path) -> list[Record]:
 
 
 def _overlapping(records: list[Record], worktree: Path, write_roots: tuple[Path, ...]) -> list[Record]:
-    roots = tuple(Path(path).resolve() for path in (worktree, *write_roots))
+    # Also as given: a link put there since must not hide the record of what was there.
+    roots = {root for path in map(Path, (worktree, *write_roots)) for root in (path.absolute(), path.resolve())}
     inodes = set()
     for path in {parent for root in roots for parent in (root, *root.parents)}:
         try:
@@ -308,12 +309,19 @@ def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()
     return _overlapping(_records(Path(directory)), worktree, write_roots)
 
 
+def _inode(root: Path) -> int:
+    """Of a directory that the policy grants. The record must name that path and not what a link leads to."""
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or root.resolve() != root:
+        raise ValueError(f"write scope {root} must be a directory and not lead through a symlink")
+    return info.st_ino
+
+
 def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, *,
           write_roots: tuple[Path, ...] = (), cancel: Cancellation | None = None) -> Record:
     if not EXECUTION_ID.fullmatch(execution_id):
         raise ValueError("invalid execution id")
-    worktree = worktree.resolve()
-    roots = tuple(dict.fromkeys((worktree, *(root.resolve() for root in write_roots))))
+    roots = tuple(dict.fromkeys((worktree, *write_roots)))
     state_directory = directory.resolve()
     if any(overlaps(state_directory, root) for root in roots):
         raise ValueError("execution record directory overlaps the write scope")
@@ -328,7 +336,7 @@ def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, 
         start = process_start(pid)
         if start is None:
             raise OSError("cannot identify execution owner")
-        scope = tuple((root, root.stat().st_ino) for root in roots)
+        scope = tuple((root, _inode(root)) for root in roots)
         record = Record(path, worktree, "running", pid, start, policy_hash, scope=scope)
         # Clean records have served their purpose. Kept, they would slow down every later admission.
         for old in records:
