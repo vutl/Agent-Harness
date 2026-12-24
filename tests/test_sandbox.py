@@ -326,10 +326,13 @@ def test_scan_goes_by_ancestry(tmp_path, monkeypatch):
         del processes.table[pid]
     processes.table[7] = (106, 105, 7)  # born of a killed one
     assert processes.scan() == (False, [7], [])
-    del processes.table[7]
-    processes.ended.add(1)  # a program of the user that takes long to exit
-    processes.ended.add(3)
-    assert processes.scan() == (True, [], [])
+    processes.table.update({3: (107, 106, 8), 7: (106, 105, 7)})  # 7 is not gone yet, 3 has its PID from a program
+    processes.ended.add(7)
+    assert processes.scan() == processes.scan() == (False, [], [])  # leave out known PIDs, so they prove nothing
+    assert processes.scan() == (False, [3], [])
+    del processes.table[3], processes.table[7]
+    processes.ended.update((1, 2))  # programs of the user that take long to exit
+    assert processes.scan() == (False, [], []) and processes.scan() == processes.scan() == (True, [], [])
 
 
 def test_scan_asks_for_the_markers_when_a_parent_is_unknown(tmp_path, monkeypatch):
@@ -339,12 +342,12 @@ def test_scan_asks_for_the_markers_when_a_parent_is_unknown(tmp_path, monkeypatc
     processes.pairs.update({1: [(0, 1), (1, 1)], 2: (0, 0), 4: (0, 1)})
     assert processes.scan() == (False, [4, 5], [1, 1, 2, 4, 4])
     del processes.table[4], processes.table[5]
-    assert processes.scan() == (True, [], [])
+    assert processes.scan() == (False, [], []) and processes.scan() == (True, [], [])
     processes.table[6] = None  # vanished, or not ready yet: it may have a child that is not in the list
     assert processes.scan() == processes.scan() == (False, [], [])
     processes.table[6] = (115, 106, 6)
     processes.ended.add(6)
-    assert processes.scan()[0] is False and processes.scan()[0] is True  # it had ended before the second list
+    assert [processes.scan()[0] for _ in range(3)] == [False, False, True]  # it had ended before the third list
     processes.table[7], processes.pairs[7] = (116, 106, 7), (1, 0)
     with pytest.raises(OSError, match="marker"):
         processes.scan()

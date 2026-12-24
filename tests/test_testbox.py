@@ -711,7 +711,7 @@ def test_exact_environment_and_pinned_git_grants(box, tmp_path, monkeypatch):
     assert scratch.parent == box.settings.state_dir.resolve() / "sandbox"
     assert scratch.stat().st_mode & 0o777 == 0o700
     assert request.policy.timeout == 41 and request.policy.output_cap == 4 * 1024**2
-    assert request.policy.rlimits == sandbox.RLimits(4096, 1024**3, processes=512, free_space=5 * 1024**3)
+    assert request.policy.rlimits == sandbox.RLimits(4096, 1024**3, processes=256, free_space=5 * 1024**3)
     common = {"HEAD", "config", "packed-refs", "shallow", "info/exclude", "objects", "refs"}
     expected = {pin.common / name for name in common if (pin.common / name).exists()}
     assert set(request.policy.read_roots) == {pin.git_dir, base, bundle, *expected}

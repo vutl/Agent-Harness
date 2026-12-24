@@ -741,7 +741,7 @@ static void touch(const char *name) {
 
 int main(int argc, char **argv) {
     const char *mode = argv[1];
-    time_t end = time(0) + 25;  /* it ends by itself if cleanup fails */
+    time_t end = time(0) + 50;  /* it ends by itself if cleanup fails */
     signal(SIGTERM, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
@@ -760,11 +760,29 @@ int main(int argc, char **argv) {
 
 
 @pytest.mark.parametrize(("mode", "processes"), (
-    ("tree", 100), ("sessions", 512), ("groups", 100), ("resume", 100), ("resume", 512), ("chain", 100),
+    ("tree", 100), ("sessions", 256), ("groups", 256), ("resume", 100), ("resume", 256), ("chain", 100),
 ))
-def test_fork_storm_is_limited_and_nothing_is_left(world, mode, processes):
+def test_fork_storm_is_limited_and_nothing_is_left(world, monkeypatch, capsys, mode, processes):
     """`resume` keeps waking all others up; in `chain` every process forks once and ends."""
     assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    scans, killed, filled = [], [], []
+    scan, send, full = seatbelt._Hunt.scan, seatbelt._signal_generation, seatbelt._full
+
+    def timed_scan(*args):
+        start = time.monotonic()
+        try:
+            return scan(*args)
+        finally:
+            scans.append((start, time.monotonic()))
+
+    def counted_signal(*args):
+        delivered = send(*args)
+        killed.extend([args] * delivered)
+        return delivered
+
+    monkeypatch.setattr(seatbelt._Hunt, "scan", timed_scan)
+    monkeypatch.setattr(seatbelt, "_signal_generation", counted_signal)
+    monkeypatch.setattr(seatbelt, "_full", lambda count: filled.append(time.monotonic()) or full(count))
     source, storm, beat = world.outside / "storm.c", world.tree / "storm", world.tree / "beat"
     source.write_text(_STORM)
     host("/usr/bin/cc", "-O1", "-o", storm, source)
@@ -784,8 +802,11 @@ def test_fork_storm_is_limited_and_nothing_is_left(world, mode, processes):
             assert eventually(lambda: beat.stat().st_mtime_ns != last)
     finally:
         cancelled.set()
-        runner.join(timeout=30)
+        runner.join(timeout=50)
     result, = results
+    with capsys.disabled():
+        print(f" cleanup {scans[-1][1] - scans[0][0]:.2f}s, {len(scans)} scans, the longest "
+              f"{max(end - start for start, end in scans):.2f}s, {len(killed)} killed, filled {bool(filled)}", end=" ")
     assert result.status == ("completed" if mode == "chain" else "cancelled") and not result.quarantined, result
     last = beat.stat().st_mtime_ns
     time.sleep(0.5)

@@ -402,7 +402,7 @@ releasing the shim. The negative marker depends on default deny. The shim closes
 requested argv with the exact environment. A Darwin exec event confirms startup. The profile denies `kern.proc`
 sysctls, including the process list.
 
-A run may add 512 processes to those the user has when it starts, unless the policy says otherwise. macOS compares
+A run may add 256 processes to those the user has when it starts, unless the policy says otherwise. macOS compares
 `RLIMIT_NPROC` with all processes of the user, so the limit is computed for each run. It keeps 128 back for the user
 and as many again as the run may use, which cleanup needs. A run gets fewer processes when many are in use, is refused
 when fewer than 64 are left for it, and as root, where the limit has no effect. A policy can also reserve disk space:
@@ -427,7 +427,7 @@ can fork any more. Stopping processes with SIGSTOP instead does not work: one th
 up again. Tracing must stay denied, because a stopped process whose tracer does not answer ignores SIGKILL. Cleanup
 requires two empty scans within a deadline. A scan in which a process ended before it was identified does not count as
 empty: its child may be missing in the list, as in a chain of processes that each fork once and exit. Without two such
-scans within ten seconds the run is quarantined. Processes that are left then have no limits any more, neither of time
+scans within 30 seconds the run is quarantined. Processes that are left then have no limits any more, neither of time
 nor of disk space, until a person stops them. A lost exit status blocks the result. Capture must reach EOF within two
 seconds after cleanup, or the result is blocked, marked truncated and quarantined. The private Seatbelt APIs and
 profile operations need real macOS probes. A concurrent host writer can race the hard-link scan, and SIGKILL of the
@@ -494,7 +494,7 @@ written the same file before the test. Scratch is removed after verified cleanup
 A test can prevent the removal with a file flag, an access control list or very deep directories. The result then names
 the directory that is left.
 
-**Limits.** 4096 open files per process, 1 GiB per file, 512 processes, and 5 GiB of free disk space that a run leaves
+**Limits.** 4096 open files per process, 1 GiB per file, 256 processes, and 5 GiB of free disk space that a run leaves
 alone. The free space is checked every few milliseconds, so a run can use a little of it before it is stopped.
 
 **Hidden files.** Whatever is not granted in the main checkout, or in the home directory when that contains the

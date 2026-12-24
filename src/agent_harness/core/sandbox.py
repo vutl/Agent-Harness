@@ -23,7 +23,7 @@ class RLimits:
     open_files: int = 256
     file_size: int = 64 * 1024 * 1024
     # How many processes the run may add to those the user has when it starts.
-    processes: int = 512
+    processes: int = 256
     # Less free space than this on a volume with a write root blocks the run, or ends it.
     free_space: int = 0
 

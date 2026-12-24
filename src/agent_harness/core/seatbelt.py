@@ -47,7 +47,7 @@ _METADATA = ("/tmp", "/var", "/etc", "/private")
 _SCAN_ENTRIES = 200_000
 _SCAN_SECONDS = 5
 _STARTUP_SECONDS = 5
-_CLEANUP_SECONDS = 10
+_CLEANUP_SECONDS = 30
 _FILL_SECONDS = 0.3
 _OUTPUT_SECONDS = 2
 _PROCESS_RESERVE = 128  # processes that the user can still start while a run uses all of its own
@@ -471,6 +471,8 @@ class _Hunt:
         self.ours = {first} if first else set()
         self.others: set[int] = set()
         self.ended: set[int] = set()
+        self.passed: set[int] = set()  # PIDs, which can be used again
+        self.busy = False
 
     def _kill(self, pid: int, generation: int) -> bool:
         with suppress(OSError):  # every scan finds it again until the deadline
@@ -494,44 +496,50 @@ class _Hunt:
 
     def scan(self, deadline: float) -> bool:
         """Kill what is found of the run. True if there was nothing and nothing can have been missed: a process that
-        had ended, or was not ready yet, when it was looked at may have a child that is not in the list."""
-        nothing = True
+        had ended, or was not ready yet, when it was looked at may have a child that is not in the list.
+
+        Every question to the kernel can take long while a run forks in a loop. A scan that cannot be the last one,
+        because it or the one before found something, therefore leaves out the PIDs of processes it knows."""
+        quick, busy = self.busy, False
         unknown = []
         for pid in _own_pids():
             if time.monotonic() >= deadline:
                 raise OSError("process enumeration exceeded cleanup deadline")
+            if (quick or busy) and pid in self.passed:
+                continue
             identity = quarantine._darwin_identity(pid, ended=True)
             if identity is None:
-                nothing = False
+                busy = True
                 continue
             number, parent, generation = identity
-            if number < self.first or number in self.others or number in self.ended:
-                continue
             if number in self.ours or parent in self.ours:
                 self.ours.add(number)
-            elif parent < self.first or parent in self.others:
+                if number not in self.ended:
+                    busy = True
+                    if self._kill(pid, generation):
+                        continue
+            elif number < self.first or parent < self.first or parent in self.others:
                 self.others.add(number)
-                continue
-            if quarantine._darwin_idversion(pid) is None:
+            if number not in self.others and number not in self.ended:
+                if quarantine._darwin_idversion(pid) is not None:
+                    unknown.append((number, parent, generation, pid))
+                    continue
                 self.ended.add(number)  # its children are in the next list
-                nothing = False
-            elif number in self.ours:
-                self._kill(pid, generation)
-                nothing = False
-            else:
-                unknown.append((number, parent, generation, pid))
+                busy = True
+            self.passed.add(pid)
         for number, parent, generation, pid in sorted(unknown):  # parents before their children
             if time.monotonic() >= deadline:
                 raise OSError("process enumeration exceeded cleanup deadline")
-            if parent in self.ours:
+            if number in self.ours or parent in self.ours:
                 self.ours.add(number)
                 self._kill(pid, generation)
-                nothing = False
+                busy = True
             elif parent in self.others:
                 self.others.add(number)
             elif not self._outside(pid, number, generation):
-                nothing = False
-        return nothing
+                busy = True
+        self.busy = busy
+        return not (quick or busy)
 
 
 @contextmanager
