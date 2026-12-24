@@ -616,7 +616,7 @@ def test_detached_children_are_reaped_without_signalling_unrelated_process(world
 
 
 @pytest.mark.parametrize("fault", [
-    "permissive", "allow-default", "broken", "no-ack", "unreadable-root", "unidentified",
+    "permissive", "allow-default", "broken", "no-ack", "unreadable-root", "unidentified", "no-creator",
 ])
 def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
     sentinel = world.tree / "sentinel"
@@ -644,14 +644,21 @@ def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
         monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, **options: (
             None if launched and pid == launched[0].pid else identity(pid, **options)
         ))
+    elif fault == "no-creator":  # as before macOS 15.4
+        identity = quarantine._darwin_identity
+        monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, **options: (
+            (found := identity(pid, **options)) and found._replace(creator=0)
+        ))
     else:
         monkeypatch.setattr(seatbelt, "_TRAMPOLINE", "printf A; exec /bin/sleep 15")
         monkeypatch.setattr(seatbelt, "_STARTUP_SECONDS", 0.5)
     result = sandbox.run(replace(request, execution_id=uuid.uuid4().hex))
-    assert result.status == "blocked" and result.exit_code is None, result
+    assert result.status == "blocked" and result.exit_code is None and not result.quarantined, result
     assert not sentinel.exists()
     if fault == "allow-default":
         assert "sandbox marker check failed" in result.reason, result
+    if fault in ("unidentified", "no-creator"):
+        assert "which process created another" in result.reason, result
 
 
 def test_verify_runs_while_the_write_scope_is_reserved(world):
@@ -908,6 +915,8 @@ os.mkdir("many")
 for number in range(20_000):  # a copy takes much longer than it takes to kill the process
     os.close(os.open(f"many/{number}", os.O_CREAT | os.O_WRONLY))
 system = ctypes.CDLL(None)
+os.mkdir("few")
+assert system.clonefile(b"few", b"copy", 0) == 0
 running, report = os.pipe()
 if os.fork() == 0:
     null = os.open("/dev/null", os.O_RDWR)

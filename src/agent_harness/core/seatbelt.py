@@ -737,9 +737,9 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
                 process = _launch(request, profile, processes, ack_out.fileno(), release_in.fileno())
                 child = _Child(process)
                 stack.enter_context(process.stdout)
-                child.launched = quarantine._darwin_identity(process.pid, ended=True)
-                if child.launched is None:
-                    raise OSError("cannot identify the launched process")
+                launched = quarantine._darwin_identity(process.pid, ended=True)
+                if launched and launched.creator == quarantine._darwin_idversion(os.getpid()):
+                    child.launched = launched  # before macOS 15.4 the kernel does not tell the creator
                 ack_out.close()
                 release_in.close()
                 output.start(process.stdout.fileno())
@@ -753,6 +753,8 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
                     result = replace(result, reason="sandbox trampoline did not acknowledge")
                 elif _marker_pair(process.pid, markers) != (0, 1):
                     result = replace(result, reason="sandbox marker check failed")
+                elif child.launched is None:
+                    result = replace(result, reason="cannot tell which process created another: needs macOS 15.4")
                 else:
                     _watch_exec(queue, process.pid)
                     if cancel is not None and cancel.is_set():

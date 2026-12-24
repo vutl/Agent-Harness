@@ -419,18 +419,19 @@ a permissive profile, and the host check would pass without a sandbox.
 Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It finds the others by
 ancestry: the kernel gives each process a number that is never used again, and records that of its parent. An exec
 replaces the latter with the current parent, launchd for an orphan, so a parent outside the run proves nothing. That a
-process does not belong to the run is shown by the generation of its creator, which never changes. When neither is
-known, the markers decide, which is slow. It signals through a libproc audit token bound to the generation of the
-process that was identified, which an exec or a reused PID invalidates. A killed process makes room for a new one
-under the process limit, so killing alone may never end a run that forks in a loop. When cleanup takes longer than
-usual, a helper of the harness fills the room with processes that have ended and that it does not reap. They cost
-almost nothing but count for the limit, so that no process of the run can fork any more. Stopping processes with
-SIGSTOP instead does not work: one that signals its own group wakes itself up again. Tracing must stay denied, because
-a stopped process whose tracer does not answer ignores SIGKILL. Cleanup requires two empty scans within a deadline. A
-scan in which a process ended before it was identified does not count as empty: its child may be missing in the list,
-as in a chain of processes that each fork once and exit. Neither does one in which a process of the run is still
-exiting, because its threads can finish system calls that change the worktree. Without two such scans within 30
-seconds the run is quarantined. Processes that are left then have no limits any more, neither of time nor of disk
+process does not belong to the run is shown by the generation of its creator, which never changes. The kernel tells it
+since macOS 15.4; if it does not name the harness as the creator of the launched process, the command is not released.
+When neither is known, the markers decide, which is slow. It signals through a libproc audit token bound to the
+generation of the process that was identified, which an exec or a reused PID invalidates. A killed process makes room
+for a new one under the process limit, so killing alone may never end a run that forks in a loop. When cleanup takes
+longer than usual, a helper of the harness fills the room with processes that have ended and that it does not reap.
+They cost almost nothing but count for the limit, so that no process of the run can fork any more. Stopping processes
+with SIGSTOP instead does not work: one that signals its own group wakes itself up again. Tracing must stay denied,
+because a stopped process whose tracer does not answer ignores SIGKILL. Cleanup requires two empty scans within a
+deadline. A scan in which a process ended before it was identified does not count as empty: its child may be missing
+in the list, as in a chain of processes that each fork once and exit. Neither does one in which a process of the run
+is still exiting, because its threads can finish system calls that change the worktree. Without two such scans within
+30 seconds the run is quarantined. Processes that are left then have no limits any more, neither of time nor of disk
 space, until a person stops them. A lost exit status blocks the result. Capture must reach EOF within two seconds
 after cleanup, or the result is blocked, marked truncated and quarantined. The private Seatbelt APIs and profile
 operations need real macOS probes. A concurrent host writer can race the hard-link scan, and SIGKILL of the harness
