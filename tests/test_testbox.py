@@ -47,13 +47,17 @@ class Box:
         return testbox.run(self.settings, self.tree, argv)
 
 
+def use_account_home(monkeypatch, home):  # tests never use the real one: execution records are kept there
+    monkeypatch.setenv("HOME", str(home))
+    account = SimpleNamespace(pw_dir=str(home))
+    monkeypatch.setattr(testbox, "pwd", SimpleNamespace(getpwuid=lambda uid: account))
+
+
 @pytest.fixture(autouse=True)
 def fixture_home(tmp_path, monkeypatch, request):
     home = tmp_path.resolve() / "fixture home"
     home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    account = SimpleNamespace(pw_dir=str(home))  # never the real account: records are kept there
-    monkeypatch.setattr(testbox, "pwd", SimpleNamespace(getpwuid=lambda uid: account))
+    use_account_home(monkeypatch, home)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
     monkeypatch.setenv("FAKE_API_SECRET", "fixture-only")
@@ -159,7 +163,7 @@ def test_the_verified_directory_is_the_one_that_gets_the_grant(box, monkeypatch)
                         lambda tree, **options: replace(verified(tree, **options), worktree=box.other))
     monkeypatch.setattr(testbox, "_same", lambda left, right: True)
     with pytest.raises(testbox.PolicyRefused, match="registered harness worktree"):
-        testbox._check_tree({}, box.settings.root.resolve(), box.tree, None)
+        testbox._registered(box.settings.root.resolve(), box.settings.state_dir.resolve(), box.tree)
 
 
 @pytest.mark.parametrize("entry", ("", "bin", "worktree", "peer", "checkout"))
@@ -179,15 +183,38 @@ def test_host_git_never_comes_from_path(box, tmp_path, monkeypatch, entry):
     assert ran.exists()  # what a lookup on this PATH would have started
 
 
-def test_record_directory_ignores_home_and_must_be_private(box, tmp_path, monkeypatch):
-    expected = box.home / testbox._RECORDS
+def test_home_must_be_the_home_of_the_account(box, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert testbox._record_directory() == expected
-    expected.parent.chmod(0o770)
-    with pytest.raises(testbox.PolicyRefused, match="only its owner"):
+    with pytest.raises(testbox.PolicyRefused, match="home directory of this account"):
         testbox.prepare(box.settings, box.tree, ("true",))
-    expected.parent.chmod(0o700)
-    assert testbox._record_directory() == expected
+
+
+def test_harness_directories_must_be_private(box):
+    prepared = testbox.prepare(box.settings, box.tree, ("true",))
+    records = prepared.request.record_directory
+    assert records == box.home / testbox._RECORDS
+    assert not testbox._remove_scratch(prepared.scratch)
+    state = box.settings.state_dir
+    leaves, above = (records.parent, state / "sandbox"), (records.parents[2], state)
+    for path, mode in (*((path, 0o750) for path in leaves), *((path, 0o770) for path in above)):
+        before = path.stat().st_mode & 0o777
+        path.chmod(mode)
+        with pytest.raises(testbox.PolicyRefused, match="nobody else can"):
+            testbox.prepare(box.settings, box.tree, ("true",))
+        path.chmod(before)
+    assert not testbox._remove_scratch(testbox.prepare(box.settings, box.tree, ("true",)).scratch)
+
+
+def test_configured_paths_expand_the_home_directory(box):
+    # Read as a relative path, "~/private" would protect a directory of that name in the checkout, and nothing else.
+    put(box.home / "tools" / "sdk" / "file")
+    (box.home / "bundle" / "node_modules").mkdir(parents=True)
+    box.configure(deny_roots=["~/private", "extra"], toolchain_roots=["~/tools/sdk"], dependency_dir="~/bundle")
+    prepared = testbox.prepare(box.settings, box.tree, ("true",))
+    policy = prepared.request.policy
+    assert {box.home / "private", box.settings.root.resolve() / "extra"} <= set(policy.deny_roots)
+    assert {box.home / "tools" / "sdk", box.home / "bundle"} <= set(policy.read_roots)
+    assert not testbox._remove_scratch(prepared.scratch)
 
 
 def test_worktree_registered_inside_the_shared_git_data_is_refused(box, monkeypatch):
@@ -403,7 +430,9 @@ def test_symlink_directory_is_not_walked(box):
     assert not testbox._remove_scratch(prepared.scratch)
 
 
-@pytest.mark.parametrize("case", ("relative copy", "absolute inside", "scratch", "records", "escaping relative"))
+@pytest.mark.parametrize("case", (
+    "relative copy", "absolute inside", "scratch", "records", "escaping relative", "unknown user", "empty",
+))
 def test_invalid_deny_roots(box, case):
     if case == "relative copy":
         requested = "extra"
@@ -415,7 +444,7 @@ def test_invalid_deny_roots(box, case):
     elif case == "records":
         requested = str(box.home / testbox._RECORDS)
     else:
-        requested = "../extra"
+        requested = {"escaping relative": "../extra", "unknown user": "~no-such-user/extra", "empty": ""}[case]
     box.configure(deny_roots=[requested])
     with pytest.raises(testbox.PolicyRefused, match="deny root"):
         testbox.prepare(box.settings, box.tree, ("true",))
@@ -786,7 +815,7 @@ denied(Path("checkout/app.py").read_bytes, "checkout alias", (errno.ENOENT,))
     def test_configuration_above_the_worktree_looks_absent(self, box, tmp_path, monkeypatch, above):
         parents = [box.settings.root.resolve()]
         if above == "home":
-            monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+            use_account_home(monkeypatch, tmp_path.resolve())
             parents.append(tmp_path.resolve())
         names = ("pyproject.toml", "pytest.ini", "package.json", ".env", "node_modules/fixture/package.json")
         outside = [put(parent / name, "[host control") for parent in parents for name in names]

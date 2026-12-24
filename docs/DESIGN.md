@@ -429,46 +429,60 @@ merge, cleanup, resume and removal.
 
 ### Test policy (S3a-1 slice 2)
 
-No command uses the policy yet. It requires a registered harness worktree with an intact git pin and no populated
-gitlinks. The worktree and fresh per-run scratch are writable. The worktree's git admin data and the common `HEAD`,
-`config`, `packed-refs`, `shallow`, `info/exclude`, `objects` and `refs` are read-only. The policy grants no
-additional paths for git object alternates. The common git config is readable, and so is the whole object store:
-secrets that were ever committed or only staged, in any worktree, stay readable until git prunes them. Tool
-installations get layout-based read grants from the harness PATH, with the Apple developer bin after the user's tools.
-A tool symlink that lies outside every granted directory is recreated in scratch, because the core grants only
-resolved paths. Credential paths and extra deny roots override read grants. A relative deny path that also exists in
-the writable worktree blocks the run. Credential paths include the locations that the harness's Codex accounts and the
-usual variables (`CODEX_HOME`, `GH_CONFIG_DIR`, `KUBECONFIG` and others) name. The checks of the worktree run twice:
-before the policy is built and again after admission. The host's own git calls for these checks use `/usr/bin/git`,
-never one from PATH, fetch nothing, and are limited in time and output. A git before 2.45 blocks the run.
+No command uses the policy yet. `testbox.py` builds one sandbox request for a test command in a harness worktree, or
+refuses. A refusal never falls back to a run on the host.
 
-Execution records live in `~/.local/state/agent-harness/sandbox/records`, one directory for all projects of the user,
-so a run sees every other run's reservation and quarantine. An unreadable record there therefore blocks every project.
-`~` is the home directory of the account, whatever `HOME` says. It and every directory down to the records must belong
-to the harness user and not be writable by group or others; access control lists are not checked.
+**Rules.** Each has one function that applies it. New code uses that function instead of a check of its own.
 
-A tool installation or bundle is granted as a whole: another checkout inside it is readable. Files a run leaves in the
-worktree stay there, ignored ones included. A bytecode file it planted under `__pycache__` runs in any Python that
-does not honour `PYTHONPYCACHEPREFIX`: in a later sandboxed run one started with `-E` or `-I`, and outside the sandbox
-any Python a person starts in that worktree. The worker could have written the same file before the test.
+| Rule | Function |
+|---|---|
+| Before and during a run, the host executes nothing that a worker can write. Its git calls on the worktree use `/usr/bin/git`, never one from PATH, fetch nothing, and are limited in time and output. A git before 2.45 blocks the run. | `gitops.bounded_process` |
+| There is one home directory: the account's. A `HOME` that names another one blocks the run. | `_home` |
+| A path from the configuration or the environment means what it means to the tool that uses it: `~` is expanded and `link/..` is resolved, not shortened. Relative paths are allowed only in `deny_roots`, inside the main checkout. | `_location`, `_configured` |
+| A refusal compares names and ignores case. A permission compares the directories themselves. | `sandbox.within`, `sandbox.overlaps`; `_inside` |
+| The harness keeps records and scratch in directories that belong to the harness user and that nobody else can open. Nobody else can write to the directories above them, up to the home directory or the state directory. Access control lists are not checked. | `_private_directory` |
+| What a worker can change is checked twice: before the policy is built and again once the run has reserved the worktree. | `_registered`, `_check_contents` |
 
-Whatever is not granted in the main checkout, or in the home directory when that contains the checkout, looks absent.
-pytest, for one, stops with an error when it may not read a `pyproject.toml` above the worktree. A test that needs an
-ungranted file there therefore reports it as missing, not as forbidden. Configuration above a checkout that lies
-outside the home directory still fails with EPERM.
+**Access.** The worktree needs an intact git pin and no populated gitlinks. The worktree and fresh per-run scratch are
+writable. The worktree's git admin data and the common `HEAD`, `config`, `packed-refs`, `shallow`, `info/exclude`,
+`objects` and `refs` are read-only. The policy grants no additional paths for git object alternates. Tool installations
+get layout-based read grants from the harness PATH, with the Apple developer bin after the user's tools. A tool symlink
+that lies outside every granted directory is recreated in scratch, because the core grants only resolved paths.
+Credential paths and extra deny roots override read grants. Credential paths include the locations that the harness's
+Codex accounts and the usual variables (`CODEX_HOME`, `GH_CONFIG_DIR`, `KUBECONFIG` and others) name. A relative deny
+path that also exists in the writable worktree blocks the run.
 
-The user can set `dependency_dir`, `toolchain_roots` and `deny_roots` in `[tests]` or in the project's user test
-table. A dependency bundle can provide a read-only venv, `node_modules`, or both. The user provisions the bundle and
-keeps it current. The policy performs no lock-file verification. A bounded, symlink-free walk blocks mutable
-dependency environments with untracked or ignored entries. Dependency symlinks must resolve into the bundle. uv
-operates offline and `uv run --with` requires cached dependencies.
+**Secrets in git.** The whole object store is readable: a secret that was ever committed or only staged, in any
+worktree, stays readable until git prunes it. The common git config is readable too. The missing network does not
+contain such a secret, because test output goes back to the models that work on the task. Slice 3 redacts secrets it
+recognises, which is no guarantee. Revoke a secret that has been in the repository.
 
-The child receives a constructed environment with a scratch home, temporary directory, caches, Python bytecode prefix
-and neutral git identity. Scratch is removed after verified cleanup and retained for quarantined results. The policy
-uses the configured test timeout, captures up to 4 MiB, and requests a 1 GiB file limit and 4,096 open files subject
-to the hard limits. Seatbelt denies network access and POSIX semaphores, including those needed by
-`multiprocessing.Queue`. Xcode compiler support is out of scope. Developer-directory reads alone are insufficient for
-Xcode's compiler.
+**Records.** Execution records live in `~/.local/state/agent-harness/sandbox/records`, one directory for all projects of
+the user, so a run sees every other run's reservation and quarantine. An unreadable record there therefore blocks every
+project.
+
+**What a run leaves behind.** Files a run leaves in the worktree stay there, ignored ones included. A bytecode file it
+planted under `__pycache__` runs in any Python that does not honour `PYTHONPYCACHEPREFIX`: in a later sandboxed run one
+started with `-E` or `-I`, and outside the sandbox any Python a person starts in that worktree. The worker could have
+written the same file before the test. Scratch is removed after verified cleanup and retained for quarantined results.
+
+**Hidden files.** Whatever is not granted in the main checkout, or in the home directory when that contains the
+checkout, looks absent. pytest, for one, stops with an error when it may not read a `pyproject.toml` above the worktree.
+A test that needs an ungranted file there therefore reports it as missing, not as forbidden. Configuration above a
+checkout that lies outside the home directory still fails with EPERM.
+
+**Configuration.** The user can set `dependency_dir`, `toolchain_roots` and `deny_roots` in `[tests]` or in the
+project's user test table. A dependency bundle can provide a read-only venv, `node_modules`, or both. The user
+provisions the bundle and keeps it current. The policy performs no lock-file verification. A bounded, symlink-free walk
+blocks mutable dependency environments with untracked or ignored entries. Dependency symlinks must resolve into the
+bundle. uv operates offline and `uv run --with` requires cached dependencies.
+
+**Environment and limits.** The child receives a constructed environment with a scratch home, temporary directory,
+caches, Python bytecode prefix and neutral git identity. A tool installation or bundle is granted as a whole: another
+checkout inside it is readable. The policy uses the configured test timeout, captures up to 4 MiB, and requests a 1 GiB
+file limit and 4,096 open files subject to the hard limits. Seatbelt denies network access and POSIX semaphores,
+including those needed by `multiprocessing.Queue`. Xcode compiler support is out of scope. Developer-directory reads
+alone are insufficient for Xcode's compiler.
 
 **Open paths (what the hotfix did not close; B2 is closed by the change that follows it, the rest stays open).**
 

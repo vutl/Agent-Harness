@@ -1,4 +1,9 @@
-"""Prepare and run an isolated test command in a registered harness worktree."""
+"""Prepare and run an isolated test command in a registered harness worktree.
+
+Each rule under "Test policy" in docs/DESIGN.md has one function here that applies it, and every caller uses that
+function: ``_home``, ``_location``, ``_inside``/``sandbox.within``, ``_private_directory``, ``_registered`` with
+``_check_contents``, and ``gitops.bounded_process``.
+"""
 
 import os
 import pwd
@@ -109,35 +114,58 @@ def _credential_roots(home: Path, accounts: object = None) -> tuple[Path, ...]:
     if isinstance(accounts, list):
         moved.extend(account["codex_home"] for account in accounts
                      if isinstance(account, dict) and isinstance(account.get("codex_home"), str))
-    for value in moved:
-        path = Path.cwd() / os.path.expanduser(value)  # keeps "link/..", which must resolve as it does for the tool
+    for path in map(_location, moved):
         if path.is_dir() or path.is_file() or not path.exists():  # not /dev/null, which every program needs
             paths.append(path)
     if home.is_dir():
         paths.extend(sorted(path for path in home.iterdir() if path.name.casefold().startswith((".codex", ".claude"))))
-    paths.append(Path.cwd() / user_dir())
+    paths.append(_location(user_dir()))
     return tuple(dict.fromkeys(sandbox.real_path(path, missing=True) for path in paths))
 
 
-def _record_directory() -> Path:
-    """One for all projects of the user: a run must see the reservation and the quarantine of any other. So it does
-    not follow HOME, and nobody else may be able to move it away."""
+def _home() -> Path:
+    """The home of the account, which HOME must name too: with two homes, credentials would be protected in one of them
+    and execution records kept in either."""
     try:
         home = sandbox.real_path(pwd.getpwuid(os.getuid()).pw_dir)
     except KeyError as exc:
-        raise PolicyRefused("the harness user has no account entry, so execution records have no fixed place") from exc
-    records = sandbox.real_path(home / _RECORDS, missing=True, no_symlinks=True)
-    for path in reversed([parent for parent in records.parents if sandbox.within(parent, home)]):
-        path.mkdir(mode=0o700, exist_ok=True)
-        info = path.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-            raise PolicyRefused(f"{path} must be a directory that only its owner, the harness user, can write to")
-    return records
+        raise PolicyRefused("the harness user has no account entry, and so no home directory") from exc
+    if not _same(home, sandbox.real_path(Path.home(), missing=True)):
+        raise PolicyRefused(f"HOME names {Path.home()}, but the home directory of this account is {home}; unset HOME")
+    return home
+
+
+def _location(value: str | Path, base: Path | None = None) -> Path:
+    """A path from the configuration or the environment, as the tool that uses it finds it. ``link/..`` is kept: it
+    leads to the parent of the link's target, so it must not be shortened before links are resolved."""
+    return (base or Path.cwd()) / os.path.expanduser(value)
+
+
+def _configured(name: str, entry: str, base: Path | None = None) -> Path:
+    """A path option of the user: absolute, below ``~``, or, with a ``base``, relative to it."""
+    path = Path(os.path.expanduser(entry))
+    if not path.is_absolute() and (base is None or not entry or entry.startswith("~") or ".." in path.parts):
+        raise PolicyRefused(f"{name} {entry!r} must be absolute" + (f" or a path inside {base}" if base else ""))
+    return _location(entry, base)
+
+
+def _private_directory(base: Path, path: Path) -> Path:
+    """Create ``path`` for the harness user alone. Nobody else may write to a directory from ``base`` down to it, or
+    they could put another one in its place."""
+    path = sandbox.real_path(path, missing=True, no_symlinks=True)
+    for directory in reversed([path, *(parent for parent in path.parents if sandbox.within(parent, base))]):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = directory.lstat()
+        others = 0o077 if directory == path else 0o022
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & others:
+            raise PolicyRefused(f"{directory} must be a directory of the harness user that nobody else can "
+                                + ("open" if directory == path else "write to"))
+    return path
 
 
 def _check_relative_denies(options: dict, tree: Path) -> None:
     for entry in options.get("deny_roots", []):
-        if not Path(entry).is_absolute() and os.path.lexists(tree / entry):
+        if not os.path.isabs(os.path.expanduser(entry)) and os.path.lexists(tree / entry):
             raise PolicyRefused(f"deny root {tree / entry} exists in the worktree; remove it before running tests")
 
 
@@ -145,13 +173,7 @@ def _denies(options: dict, checkout: Path, tree: Path, credentials: tuple[Path, 
             internal: tuple[Path, ...]) -> tuple[Path, ...]:
     paths = list(credentials)
     for entry in options.get("deny_roots", []):
-        if not entry:
-            raise PolicyRefused("remove the empty path from tests.deny_roots")
-        path = Path(entry)
-        if not path.is_absolute():
-            if ".." in path.parts:
-                raise PolicyRefused(f"deny root {entry!r} must be relative to the main checkout or absolute")
-            path = checkout / path
+        path = _configured("deny root", entry, checkout)
         if sandbox.within(Path(os.path.normpath(path)), tree):
             raise PolicyRefused(f"deny root {path} is inside the worktree; move the protected path")
         paths.append(sandbox.real_path(path, missing=True))
@@ -187,9 +209,7 @@ def _dependency(options: dict, scope: _Scope) -> tuple[Path | None, bool, Path |
     """Return the bundle, whether it is a venv, its base Python grant and its node_modules."""
     if "dependency_dir" not in options:
         return None, False, None, None
-    supplied = Path(options["dependency_dir"])
-    if not supplied.is_absolute():
-        raise PolicyRefused(f"dependency_dir {supplied} must be absolute")
+    supplied = _configured("dependency_dir", options["dependency_dir"])
     if supplied.is_symlink():
         raise PolicyRefused(f"dependency_dir {supplied} is a symlink; configure the actual directory")
     bundle = sandbox.real_path(supplied)
@@ -327,7 +347,7 @@ def _toolchain(options: dict, scope: _Scope, first: str, bundle: Path | None
     reads = []
     for entry in options.get("toolchain_roots", []):
         try:
-            reads.append(scope.tool(Path(entry)))
+            reads.append(scope.tool(_configured("path", entry)))
         except (OSError, ValueError) as exc:
             raise PolicyRefused(f"toolchain_roots entry {entry!r}: {exc}") from exc
 
@@ -466,16 +486,27 @@ def _remove_scratch(scratch: Path) -> str:
     return ""
 
 
-def _check_tree(options: dict, checkout: Path, tree: Path, bundle: Path | None) -> gitops.WorktreePin:
+def _registered(checkout: Path, state: Path, tree: Path) -> tuple[gitops.WorktreePin, tuple[Path, ...]]:
+    """Which worktree this is: its verified git pin and its peers."""
     pin = gitops.verified_worktree_pin(tree, root=checkout)
     # Compare the directories, not their names: on a case-sensitive volume Tree and tree are two.
     if pin is None or not tree.is_dir() or not os.path.samefile(tree, pin.worktree):
         raise PolicyRefused(f"{tree} must be the root of a registered harness worktree for {checkout}")
+    peers = gitops.sibling_worktrees(pin)
+    if (sandbox.within(checkout, tree) or sandbox.within(state, tree)
+            or any(sandbox.overlaps(tree, path) for path in (pin.common, *peers))
+            or any(sandbox.overlaps(path, pin.common) for path in peers)
+            or sandbox.overlaps(state, pin.common)):
+        raise PolicyRefused(f"{tree} or its state overlaps shared git data or another checkout; use a fresh tree")
+    return pin, peers
+
+
+def _check_contents(options: dict, tree: Path, bundle: Path | None) -> None:
+    """What a worker may have left in the worktree."""
     if populated := gitops.populated_gitlinks(tree, process=gitops.bounded_process):
         raise PolicyRefused(f"remove the populated gitlinks before testing: {', '.join(populated[:10])}")
     _check_relative_denies(options, tree)
     _scan_dependencies(tree, bundle)
-    return pin
 
 
 def prepare(settings: Settings, worktree: Path, command: Command, *, execution_id: str | None = None) -> Prepared:
@@ -490,26 +521,19 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
             raise PolicyRefused("load settings for the main checkout before running tests")
         checkout = sandbox.real_path(settings.root)
         tree = sandbox.real_path(worktree)
-        pin = gitops.verified_worktree_pin(tree, root=checkout)
-        if pin is None:
-            raise PolicyRefused(f"{worktree} must be the root of a registered harness worktree for {checkout}")
         state = checkout / settings.state_dir.relative_to(settings.root)
         state = sandbox.real_path(state, missing=True, no_symlinks=True)
-        peers = gitops.sibling_worktrees(pin)
-        if (sandbox.within(checkout, tree) or sandbox.within(state, tree)
-                or any(sandbox.overlaps(tree, path) for path in (pin.common, *peers))
-                or any(sandbox.overlaps(path, pin.common) for path in peers)
-                or sandbox.overlaps(state, pin.common)):
-            raise PolicyRefused(f"{tree} or its state overlaps shared git data or another checkout; use a fresh tree")
+        pin, peers = _registered(checkout, state, tree)
 
         parent = state / "sandbox"
-        home = sandbox.real_path(Path.home(), missing=True)
-        records = _record_directory()
+        home = _home()
+        # One for all projects of the user: a run must see the reservation and the quarantine of any other.
+        records = _private_directory(home, (home / _RECORDS).parent) / Path(_RECORDS).name
         credentials = _credential_roots(home, settings.data.get("accounts"))
         denies = _denies(options, checkout, tree, credentials, (records.parent, parent))
         scope = _Scope(home, checkout, (state, records.parent, pin.common, tree, *peers, *credentials))
         bundle, venv, base, modules = _dependency(options, scope)
-        _check_tree(options, checkout, tree, bundle)
+        _check_contents(options, tree, bundle)
         reads, tool_path, developer, uv_install, links = _toolchain(options, scope, first, bundle)
         if base is not None and sandbox.within(base, _HOMEBREW):
             reads = (*reads, *_brew_roots(scope))  # its libraries live elsewhere in the prefix
@@ -518,11 +542,7 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         if timeout <= 0:
             raise PolicyRefused("set a positive tests.timeout for isolated tests")
 
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = parent.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            raise PolicyRefused(f"{parent} must be a directory owned by the harness user with mode 0700")
-        new = parent / f"run-{uuid.uuid4().hex}"
+        new = _private_directory(state, parent) / f"run-{uuid.uuid4().hex}"
         new.mkdir(mode=0o700)
         scratch = new
         env = _environment(scratch, tool_path, developer, uv_install, bundle, venv, modules, links)
@@ -538,7 +558,8 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
 
         def verify() -> None:
             try:
-                changed = _check_tree(options, checkout, tree, bundle) != pin
+                changed = _registered(checkout, state, tree)[0] != pin
+                _check_contents(options, tree, bundle)
             except gitops.GitError as exc:
                 raise PolicyRefused(f"cannot verify the worktree: {exc}") from exc
             if changed:
