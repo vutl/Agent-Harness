@@ -615,7 +615,9 @@ def test_detached_children_are_reaped_without_signalling_unrelated_process(world
             unrelated.terminate()
 
 
-@pytest.mark.parametrize("fault", ["permissive", "allow-default", "broken", "no-ack", "unreadable-root", "unidentified"])
+@pytest.mark.parametrize("fault", [
+    "permissive", "allow-default", "broken", "no-ack", "unreadable-root", "unidentified",
+])
 def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
     sentinel = world.tree / "sentinel"
     request = world.python("import sys; from pathlib import Path; Path(sys.argv[1]).touch()", sentinel)
