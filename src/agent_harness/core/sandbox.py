@@ -22,8 +22,10 @@ EXECUTION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 class RLimits:
     open_files: int = 256
     file_size: int = 64 * 1024 * 1024
-    # RLIMIT_NPROC counts processes per user, across executions.
-    processes: int | None = None
+    # How many processes the run may add to those the user has when it starts.
+    processes: int = 512
+    # Less free space than this on a volume with a write root blocks the run, or ends it.
+    free_space: int = 0
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,20 @@ def path_text(path: Path | str) -> str:
     return value
 
 
+def follow(path: Path | str, *, missing: bool = False) -> Path:
+    """Resolve symlinks, but no more of them than the kernel follows: realpath sets no limit of its own, and a
+    long enough chain exhausts Python's stack."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        if not missing:
+            raise
+    try:
+        return Path(os.path.realpath(path, strict=not missing))
+    except RecursionError as exc:  # the chain appeared since
+        raise ValueError("path leads through too many symlinks") from exc
+
+
 def real_path(path: Path | str, *, missing: bool = False, no_symlinks: bool = False) -> Path:
     value = path_text(path)
     if not os.path.isabs(value):
@@ -111,7 +127,7 @@ def real_path(path: Path | str, *, missing: bool = False, no_symlinks: bool = Fa
             current /= part
             if current.is_symlink():
                 raise ValueError("write root traverses a symlink")
-    resolved = Path(path_text(os.path.realpath(value, strict=not missing)))
+    resolved = Path(path_text(follow(value, missing=missing)))
     # Admit missing leaves while still rejecting loops and inaccessible ancestors.
     for ancestor in (resolved, *resolved.parents):
         try:
@@ -171,12 +187,11 @@ def validate_policy(policy: ExecPolicy) -> ExecPolicy:
     if type(policy.output_cap) is not int or policy.output_cap < 0:
         raise ValueError("output cap must be a nonnegative integer")
     limits = policy.rlimits
-    active = (limits.open_files, limits.file_size)
-    if limits.processes is not None:
-        active += (limits.processes,)
-    for limit in active:
+    for limit in (limits.open_files, limits.file_size, limits.processes):
         if type(limit) is not int or not 0 < limit < (1 << 63):
             raise ValueError("resource limits must be positive integers")
+    if type(limits.free_space) is not int or limits.free_space < 0:
+        raise ValueError("free space must be a nonnegative integer")
     for key, value in policy.env.items():
         if not isinstance(key, str) or not isinstance(value, str) or not key or "=" in key or "\0" in key + value:
             raise ValueError("invalid environment entry")

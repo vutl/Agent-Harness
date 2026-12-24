@@ -567,7 +567,7 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
             read_roots=tuple(dict.fromkeys(reads)), write_roots=(tree, scratch), deny_roots=denies,
             hidden_roots=(home if _inside(checkout, home) else checkout,),
             env=env, timeout=timeout, output_cap=4 * 1024 * 1024,
-            rlimits=sandbox.RLimits(open_files=4096, file_size=1024 * 1024 * 1024),
+            rlimits=sandbox.RLimits(open_files=4096, file_size=1024**3, free_space=5 * 1024**3),
         )
         request = sandbox.ExecRequest(argv, tree, policy, uuid.uuid4().hex if execution_id is None else execution_id,
                                       records, worktree=tree)

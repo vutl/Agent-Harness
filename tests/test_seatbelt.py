@@ -78,6 +78,13 @@ def host(*argv, check=True, **kwargs):
     return subprocess.run(list(map(str, argv)), check=check, capture_output=True, timeout=10, **kwargs)
 
 
+def kill_left_over(world, pid):
+    version = quarantine._darwin_idversion(pid)
+    if version is not None and any(seatbelt._marker_pair(pid, (directory / "allow", directory / "deny")) == (0, 1)
+                                   for directory in world.records.glob(".markers-*")):
+        seatbelt._signal_generation(pid, version, signal.SIGKILL)
+
+
 def eventually(predicate, seconds=5):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -692,7 +699,7 @@ def test_cancel_while_the_host_verifies_the_sandbox(world, monkeypatch):
 
 def test_survivor_missed_by_the_scan_but_holding_the_output_is_quarantined(world, monkeypatch):
     assert seatbelt.available()
-    monkeypatch.setattr(seatbelt, "_scan", lambda markers, deadline: [])
+    monkeypatch.setattr(seatbelt, "_scan", lambda markers, deadline, known: ([], True))
     monkeypatch.setattr(seatbelt, "_OUTPUT_SECONDS", 0.3)
     pid_file = world.tree / "survivor.pid"
     try:
@@ -715,8 +722,97 @@ while not Path("survivor.pid").exists():
         assert record.state == "quarantined"
     finally:
         if pid_file.exists():
-            for directory in world.records.glob(".markers-*"):
-                seatbelt._signal(int(pid_file.read_text()), signal.SIGKILL, (directory / "allow", directory / "deny"))
+            kill_left_over(world, int(pid_file.read_text()))
+
+
+_STORM = """\
+import os
+import signal
+import sys
+import time
+
+mode, end = sys.argv[1], time.time() + 25  # it ends by itself if cleanup fails
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+children = []
+while time.time() < end:
+    with open("beat", "w"):
+        pass
+    if mode == "resume":
+        for pid in (os.getppid(), *children[-8:]):
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except OSError:
+                pass
+    try:
+        child = os.fork()
+    except BlockingIOError:
+        with open("full", "w"):
+            pass
+        continue
+    if mode == "chain" and child:
+        os._exit(0)
+    if mode == "sessions" and not child:
+        os.setsid()
+    if child:
+        children.append(child)
+"""
+
+
+@pytest.mark.parametrize(("mode", "processes"), (("tree", 100), ("sessions", 512), ("resume", 100), ("chain", 100)))
+def test_fork_storm_is_limited_and_nothing_is_left(world, mode, processes):
+    """`resume` undoes the first step of the cleanup; in `chain` every process forks once and ends."""
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    present = len(seatbelt._own_pids())
+    cancelled, results = threading.Event(), []
+    request = world.python(_STORM, mode, timeout=20, rlimits=sandbox.RLimits(processes=processes))
+    runner = threading.Thread(target=lambda: results.append(sandbox.run(request, cancel=cancelled)), daemon=True)
+    runner.start()
+    try:
+        if mode != "chain":
+            assert eventually((world.tree / "full").exists, seconds=15), (results, len(seatbelt._own_pids()))
+            assert len(seatbelt._own_pids()) <= present + processes + 20  # other programs come and go
+            host("/usr/bin/true")  # the user can still start programs
+    finally:
+        cancelled.set()
+        runner.join(timeout=30)
+    result, = results
+    assert result.status == ("completed" if mode == "chain" else "cancelled") and not result.quarantined, result
+    beat = world.tree / "beat"
+    last = beat.stat().st_mtime_ns
+    time.sleep(0.5)
+    assert beat.stat().st_mtime_ns == last
+    assert quarantine.check(world.records, world.tree) == []
+
+
+def test_run_ends_before_the_disk_is_full(world):
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    refused = sandbox.run(world.request(("/usr/bin/touch", "started"), rlimits=sandbox.RLimits(free_space=1 << 62)))
+    assert refused.status == "blocked" and "is free on the volume" in refused.reason, refused
+    assert not refused.quarantined and not (world.tree / "started").exists()
+    volume = os.statvfs(world.tree)
+    reserve = volume.f_bavail * volume.f_frsize - 300 * 1024**2
+    result = sandbox.run(world.python("""\
+import os
+import time
+block = os.urandom(8 * 1024**2)
+for number in range(200):
+    with open(f"part-{number}", "wb") as file:
+        file.write(block)
+    time.sleep(0.03)
+""", timeout=30, rlimits=sandbox.RLimits(free_space=reserve)))
+    assert result.status == "blocked" and "stopped: less than" in result.reason and not result.quarantined, result
+    assert 0 < len(list(world.tree.glob("part-*"))) < 200
+
+
+def test_run_ends_when_memory_is_critically_short(world, monkeypatch):
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    assert seatbelt._memory_pressure() in (1, 2, 4)
+    started = world.tree / "started"
+    monkeypatch.setattr(seatbelt, "_memory_pressure", lambda: 4 if started.exists() else 1)
+    result = sandbox.run(world.request(("/bin/sh", "-c", "touch started; exec sleep 8")))
+    assert result.status == "blocked" and "stopped: the system is critically short of memory" in result.reason, result
+    assert not result.quarantined
 
 
 def test_exit_65_exec_failure_and_forged_ack(world):
@@ -751,7 +847,7 @@ print("lost exit status blocked")
 def test_cleanup_kills_direct_child_when_every_scan_fails(world, monkeypatch):
     assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
 
-    def fail_scan(markers, deadline):
+    def fail_scan(markers, deadline, known):
         raise OSError("injected process scan failure")
 
     monkeypatch.setattr(seatbelt, "_scan", fail_scan)
@@ -791,6 +887,8 @@ import resource
 assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
 assert resource.getrlimit(resource.RLIMIT_NOFILE) == (96, 96)
 assert resource.getrlimit(resource.RLIMIT_FSIZE) == (1024, 1024)
+import os
+assert os.nice(0) > 0
 """, rlimits=sandbox.RLimits(open_files=96, file_size=1024))
 
 
@@ -854,8 +952,7 @@ raise AssertionError(result)
             if marker.exists() and marker.stat().st_size:
                 pid = int(marker.read_text())
                 if _alive(pid):
-                    for directory in world.records.glob(".markers-*"):
-                        seatbelt._signal(pid, signal.SIGKILL, (directory / "allow", directory / "deny"))
+                    kill_left_over(world, pid)
 
 
 _POSIX_IPC = """\

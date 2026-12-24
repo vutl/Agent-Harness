@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -518,6 +519,15 @@ def test_link_to_a_fifo_is_refused_and_not_waited_for(box):
         signal.signal(signal.SIGALRM, before)
 
 
+def test_link_through_a_long_chain_is_refused(box):
+    (box.tree / "0").mkdir()
+    for number in range(1, 3001):
+        (box.tree / str(number)).symlink_to(str(number - 1))
+    (box.tree / "node_modules").symlink_to("3000")
+    with pytest.raises(testbox.PolicyRefused, match="node_modules must link into dependency_dir"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+
+
 def test_symlink_directory_is_not_walked(box):
     outside = box.home / "elsewhere"
     put(outside / "node_modules" / "untracked")
@@ -701,7 +711,7 @@ def test_exact_environment_and_pinned_git_grants(box, tmp_path, monkeypatch):
     assert scratch.parent == box.settings.state_dir.resolve() / "sandbox"
     assert scratch.stat().st_mode & 0o777 == 0o700
     assert request.policy.timeout == 41 and request.policy.output_cap == 4 * 1024**2
-    assert request.policy.rlimits == sandbox.RLimits(open_files=4096, file_size=1024**3)
+    assert request.policy.rlimits == sandbox.RLimits(4096, 1024**3, processes=512, free_space=5 * 1024**3)
     common = {"HEAD", "config", "packed-refs", "shallow", "info/exclude", "objects", "refs"}
     expected = {pin.common / name for name in common if (pin.common / name).exists()}
     assert set(request.policy.read_roots) == {pin.git_dir, base, bundle, *expected}
@@ -871,6 +881,30 @@ for i in (3, 5, 9, 10):
         assert _completed(box.run("git", "log", "-1", "--format=%s")).strip() == b"init"
         _completed(box.run("git", "status", "--short"))
         assert {path: path.read_bytes() for path in targets} == unchanged
+
+    def test_two_runs_at_once_do_not_disturb_each_other(self, box):
+        # The home directory is hidden from both, and with it the markers by which cleanup finds the other's processes.
+        first = []
+        wait = """\
+import time
+from pathlib import Path
+Path("up").touch()
+while not Path("go").exists():
+    time.sleep(0.02)
+"""
+        runner = threading.Thread(target=lambda: first.append(box.run("python3", "-c", wait)), daemon=True)
+        runner.start()
+        try:
+            deadline = time.monotonic() + 30
+            while not (box.tree / "up").exists() and runner.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert (box.tree / "up").exists(), first
+            second = testbox.run(box.settings, box.other, ("python3", "-c", "print('second')"))
+            assert _completed(second) == b"second\n" and runner.is_alive(), first
+        finally:
+            (box.tree / "go").touch()
+            runner.join(timeout=30)
+        _completed(first[0])
 
     def test_run_cannot_move_or_replace_its_own_roots(self, box):
         _probe(box, _DENIED + """\

@@ -17,7 +17,7 @@ from functools import cache
 from pathlib import Path
 from typing import Literal
 
-from .sandbox import EXECUTION_ID, Cancellation, overlaps, path_text
+from .sandbox import EXECUTION_ID, Cancellation, follow, overlaps, path_text
 
 State = Literal["running", "clean", "quarantined", "released"]
 _MAX_RECORD = 32 * 1024
@@ -57,14 +57,14 @@ def _libproc() -> ctypes.CDLL:
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
     lib.proc_pidinfo.restype = ctypes.c_int
-    lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    lib.proc_listallpids.restype = ctypes.c_int
+    lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_listpids.restype = ctypes.c_int
     return lib
 
 
-def _darwin_info(pid: int, flavor: int, info) -> bool:
+def _darwin_info(pid: int, flavor: int, info, arg: int = 0) -> bool:
     ctypes.set_errno(0)
-    size = _libproc().proc_pidinfo(pid, flavor, 0, ctypes.byref(info), ctypes.sizeof(info))
+    size = _libproc().proc_pidinfo(pid, flavor, arg, ctypes.byref(info), ctypes.sizeof(info))
     if size == ctypes.sizeof(info):
         return True
     if size <= 0 and ctypes.get_errno() == errno.ESRCH:
@@ -72,11 +72,10 @@ def _darwin_info(pid: int, flavor: int, info) -> bool:
     raise OSError(f"cannot read process identity for PID {pid}")
 
 
-def _darwin_credentials(pid: int) -> tuple[int, int] | None:
+def _darwin_exited(pid: int) -> bool:
+    """A process that ended and was not reaped yet. Nothing else about it can be read."""
     info = _ProcShortBSDInfo()
-    if _darwin_info(pid, 13, info) and info.status != 5:  # PROC_PIDT_SHORTBSDINFO, SZOMB
-        return info.uid, info.ruid
-    return None
+    return _darwin_info(pid, 13, info, 1) and info.status == 5  # PROC_PIDT_SHORTBSDINFO with zombies, SZOMB
 
 
 def _darwin_idversion(pid: int) -> int | None:
@@ -290,7 +289,8 @@ def _records(directory: Path) -> list[Record]:
 
 def _overlapping(records: list[Record], worktree: Path, write_roots: tuple[Path, ...]) -> list[Record]:
     # Also as given: a link put there since must not hide the record of what was there.
-    roots = {root for path in map(Path, (worktree, *write_roots)) for root in (path.absolute(), path.resolve())}
+    roots = {root for path in map(Path, (worktree, *write_roots))
+             for root in (path.absolute(), follow(path, missing=True))}
     inodes = set()
     for path in {parent for root in roots for parent in (root, *root.parents)}:
         try:
@@ -312,7 +312,7 @@ def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()
 def _inode(root: Path) -> int:
     """Of a directory that the policy grants. The record must name that path and not what a link leads to."""
     info = root.lstat()
-    if not stat.S_ISDIR(info.st_mode) or root.resolve() != root:
+    if not stat.S_ISDIR(info.st_mode) or follow(root) != root:
         raise ValueError(f"write scope {root} must be a directory and not lead through a symlink")
     return info.st_ino
 

@@ -391,16 +391,24 @@ them. The environment passes through the launcher's argument vector, which other
 never hold a secret.
 
 The core records the run and scans each write root for hard links to entries outside it, including linked special
-files. A caller can pass a check that runs once the run has reserved its write scope, when no other run can change
-it. The caller trusts read roots, which can contain hard links. Deny rules match by path, so another name for a
-denied file inside a read root stays readable. Write roots cannot overlap the invoked or resolved harness interpreter,
-its Python prefix or runtime, the harness package, or a symlink on the way to them. The launcher uses the interpreter
+files. A caller can pass a check that runs once the run has reserved its write scope, when no other run can change it.
+The caller trusts read roots, which can contain hard links. Deny rules match by path, so another name for a denied
+file inside a read root stays readable. Write roots cannot overlap the invoked or resolved harness interpreter, its
+Python prefix or runtime, the harness package, or a symlink on the way to them. The launcher uses the interpreter
 resolved at import, with `-I -S`, an empty environment, two control pipes and a capture pipe. It applies resource
-limits, clears the task's Mach bootstrap port and execs `sandbox-exec`. The fixed shell trampoline hands off to a
-Python exec shim in the same PID. The host checks both markers with `sandbox_check` before releasing the shim. The
-negative marker depends on default deny. The shim closes its control descriptors and execs the requested argv with the
-exact environment. A Darwin exec event confirms startup. The profile denies `kern.proc` sysctls, including the process
-list. The optional `RLIMIT_NPROC` counts processes per user, across executions.
+limits, lowers its priority, clears the task's Mach bootstrap port and execs `sandbox-exec`. The fixed shell
+trampoline hands off to a Python exec shim in the same PID. The host checks both markers with `sandbox_check` before
+releasing the shim. The negative marker depends on default deny. The shim closes its control descriptors and execs the
+requested argv with the exact environment. A Darwin exec event confirms startup. The profile denies `kern.proc`
+sysctls, including the process list.
+
+A run may add 512 processes to those the user has when it starts, unless the policy says otherwise. macOS compares
+`RLIMIT_NPROC` with all processes of the user, so the limit is computed for each run and keeps 128 back for the user.
+A run is refused when too few are left, and as root, where the limit has no effect. A policy can also reserve disk
+space: a run does not start, and ends as blocked, when a volume it writes to has less free space than that. The same
+happens when macOS reports critical memory pressure. The files a stopped run wrote to the worktree stay there. Not
+limited are threads, open files over all processes together, and memory below the critical level: there a run can slow
+the machine down until its time is over. A run that uses up its processes can make a fork in another run fail.
 
 Hidden roots grant nothing. Inside one, a read that no other rule grants fails with ENOENT instead of EPERM, so a tool
 that searches parent directories for configuration carries on. Writes still fail with EPERM and deny roots override
@@ -409,11 +417,14 @@ a permissive profile, and the host check would pass without a sandbox.
 
 Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It reads each process's
 generation before checking the markers and signals through a libproc audit token bound to that generation. An exec or
-PID reuse can invalidate the token and prompt a rescan. Cleanup requires two empty scans within a deadline. A lost
-exit status blocks the result. Capture must reach EOF within two seconds after cleanup, or the result is blocked,
-marked truncated and quarantined. The private Seatbelt APIs and profile operations need real macOS probes. A process
-can fork during a scan, a concurrent host writer can race the hard-link scan, and SIGKILL of the harness can leave
-descendants.
+PID reuse can invalidate the token and prompt a rescan. Each process of the run is stopped as soon as it is identified
+and killed when a scan finds no new one, because a killed process would make room for another under the process limit.
+Cleanup requires two empty scans within a deadline. A scan in which a process ended before it was identified does not
+count as empty: its child may be missing in the list, as in a chain of processes that each fork once and exit. Without
+two such scans the run is quarantined. A lost exit status blocks the result. Capture must reach EOF within two seconds
+after cleanup, or the result is blocked, marked truncated and quarantined. The private Seatbelt APIs and profile
+operations need real macOS probes. A concurrent host writer can race the hard-link scan, and SIGKILL of the harness
+can leave descendants. The self-test runs again until it has passed once.
 
 A run can change everything in its write roots but cannot move, replace or remove the roots themselves.
 
@@ -445,7 +456,7 @@ refuses. A refusal never falls back to a run on the host.
 | A path from the configuration or the environment means what it means to the tool that uses it: `~` is expanded and `link/..` is resolved, not shortened. Of the test options only `deny_roots` may be relative, inside the main checkout. A credential location from a variable is denied both as written and with `~` expanded, because programs differ. | `_location`, `_configured` |
 | A refusal compares names and ignores case. A permission, or an exception to a refusal, compares the directories themselves. | `sandbox.within`, `sandbox.overlaps`; `_is`, `_inside` |
 | The harness keeps records and scratch in directories that belong to the harness user and that nobody else can open. Nobody else can write to the directories above them, up to the home directory or the state directory, none of them is a symlink, and none lies in a worktree. Access control lists are not checked. | `_private_directory`, `_registered` |
-| What a worker can change is checked twice: before the policy is built and again once the run has reserved the worktree. The checks have limits and never wait for the worker, not even at a FIFO. | `_registered`, `_check_contents` |
+| What a worker can change is checked twice: before the policy is built and again once the run has reserved the worktree. The checks have limits, follow no more symlinks than the kernel does, and never wait for the worker, not even at a FIFO. | `_registered`, `_check_contents`; `sandbox.follow` |
 
 **Access.** The worktree needs an intact git pin and no populated gitlinks. The worktree and fresh per-run scratch are
 writable. The worktree's git admin data and the common `HEAD`, `config`, `packed-refs`, `shallow`, `info/exclude`,
@@ -473,6 +484,11 @@ project.
 planted under `__pycache__` runs in any Python that does not honour `PYTHONPYCACHEPREFIX`: in a later sandboxed run one
 started with `-E` or `-I`, and outside the sandbox any Python a person starts in that worktree. The worker could have
 written the same file before the test. Scratch is removed after verified cleanup and retained for quarantined results.
+A test can prevent the removal with a file flag, an access control list or very deep directories. The result then names
+the directory that is left.
+
+**Limits.** 4096 open files per process, 1 GiB per file, 512 processes, and 5 GiB of free disk space that a run leaves
+alone. The free space is checked every few milliseconds, so a run can use a little of it before it is stopped.
 
 **Hidden files.** Whatever is not granted in the main checkout, or in the home directory when that contains the
 checkout, looks absent. pytest, for one, stops with an error when it may not read a `pyproject.toml` above the worktree.

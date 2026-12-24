@@ -4,6 +4,7 @@ import ctypes
 import errno
 import json
 import os
+import resource
 import select
 import selectors
 import signal
@@ -46,13 +47,15 @@ _METADATA = ("/tmp", "/var", "/etc", "/private")
 _SCAN_ENTRIES = 200_000
 _SCAN_SECONDS = 5
 _STARTUP_SECONDS = 5
-_CLEANUP_SECONDS = 3
+_CLEANUP_SECONDS = 10
 _OUTPUT_SECONDS = 2
+_PROCESS_RESERVE = 128  # processes that the user can still start while a run uses all of its own
+_PROCESS_MINIMUM = 64
 _INVOKED_PYTHON = Path(os.path.abspath(sys.executable))
 _PYTHON = _INVOKED_PYTHON.resolve()
 _PACKAGE = Path(__file__).absolute().parents[1]
 _SELF_TEST_LOCK = threading.Lock()
-_SELF_TEST_FAILURE: str | None = None  # None: not run yet, "": passed
+_SELF_TEST_FAILURE: str | None = None  # None: not run yet, "": passed, otherwise why the last one failed
 
 
 def _reset_self_test() -> None:
@@ -77,8 +80,6 @@ import resource
 import sys
 
 def limit(name, value):
-    if value == "-":
-        return
     kind = getattr(resource, name)
     requested = int(value)
     _, hard = resource.getrlimit(kind)
@@ -87,6 +88,7 @@ def limit(name, value):
 
 for name, value in zip(("RLIMIT_CORE", "RLIMIT_NOFILE", "RLIMIT_FSIZE", "RLIMIT_NPROC"), sys.argv[1:5]):
     limit(name, value)
+os.nice(5)  # the user's programs and the harness, which has to stop this, come first
 lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 task = ctypes.c_uint.in_dll(lib, "mach_task_self_")
 lib.task_set_special_port.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_uint)
@@ -214,7 +216,7 @@ def available() -> bool:
     except (OSError, AttributeError, ValueError):
         return False
     with _SELF_TEST_LOCK:
-        if _SELF_TEST_FAILURE is None:
+        if _SELF_TEST_FAILURE != "":  # only success lasts: a busy or full host can recover
             try:
                 _SELF_TEST_FAILURE = _self_test()
             except Exception as exc:
@@ -373,45 +375,94 @@ class _Output:
         return result
 
 
-def _all_pids() -> list[int]:
-    list_pids = quarantine._libproc().proc_listallpids
-    count = list_pids(None, 0)
-    if count <= 0:
+def _own_pids() -> list[int]:
+    """Of this user. A confined process cannot become another user's: it may not run a setuid program."""
+    list_pids = quarantine._libproc().proc_listpids
+    size = list_pids(5, os.getuid(), None, 0)  # PROC_RUID_ONLY; without a buffer, the size for all processes
+    if size <= 0:
         raise OSError("cannot size process enumeration")
-    buffer = (ctypes.c_int * (count + 128))()
-    size = list_pids(buffer, ctypes.sizeof(buffer))
-    if not 0 < size < len(buffer):
+    width = ctypes.sizeof(ctypes.c_int)
+    buffer = (ctypes.c_int * (2 * size // width + 1024))()
+    used = list_pids(5, os.getuid(), buffer, ctypes.sizeof(buffer))
+    if not 0 < used < ctypes.sizeof(buffer):
         raise OSError("failed or incomplete process enumeration")
-    return [pid for pid in buffer[:size] if pid > 0]
+    return [pid for pid in buffer[:used // width] if pid > 0]
 
 
-def _scan(markers: tuple[Path, Path], deadline: float) -> list[int]:
-    found = []
-    uid = os.getuid()
-    for pid in _all_pids():
+def _process_limit(extra: int) -> int:
+    """The RLIMIT_NPROC that lets a run add `extra` processes. The kernel compares it with all processes of the user."""
+    if os.getuid() == 0:
+        raise ValueError("a process limit has no effect on root; run as an ordinary user")
+    present = len(_own_pids())
+    limit = min(present + extra, resource.getrlimit(resource.RLIMIT_NPROC)[0] - _PROCESS_RESERVE)
+    if limit < present + min(extra, _PROCESS_MINIMUM):
+        raise ValueError(f"too many processes are running ({present}) to start another run")
+    return limit
+
+
+@cache
+def _sysctl():
+    read = ctypes.CDLL("/usr/lib/libSystem.B.dylib").sysctlbyname
+    read.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+                     ctypes.c_size_t)
+    read.restype = ctypes.c_int
+    return read
+
+
+def _memory_pressure() -> int:
+    """As macOS reports it: 1 is normal, 2 a warning and 4 critical."""
+    level, size = ctypes.c_int(), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+    if _sysctl()(b"kern.memorystatus_vm_pressure_level", ctypes.byref(level), ctypes.byref(size), None, 0):
+        raise OSError("cannot read the memory pressure")
+    return level.value
+
+
+def _shortage(policy: ExecPolicy) -> str:
+    """What the host is too short of for a run to start or to go on, or an empty string."""
+    for root in policy.write_roots:
+        volume = os.statvfs(root)
+        if volume.f_bavail * volume.f_frsize < policy.rlimits.free_space:
+            return f"less than {policy.rlimits.free_space / 1024**3:.1f} GiB is free on the volume of {root}"
+    return "the system is critically short of memory" if _memory_pressure() >= 4 else ""
+
+
+def _scan(markers: tuple[Path, Path], deadline: float,
+          known: dict[int, int | None]) -> tuple[list[tuple[int, int]], bool]:
+    """Stop every process of the run. Return them as (PID, generation), and whether the pass was complete.
+
+    A process that ended before it was identified, or was not ready yet, may have a child that is missing in this
+    pass's list. Such a pass does not prove that nothing is left. Each process is therefore stopped as soon as it is
+    identified, and `known` spares later passes what an earlier one identified: the generation of a process outside
+    the sandbox, or None for one that had ended.
+    """
+    found, complete = [], True
+    pids = _own_pids()
+    for pid in pids:
         if time.monotonic() >= deadline:
             raise OSError("process enumeration exceeded cleanup deadline")
-        credentials = quarantine._darwin_credentials(pid)
-        if credentials is None or uid not in credentials:
+        version = quarantine._darwin_idversion(pid)
+        if pid in known and known[pid] == version:
             continue
-        pair = _marker_pair(pid, markers)
-        if pair not in {(0, 1), (0, 0), (1, 1)}:
+        pair = None if version is None else _marker_pair(pid, markers)
+        if pair == (0, 1):
+            pair = _marker_pair(pid, markers)  # one that confines itself between the queries looks like this once
+        if pair == (0, 1):
+            with suppress(OSError):  # it stays in the result, and cleanup reports what it cannot kill
+                _signal_generation(pid, version, signal.SIGSTOP)
+        if version is None or quarantine._darwin_idversion(pid) != version:
+            complete = False
+            known.pop(pid, None)
+            if quarantine._darwin_exited(pid):
+                known[pid] = None
+        elif pair == (0, 1):
+            found.append((pid, version))
+        elif pair in {(0, 0), (1, 1)}:
+            known[pid] = version
+        else:
             raise OSError("unexpected Seatbelt marker result")
-        # A process that exits, or confines itself, between the two queries can look like this once.
-        if pair == (0, 1) and _marker_pair(pid, markers) == pair:
-            found.append(pid)
-    return found
-
-
-def _signal(pid: int, sig: int, markers: tuple[Path, Path]) -> None:
-    version = quarantine._darwin_idversion(pid)
-    if version is None:
-        return
-    pair = _marker_pair(pid, markers)
-    if pair == (0, 1):
-        _signal_generation(pid, version, sig)
-    elif pair not in {(0, 0), (1, 1)}:
-        raise OSError(f"unexpected Seatbelt marker result for PID {pid}")
+    for pid in known.keys() - set(pids):
+        del known[pid]
+    return found, complete
 
 
 class _Child:
@@ -455,9 +506,14 @@ def _cleanup(child: _Child, markers: tuple[Path, Path]) -> str:
                 time.sleep(0.025)
     except OSError as exc:
         failure = str(exc)
-    start = time.monotonic()
+    # A killed process makes room for a new one under the process limit, a stopped one does not. So kill once a pass
+    # finds nothing new, or when half the time is over: a process that runs can also resume the stopped ones.
+    kill_from = (time.monotonic() + deadline) / 2
+    known: dict[int, int | None] = {}
+    stopped: set[tuple[int, int]] = set()
     empty = 0
     while time.monotonic() < deadline:
+        settled = True
         try:
             exited = child.reap()
             if not exited:
@@ -465,27 +521,23 @@ def _cleanup(child: _Child, markers: tuple[Path, Path]) -> str:
                     child.signal(signal.SIGKILL)
                 except OSError as exc:
                     failure = str(exc)
-            found = _scan(markers, deadline)
-            if found:
-                empty = 0
-                sig = signal.SIGTERM if time.monotonic() - start < 0.2 else signal.SIGKILL
-                for pid in found:
-                    if pid == child.process.pid and not exited:
-                        continue  # The unreaped child is already being stopped separately.
+            found, complete = _scan(markers, deadline, known)
+            settled = complete and stopped.issuperset(found)
+            if stopped.issuperset(found) or time.monotonic() >= kill_from:
+                for pid, version in found:
                     try:
-                        _signal(pid, sig, markers)
+                        _signal_generation(pid, version, signal.SIGKILL)
                     except OSError as exc:
                         failure = str(exc)
-            elif exited:
-                empty += 1
-                if empty == 2:
-                    return failure
-            else:
-                empty = 0
+            stopped.update(found)
+            empty = empty + 1 if exited and complete and not found else 0
+            if empty == 2:
+                return failure
         except OSError as exc:
             failure = str(exc)
             empty = 0
-        time.sleep(0.025)
+        if settled:
+            time.sleep(0.01)
     return failure or "sandbox processes survived the cleanup deadline"
 
 
@@ -516,26 +568,28 @@ def _did_exec(queue) -> bool:
     return any(event.fflags & select.KQ_NOTE_EXEC for event in queue.control(None, 2, 0))
 
 
-def _wait(child: _Child, queue, deadline: float, cancel: Cancellation | None) -> tuple[Status, bool]:
+def _wait(child: _Child, queue, deadline: float, cancel: Cancellation | None,
+          policy: ExecPolicy) -> tuple[Status, str, bool]:
     started = False
     while True:
         exited = child.reap()
         started = _did_exec(queue) or started
         if exited:
-            return ("completed" if started else "blocked"), started
+            return ("completed", "", True) if started else ("blocked", "could not verify command exec", False)
         if cancel is not None and cancel.is_set():
-            return "cancelled", started
+            return "cancelled", "", started
         if time.monotonic() >= deadline:
-            return "timeout", started
+            return "timeout", "", started
+        if short := _shortage(policy):
+            return "blocked", f"stopped: {short}", started
         time.sleep(0.01)
 
 
-def _launch(request: ExecRequest, profile: str, ack: int, release: int) -> subprocess.Popen:
+def _launch(request: ExecRequest, profile: str, processes: int, ack: int, release: int) -> subprocess.Popen:
     limits = request.policy.rlimits
     python = str(_PYTHON)
     argv = [
-        python, "-I", "-S", "-c", _LAUNCHER, "0", str(limits.open_files), str(limits.file_size),
-        "-" if limits.processes is None else str(limits.processes),
+        python, "-I", "-S", "-c", _LAUNCHER, "0", str(limits.open_files), str(limits.file_size), str(processes),
         SANDBOX_EXEC, "-p", profile, "/bin/sh", "-c", _TRAMPOLINE, "sandbox-trampoline",
         python, "-I", "-S", "-c", _EXEC_SHIM, str(ack), str(release), str(request.cwd),
         json.dumps(dict(request.policy.env)), *request.argv,
@@ -568,6 +622,9 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
         _scan_write_roots(request.policy.write_roots)
         if cancel is not None and cancel.is_set():
             raise _Cancelled
+        if short := _shortage(request.policy):
+            raise ValueError(short)
+        processes = _process_limit(request.policy.rlimits.processes)
         marker_dir = Path(tempfile.mkdtemp(prefix=".markers-", dir=request.record_directory))
         markers = marker_dir / "allow", marker_dir / "deny"
         for path in markers:
@@ -582,7 +639,7 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
             child = None
             cleanup_reason = "cleanup did not complete"
             try:
-                process = _launch(request, profile, ack_out.fileno(), release_in.fileno())
+                process = _launch(request, profile, processes, ack_out.fileno(), release_in.fileno())
                 child = _Child(process)
                 stack.enter_context(process.stdout)
                 ack_out.close()
@@ -608,8 +665,7 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
                         release_out.write(b"R")
                         released = True
                         release_out.close()
-                        status, started = _wait(child, queue, deadline, cancel)
-                        reason = "could not verify command exec" if status == "blocked" else ""
+                        status, reason, started = _wait(child, queue, deadline, cancel, request.policy)
                         result = replace(result, status=status, reason=reason)
             except Exception as exc:
                 if child is None:
