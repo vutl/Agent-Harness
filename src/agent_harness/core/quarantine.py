@@ -310,6 +310,11 @@ def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, 
             raise OSError("cannot identify execution owner")
         scope = tuple((root, root.stat().st_ino) for root in roots)
         record = Record(path, worktree, "running", pid, start, policy_hash, scope=scope)
+        # Clean records have served their purpose. Kept, they would slow down every later admission.
+        for old in directory.glob("*.json"):
+            with suppress(OSError):
+                if _read(old).state == "clean":
+                    old.unlink()
         # The record directory itself may have been created by this call.
         _sync_directory(directory.parent)
         try:

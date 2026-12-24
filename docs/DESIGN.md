@@ -418,7 +418,9 @@ descendants.
 Records store paths and directory inodes for the worktree and all write roots, including scratch outside the worktree.
 All callers must share one record directory: runs that use different ones do not see each other. A check matches
 overlapping paths or an inode in the queried directory's ancestry, including after a rename. A copy to another volume
-or a query about a parent of the moved tree can escape the inode check. Records are atomically replaced and synced
+or a query about a parent of the moved tree can escape the inode check. The device is not compared, because its number
+can change at a restart: an equal inode on another volume blocks a run needlessly until a person releases the record.
+An admission deletes older `clean` records. Records are atomically replaced and synced
 under a lock with a five-second acquisition deadline. `running` becomes `clean` after verified cleanup or
 `quarantined` when cleanup is doubtful. A failed clean write triggers a quarantine write. A lock timeout during finish
 leaves the running record in place. A stale owner blocks its scope. An unreadable or older active record with unknown
@@ -437,11 +439,13 @@ A tool symlink that lies outside every granted directory is recreated in scratch
 resolved paths. Credential paths and extra deny roots override read grants. A relative deny path that also exists in
 the writable worktree blocks the run. Credential paths include the locations that the harness's Codex accounts and the
 usual variables (`CODEX_HOME`, `GH_CONFIG_DIR`, `KUBECONFIG` and others) name. The checks of the worktree run twice:
-before the policy is built and again after admission. The host's own git calls for these checks use a git from a fixed
-installation, never from PATH, and are limited in time and output.
+before the policy is built and again after admission. The host's own git calls for these checks use `/usr/bin/git`,
+never one from PATH, fetch nothing, and are limited in time and output. A git before 2.45 blocks the run.
 
 Execution records live in `~/.local/state/agent-harness/sandbox/records`, one directory for all projects of the user,
 so a run sees every other run's reservation and quarantine. An unreadable record there therefore blocks every project.
+`~` is the home directory of the account, whatever `HOME` says. It and every directory down to the records must belong
+to the harness user and not be writable by group or others; access control lists are not checked.
 
 A tool installation or bundle is granted as a whole: another checkout inside it is readable. Files a run leaves in the
 worktree stay there, ignored ones included. A bytecode file it planted under `__pycache__` runs in any Python that

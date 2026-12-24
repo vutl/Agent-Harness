@@ -68,8 +68,8 @@ SUBMODULES_SKIP = "--ignore-submodules=all"
 _SUBMODULE_CONFIG = ("-c", "diff.ignoreSubmodules=all", "-c", "submodule.recurse=false",
                      "-c", "status.submoduleSummary=false", "-c", "push.recurseSubmodules=no",
                      "-c", "fetch.recurseSubmodules=no")
-# For ``bounded_process``: installations, never PATH, which can name a directory that a worker writes to.
-_HOST_GIT = ("/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git")
+# For ``bounded_process``: the system's own. PATH and user-installed links can lead to files that a worker writes to.
+_HOST_GIT = "/usr/bin/git"
 _BOUNDED_SECONDS = 10
 _BOUNDED_BYTES = 64 * 1024 * 1024
 NESTED_REASON = "nested repository or submodule"
@@ -411,30 +411,32 @@ def git_process(*args: str, cwd: Path, check: bool = False,
 
 
 def bounded_process(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    """``git_process`` for a worktree whose code runs unattended: a git from a fixed installation, limited in time and
-    output, that fetches nothing. Unlike text mode it keeps a carriage return in a file name. No stderr is kept."""
-    program = next((path for path in _HOST_GIT if os.access(path, os.X_OK)), None)
-    if program is None:
-        raise GitError(f"no git at {', '.join(_HOST_GIT)}")
+    """``git_process`` for a worktree whose code runs unattended: the system's git, limited in time and output, that
+    fetches nothing (git before 2.45 does not know the option and fails). Unlike text mode it keeps a carriage return
+    in a file name. No stderr is kept."""
+    if not os.access(_HOST_GIT, os.X_OK):
+        raise GitError(f"no git at {_HOST_GIT}")
     argv, env = _git_call(args, cwd)
     for name in ("GIT_EXEC_PATH", "DEVELOPER_DIR"):
         env.pop(name, None)
-    env.update(PATH="/usr/bin:/bin", GIT_NO_LAZY_FETCH="1")
+    env["PATH"] = "/usr/bin:/bin"
     deadline = time.monotonic() + _BOUNDED_SECONDS
     data = bytearray()
-    process = subprocess.Popen([program, *argv[1:]], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+    process = subprocess.Popen([_HOST_GIT, "--no-lazy-fetch", *argv[1:]], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
-            while selector.select(max(0, deadline - time.monotonic())):
+            while (left := deadline - time.monotonic()) > 0 and selector.select(left):
                 chunk = os.read(process.stdout.fileno(), 65536)
                 data += chunk
                 if len(data) > _BOUNDED_BYTES:
                     break
                 if not chunk:
                     code = process.wait(max(0, deadline - time.monotonic()))
-                    return subprocess.CompletedProcess(argv, code, os.fsdecode(bytes(data)), "")
+                    if time.monotonic() < deadline:
+                        return subprocess.CompletedProcess(argv, code, os.fsdecode(bytes(data)), "")
+                    break
     except subprocess.TimeoutExpired:
         pass
     finally:

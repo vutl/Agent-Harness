@@ -1,6 +1,7 @@
 """Prepare and run an isolated test command in a registered harness worktree."""
 
 import os
+import pwd
 import re
 import shlex
 import stat
@@ -109,13 +110,29 @@ def _credential_roots(home: Path, accounts: object = None) -> tuple[Path, ...]:
         moved.extend(account["codex_home"] for account in accounts
                      if isinstance(account, dict) and isinstance(account.get("codex_home"), str))
     for value in moved:
-        path = Path(os.path.abspath(os.path.expanduser(value)))
+        path = Path.cwd() / os.path.expanduser(value)  # keeps "link/..", which must resolve as it does for the tool
         if path.is_dir() or path.is_file() or not path.exists():  # not /dev/null, which every program needs
             paths.append(path)
     if home.is_dir():
         paths.extend(sorted(path for path in home.iterdir() if path.name.casefold().startswith((".codex", ".claude"))))
-    paths.append(Path(os.path.abspath(user_dir())))
+    paths.append(Path.cwd() / user_dir())
     return tuple(dict.fromkeys(sandbox.real_path(path, missing=True) for path in paths))
+
+
+def _record_directory() -> Path:
+    """One for all projects of the user: a run must see the reservation and the quarantine of any other. So it does
+    not follow HOME, and nobody else may be able to move it away."""
+    try:
+        home = sandbox.real_path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError as exc:
+        raise PolicyRefused("the harness user has no account entry, so execution records have no fixed place") from exc
+    records = sandbox.real_path(home / _RECORDS, missing=True, no_symlinks=True)
+    for path in reversed([parent for parent in records.parents if sandbox.within(parent, home)]):
+        path.mkdir(mode=0o700, exist_ok=True)
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise PolicyRefused(f"{path} must be a directory that only its owner, the harness user, can write to")
+    return records
 
 
 def _check_relative_denies(options: dict, tree: Path) -> None:
@@ -422,10 +439,16 @@ def _environment(scratch: Path, tools: tuple[Path, ...], developer: Path | None,
 
 def _remove_scratch(scratch: Path) -> str:
     def remove_contents(path: str | Path, *, parent: int | None = None) -> None:
-        # A test may leave a directory that even its owner cannot open. Linux cannot chmod without following.
-        os.chmod(path, 0o700, dir_fd=parent, follow_symlinks=os.chmod not in os.supports_follow_symlinks)
-        fd = os.open(path, _DIR_FLAGS, dir_fd=parent)
         try:
+            fd = os.open(path, _DIR_FLAGS, dir_fd=parent)
+        except PermissionError:
+            # A test may leave a directory that even its owner cannot open. Never follow a link to repair it.
+            if os.chmod not in os.supports_follow_symlinks:
+                raise
+            os.chmod(path, 0o700, dir_fd=parent, follow_symlinks=False)
+            fd = os.open(path, _DIR_FLAGS, dir_fd=parent)
+        try:
+            os.fchmod(fd, 0o700)
             with os.scandir(fd) as entries:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
@@ -481,8 +504,7 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
 
         parent = state / "sandbox"
         home = sandbox.real_path(Path.home(), missing=True)
-        # One for all projects of the user: a run must see the reservation and the quarantine of any other.
-        records = sandbox.real_path(home / _RECORDS, missing=True, no_symlinks=True)
+        records = _record_directory()
         credentials = _credential_roots(home, settings.data.get("accounts"))
         denies = _denies(options, checkout, tree, credentials, (records.parent, parent))
         scope = _Scope(home, checkout, (state, records.parent, pin.common, tree, *peers, *credentials))
@@ -496,7 +518,6 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         if timeout <= 0:
             raise PolicyRefused("set a positive tests.timeout for isolated tests")
 
-        records.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = parent.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:

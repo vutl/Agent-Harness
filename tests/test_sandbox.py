@@ -303,6 +303,21 @@ def test_quarantine_states_and_scopes(tmp_path, monkeypatch):
     assert json.loads(record.path.read_text())["state"] == "released"
 
 
+def test_admission_prunes_clean_records_only(tmp_path):
+    state = tmp_path / "records"
+    trees = [tmp_path / name for name in ("a", "b", "c")]
+    for tree in trees:
+        tree.mkdir()
+    for tree, name, reason in zip(trees, ("clean", "dirty", "released"), ("", "survivor", "survivor"), strict=True):
+        quarantine.finish(quarantine.begin(state, tree, name, _DIGEST), reason=reason)
+    record, = quarantine.check(state, trees[2])
+    quarantine.release(record, "checked")
+    (tmp_path / "d").mkdir()
+    quarantine.begin(state, tmp_path / "d", "new", _DIGEST)
+    assert sorted(path.stem for path in state.glob("*.json")) == ["dirty", "new", "released"]
+    assert [record.state for record in quarantine.check(state, trees[1])] == ["quarantined"]
+
+
 def test_quarantine_failures_are_durable_and_malformed_records_block_globally(tmp_path):
     root = tmp_path.resolve()
     state, tree = root / "records", root / "worktree"

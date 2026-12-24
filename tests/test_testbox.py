@@ -10,6 +10,7 @@ import sys
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -51,6 +52,8 @@ def fixture_home(tmp_path, monkeypatch, request):
     home = tmp_path.resolve() / "fixture home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    account = SimpleNamespace(pw_dir=str(home))  # never the real account: records are kept there
+    monkeypatch.setattr(testbox, "pwd", SimpleNamespace(getpwuid=lambda uid: account))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
     monkeypatch.setenv("FAKE_API_SECRET", "fixture-only")
@@ -176,6 +179,17 @@ def test_host_git_never_comes_from_path(box, tmp_path, monkeypatch, entry):
     assert ran.exists()  # what a lookup on this PATH would have started
 
 
+def test_record_directory_ignores_home_and_must_be_private(box, tmp_path, monkeypatch):
+    expected = box.home / testbox._RECORDS
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert testbox._record_directory() == expected
+    expected.parent.chmod(0o770)
+    with pytest.raises(testbox.PolicyRefused, match="only its owner"):
+        testbox.prepare(box.settings, box.tree, ("true",))
+    expected.parent.chmod(0o700)
+    assert testbox._record_directory() == expected
+
+
 def test_worktree_registered_inside_the_shared_git_data_is_refused(box, monkeypatch):
     pin = gitops.pin_for(box.tree)
     monkeypatch.setattr(gitops, "sibling_worktrees", lambda _: (pin.common / "objects" / "peer",))
@@ -223,12 +237,21 @@ def test_host_git_is_bounded_in_output_and_time(box, tmp_path, monkeypatch):
     # The program exits at once and leaves a child that holds the pipe.
     slow = executable(tmp_path / "slow-git")
     slow.write_text(f"#!/bin/sh\n/bin/sleep 60 &\necho $! > '{tmp_path / 'pid'}'\n")
-    monkeypatch.setattr(gitops, "_HOST_GIT", (str(slow),))
+    monkeypatch.setattr(gitops, "_HOST_GIT", str(slow))
     monkeypatch.setattr(gitops, "_BOUNDED_SECONDS", 1)
     start = time.monotonic()
     with pytest.raises(gitops.GitError, match="exceeded its limit"):
         gitops.bounded_process("ls-files", cwd=box.tree)
     assert time.monotonic() - start < 20
+    # A pipe that always has more to read does not extend the time either.
+    noisy = executable(tmp_path / "noisy-git")
+    noisy.write_text("#!/bin/sh\nwhile :; do echo x; sleep 0.01; done\n")
+    with monkeypatch.context() as patch:
+        patch.setattr(gitops, "_HOST_GIT", str(noisy))
+        start = time.monotonic()
+        with pytest.raises(gitops.GitError, match="exceeded its limit"):
+            gitops.bounded_process("ls-files", cwd=box.tree)
+        assert time.monotonic() - start < 20
     pid = int((tmp_path / "pid").read_text())
     for _ in range(100):  # init reaps it
         try:
@@ -423,13 +446,17 @@ def test_credential_locations_become_deny_roots(box, tmp_path, monkeypatch):
     monkeypatch.setenv("KUBECONFIG", os.pathsep.join((str(moved / "one"), str(moved / "two"))))
     monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(moved / "config"))
-    box.settings.data["accounts"] = [{"name": "work", "codex_home": str(moved / "sdk:local" / "account")}]
+    (tmp_path / "sdk" / "bin").mkdir(parents=True)
+    (moved / "link").symlink_to(tmp_path / "sdk" / "bin")
+    box.settings.data["accounts"] = [{"name": "work", "codex_home": str(moved / "sdk:local" / "account")},
+                                     {"name": "linked", "codex_home": f"{moved}/link/../account"}]
     extra = box.home / ".codex-second"
     extra.mkdir()
     prepared = testbox.prepare(box.settings, box.tree, ("true",))
     denied = set(prepared.request.policy.deny_roots)
     expected = {moved / f"sdk:{name}" for name in testbox._CREDENTIAL_ENV if name != "AWS_CONFIG_FILE"}
-    expected |= {moved / "one", moved / "two", moved / "sdk:local" / "account", moved / "config" / "gh", extra,
+    expected |= {tmp_path.resolve() / "sdk" / "account", moved / "one", moved / "two",
+                 moved / "sdk:local" / "account", moved / "config" / "gh", extra,
                  config.user_dir().resolve(), *(box.home / name for name in testbox._CREDENTIALS)}
     assert expected <= denied, expected - denied
     assert Path(os.devnull) not in denied
@@ -580,11 +607,11 @@ def test_scratch_cleanup_is_symlink_safe_and_never_reuses_a_failed_path(box, mon
         readonly = scratch / "readonly"
         put(readonly / "clear")
         readonly.chmod(0o500)
-        locked = scratch / "locked" / "inner"
-        put(locked / "clear")
-        locked.chmod(0)
-        locked.parent.chmod(0)
-        scratch.chmod(0)
+        if os.chmod in os.supports_follow_symlinks:  # as on macOS; elsewhere such scratch is reported and kept
+            locked = scratch / "locked" / "inner"
+            put(locked / "clear")
+            for path in (locked, locked.parent, scratch):
+                path.chmod(0)
         return sandbox.ExecResult("completed", exit_code=0)
 
     expected_cancel = cancel
