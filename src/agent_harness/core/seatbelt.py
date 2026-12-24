@@ -17,8 +17,8 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from contextlib import ExitStack, closing, suppress
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
@@ -51,11 +51,13 @@ _CLEANUP_SECONDS = 10
 _OUTPUT_SECONDS = 2
 _PROCESS_RESERVE = 128  # processes that the user can still start while a run uses all of its own
 _PROCESS_MINIMUM = 64
+_PROCESS_MARGIN = 64  # the user's own programs come and go during a cleanup
 _INVOKED_PYTHON = Path(os.path.abspath(sys.executable))
 _PYTHON = _INVOKED_PYTHON.resolve()
 _PACKAGE = Path(__file__).absolute().parents[1]
 _SELF_TEST_LOCK = threading.Lock()
 _SELF_TEST_FAILURE: str | None = None  # None: not run yet, "": passed, otherwise why the last one failed
+_SELF_TESTS = 0
 
 
 def _reset_self_test() -> None:
@@ -96,6 +98,25 @@ lib.task_set_special_port.restype = ctypes.c_int
 if not task.value or lib.task_set_special_port(task, 4, 0) != 0:
     raise SystemExit("could not clear the task bootstrap port")
 os.execve("/usr/bin/sandbox-exec", sys.argv[5:], {})
+"""
+
+# Runs outside the sandbox. Ended processes count for RLIMIT_NPROC until their parent reaps them.
+_FILLER = """\
+import os
+import resource
+import select
+import signal
+import sys
+
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+resource.setrlimit(resource.RLIMIT_NPROC, (int(sys.argv[1]), resource.getrlimit(resource.RLIMIT_NPROC)[1]))
+while True:
+    try:
+        if os.fork() == 0:
+            os._exit(0)
+    except BlockingIOError:
+        if select.select([0], [], [], 0.002)[0]:
+            break  # the harness has finished or is gone
 """
 
 _TRAMPOLINE = 'exec "$@"'
@@ -196,16 +217,18 @@ def _audit_signal():
     return send
 
 
-def _signal_generation(pid: int, version: int, sig: int) -> None:
+def _signal_generation(pid: int, version: int, sig: int) -> bool:
+    """Whether that generation was still there."""
     token = (ctypes.c_uint32 * 8)()
     token[5], token[7] = pid, version
     error = _audit_signal()(token, sig)
     if error not in (0, errno.ESRCH):
         raise OSError(error, f"cannot signal PID {pid}: {os.strerror(error)}")
+    return error == 0
 
 
 def available() -> bool:
-    global _SELF_TEST_FAILURE
+    global _SELF_TEST_FAILURE, _SELF_TESTS
     if sys.platform != "darwin" or not os.access(SANDBOX_EXEC, os.X_OK):
         return False
     try:
@@ -215,12 +238,15 @@ def available() -> bool:
         _audit_signal()
     except (OSError, AttributeError, ValueError):
         return False
+    before = _SELF_TESTS
     with _SELF_TEST_LOCK:
-        if _SELF_TEST_FAILURE != "":  # only success lasts: a busy or full host can recover
+        # Only success lasts, because a busy or full host can recover. Who waited here shares the result.
+        if _SELF_TEST_FAILURE is None or _SELF_TEST_FAILURE and _SELF_TESTS == before:
             try:
                 _SELF_TEST_FAILURE = _self_test()
             except Exception as exc:
                 _SELF_TEST_FAILURE = f"{type(exc).__name__}: {exc}"
+            _SELF_TESTS += 1
         return not _SELF_TEST_FAILURE
 
 
@@ -389,15 +415,18 @@ def _own_pids() -> list[int]:
     return [pid for pid in buffer[:used // width] if pid > 0]
 
 
-def _process_limit(extra: int) -> int:
-    """The RLIMIT_NPROC that lets a run add `extra` processes. The kernel compares it with all processes of the user."""
+def _process_limits(extra: int) -> tuple[int, int]:
+    """The RLIMIT_NPROC that lets a run add `extra` processes, and the number of processes at which none of them can
+    fork any more, not even after all others of the run were killed. The kernel compares the limit with all processes
+    of the user."""
     if os.getuid() == 0:
         raise ValueError("a process limit has no effect on root; run as an ordinary user")
     present = len(_own_pids())
-    limit = min(present + extra, resource.getrlimit(resource.RLIMIT_NPROC)[0] - _PROCESS_RESERVE)
-    if limit < present + min(extra, _PROCESS_MINIMUM):
+    room = resource.getrlimit(resource.RLIMIT_NPROC)[0] - _PROCESS_RESERVE - present
+    share = min(extra, (room - _PROCESS_MARGIN) // 2)
+    if share < min(extra, _PROCESS_MINIMUM):
         raise ValueError(f"too many processes are running ({present}) to start another run")
-    return limit
+    return present + share, present + 2 * share + _PROCESS_MARGIN
 
 
 @cache
@@ -427,35 +456,37 @@ def _shortage(policy: ExecPolicy) -> str:
 
 
 def _scan(markers: tuple[Path, Path], deadline: float,
-          known: dict[int, int | None]) -> tuple[list[tuple[int, int]], bool]:
-    """Stop every process of the run. Return them as (PID, generation), and whether the pass was complete.
+          known: dict[int, int]) -> tuple[list[tuple[int, int]], bool]:
+    """Kill every process of the run. Return them as (PID, generation), and whether the pass was complete.
 
     A process that ended before it was identified, or was not ready yet, may have a child that is missing in this
-    pass's list. Such a pass does not prove that nothing is left. Each process is therefore stopped as soon as it is
-    identified, and `known` spares later passes what an earlier one identified: the generation of a process outside
-    the sandbox, or None for one that had ended.
+    pass's list. Such a pass does not prove that nothing is left. `known` holds the generations of processes that an
+    earlier pass found to be outside the sandbox or to have ended.
     """
     found, complete = [], True
     pids = _own_pids()
     for pid in pids:
         if time.monotonic() >= deadline:
             raise OSError("process enumeration exceeded cleanup deadline")
-        version = quarantine._darwin_idversion(pid)
-        if pid in known and known[pid] == version:
+        version = quarantine._darwin_idversion(pid, ended=True)
+        if version is not None and known.get(pid) == version:
             continue
         pair = None if version is None else _marker_pair(pid, markers)
         if pair == (0, 1):
             pair = _marker_pair(pid, markers)  # one that confines itself between the queries looks like this once
         if pair == (0, 1):
-            with suppress(OSError):  # it stays in the result, and cleanup reports what it cannot kill
-                _signal_generation(pid, version, signal.SIGSTOP)
-        if version is None or quarantine._darwin_idversion(pid) != version:
+            try:
+                there = _signal_generation(pid, version, signal.SIGKILL)
+            except OSError:
+                there = True  # and found by every pass until the deadline
+            if there:
+                found.append((pid, version))
+                continue
+        now = quarantine._darwin_idversion(pid)
+        if version is None or now != version:
             complete = False
-            known.pop(pid, None)
-            if quarantine._darwin_exited(pid):
-                known[pid] = None
-        elif pair == (0, 1):
-            found.append((pid, version))
+            if version is not None and now is None:
+                known[pid] = version  # it ended before the next pass makes its list
         elif pair in {(0, 0), (1, 1)}:
             known[pid] = version
         else:
@@ -463,6 +494,20 @@ def _scan(markers: tuple[Path, Path], deadline: float,
     for pid in known.keys() - set(pids):
         del known[pid]
     return found, complete
+
+
+@contextmanager
+def _full(processes: int) -> Iterator[None]:
+    """Keep the user at this number of processes, with some that have ended and are not reaped."""
+    filler = subprocess.Popen([str(_PYTHON), "-I", "-S", "-c", _FILLER, str(processes)], cwd="/", env={},
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+    try:
+        yield
+    finally:
+        filler.kill()
+        filler.stdin.close()
+        filler.wait()
 
 
 class _Child:
@@ -492,7 +537,7 @@ class _Child:
             _signal_generation(self.process.pid, version, sig)
 
 
-def _cleanup(child: _Child, markers: tuple[Path, Path]) -> str:
+def _cleanup(child: _Child, markers: tuple[Path, Path], full: int) -> str:
     deadline = time.monotonic() + _CLEANUP_SECONDS
     failure = ""
     try:
@@ -506,38 +551,39 @@ def _cleanup(child: _Child, markers: tuple[Path, Path]) -> str:
                 time.sleep(0.025)
     except OSError as exc:
         failure = str(exc)
-    # A killed process makes room for a new one under the process limit, a stopped one does not. So kill once a pass
-    # finds nothing new, or when half the time is over: a process that runs can also resume the stopped ones.
-    kill_from = (time.monotonic() + deadline) / 2
-    known: dict[int, int | None] = {}
-    stopped: set[tuple[int, int]] = set()
+    start = time.monotonic()
+    known: dict[int, int] = {}
+    seen: set[tuple[int, int]] = set()
     empty = 0
-    while time.monotonic() < deadline:
-        settled = True
-        try:
-            exited = child.reap()
-            if not exited:
-                try:
-                    child.signal(signal.SIGKILL)
-                except OSError as exc:
-                    failure = str(exc)
-            found, complete = _scan(markers, deadline, known)
-            settled = complete and stopped.issuperset(found)
-            if stopped.issuperset(found) or time.monotonic() >= kill_from:
-                for pid, version in found:
+    filled = False
+    with ExitStack() as stack:
+        while time.monotonic() < deadline:
+            settled = True
+            try:
+                exited = child.reap()
+                if not exited:
                     try:
-                        _signal_generation(pid, version, signal.SIGKILL)
+                        child.signal(signal.SIGKILL)
                     except OSError as exc:
                         failure = str(exc)
-            stopped.update(found)
-            empty = empty + 1 if exited and complete and not found else 0
-            if empty == 2:
-                return failure
-        except OSError as exc:
-            failure = str(exc)
-            empty = 0
-        if settled:
-            time.sleep(0.01)
+                found, complete = _scan(markers, deadline, known)
+                empty = empty + 1 if exited and complete and not found else 0
+                if empty == 2:
+                    return failure
+                fresh = not seen.issuperset(found)
+                seen.update(found)
+                settled = complete and not fresh
+                # A killed process makes room for a new one, and killing alone may never come to an end. Without room
+                # no process of the run can fork, whatever else it does.
+                if not filled and time.monotonic() - start > (0.1 if fresh else 1):
+                    filled = True
+                    with suppress(OSError):
+                        stack.enter_context(_full(full))
+            except OSError as exc:
+                failure = str(exc)
+                empty = 0
+            if settled:
+                time.sleep(0.01)
     return failure or "sandbox processes survived the cleanup deadline"
 
 
@@ -624,7 +670,7 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
             raise _Cancelled
         if short := _shortage(request.policy):
             raise ValueError(short)
-        processes = _process_limit(request.policy.rlimits.processes)
+        processes, full = _process_limits(request.policy.rlimits.processes)
         marker_dir = Path(tempfile.mkdtemp(prefix=".markers-", dir=request.record_directory))
         markers = marker_dir / "allow", marker_dir / "deny"
         for path in markers:
@@ -675,7 +721,7 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
                 try:
                     release_out.close()
                     if child is not None:
-                        cleanup_reason = _cleanup(child, markers)
+                        cleanup_reason = _cleanup(child, markers, full)
                     if released:
                         started = _did_exec(queue) or started
                 except Exception:

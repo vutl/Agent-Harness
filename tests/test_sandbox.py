@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -250,8 +251,7 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
     markers = tmp_path / "allow", tmp_path / "deny"
     version = 1
     sent = []
-    monkeypatch.setattr(quarantine, "_darwin_idversion", lambda pid: version)
-    monkeypatch.setattr(quarantine, "_darwin_exited", lambda pid: False)
+    monkeypatch.setattr(quarantine, "_darwin_idversion", lambda pid, ended=False: version)
     monkeypatch.setattr(seatbelt, "_own_pids", lambda: [123])
 
     def marker_pair(pid, paths):
@@ -280,22 +280,26 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
 
     monkeypatch.setattr(seatbelt, "_scan", scan)
     child = seatbelt._Child(SimpleNamespace(pid=123, returncode=0))
-    assert seatbelt._cleanup(child, markers) == "injected scan failure"
+    assert seatbelt._cleanup(child, markers, 1000) == "injected scan failure"
 
 
 def test_scan_proves_only_what_it_identified(tmp_path, monkeypatch):
-    """Generations and markers of made-up processes; a generation of None can no longer be read."""
-    versions, pairs, exited, sent, queried = {}, {}, set(), [], []
+    """Generations and markers of made-up processes. A generation of None cannot be read at all."""
+    versions, pairs, ended, sent, queried = {}, {}, set(), [], []
 
     def marker_pair(pid, markers):
         queried.append(pid)
         return pairs[pid].pop(0) if isinstance(pairs[pid], list) else pairs[pid]
 
+    def signal_generation(*args):
+        sent.append(args)
+        return args[0] not in ended
+
     monkeypatch.setattr(seatbelt, "_own_pids", lambda: list(versions))
     monkeypatch.setattr(seatbelt, "_marker_pair", marker_pair)
-    monkeypatch.setattr(seatbelt, "_signal_generation", lambda *args: sent.append(args))
-    monkeypatch.setattr(quarantine, "_darwin_idversion", lambda pid: versions[pid])
-    monkeypatch.setattr(quarantine, "_darwin_exited", lambda pid: pid in exited)
+    monkeypatch.setattr(seatbelt, "_signal_generation", signal_generation)
+    monkeypatch.setattr(quarantine, "_darwin_idversion",
+                        lambda pid, *, ended=False, gone=ended: None if pid in gone and not ended else versions[pid])
     known = {}
 
     def scan():
@@ -306,13 +310,14 @@ def test_scan_proves_only_what_it_identified(tmp_path, monkeypatch):
     versions.update({1: 10, 2: 20, 3: 30})
     pairs.update({1: (0, 0), 2: (1, 1), 3: [(0, 1), (1, 1)]})  # 3 confines itself between the two queries
     assert scan() == ([], True) and sent == []
+    ended.add(2)  # a program of the user that takes long to exit
     assert scan() == ([], True) and queried == []
     versions[1], pairs[1] = 11, (0, 1)  # another generation under the same PID
-    assert scan() == ([(1, 11)], True) and sent == [(1, 11, signal.SIGSTOP)]
-    assert scan() == ([(1, 11)], True) and sent  # it may have been resumed
-    versions[1] = None
-    assert scan() == ([], False) and scan() == ([], False)  # vanished, or not ready: it may have a child
-    exited.add(1)
+    assert scan() == ([(1, 11)], True) and sent == [(1, 11, signal.SIGKILL)]
+    versions[1] = None  # vanished, or not ready yet: it may have a child that is not in the list
+    assert scan() == ([], False) and scan() == ([], False)
+    versions[1] = 12
+    ended.add(1)
     assert scan() == ([], False) and scan() == ([], True)  # it had ended before the second list was made
     del versions[1]
     assert scan() == ([], True) and set(known) == {2, 3}
@@ -321,32 +326,50 @@ def test_scan_proves_only_what_it_identified(tmp_path, monkeypatch):
         scan()
 
 
-@pytest.mark.parametrize(("passes", "killed"), (
-    ([([], True), ([], False), ([], True), ([], True)], []),
-    ([([(5, 1)], True), ([(5, 1), (6, 1)], True), ([(5, 1), (6, 1)], True), ([], True), ([], True)], [(5, 1), (6, 1)]),
+@pytest.mark.parametrize(("passes", "fills"), (
+    ([([], True), ([], False), ([], True), ([], True)], 0),
+    ([([(5, 1)], True), ([(5, 1)], True), ([], True), ([], True)], 0),
+    ([([(5, 1)], True), "wait", ([(6, 1)], True), ([(7, 1)], True), ([], True), ([], True)], 1),
 ))
-def test_cleanup_kills_what_is_stopped_and_needs_two_complete_passes(tmp_path, monkeypatch, passes, killed):
-    passes, sent = iter(passes), []
-    monkeypatch.setattr(seatbelt, "_scan", lambda markers, deadline, known: next(passes))
-    monkeypatch.setattr(seatbelt, "_signal_generation", lambda pid, version, sig: sent.append((pid, version, sig)))
+def test_cleanup_needs_two_complete_passes_and_leaves_no_room_for_a_storm(tmp_path, monkeypatch, passes, fills):
+    passes, entered, left = iter(passes), [], []
+
+    def scan(markers, deadline, known):
+        if (result := next(passes)) == "wait":
+            time.sleep(0.12)
+            result = next(passes)
+        return result
+
+    @contextmanager
+    def full(processes):
+        entered.append(processes)
+        yield
+        left.append(processes)
+
+    monkeypatch.setattr(seatbelt, "_scan", scan)
+    monkeypatch.setattr(seatbelt, "_full", full)
     child = seatbelt._Child(SimpleNamespace(pid=123, returncode=0))
-    assert seatbelt._cleanup(child, (tmp_path / "allow", tmp_path / "deny")) == ""
-    assert next(passes, None) is None and sent == [(*process, signal.SIGKILL) for process in killed]
+    assert seatbelt._cleanup(child, (tmp_path / "allow", tmp_path / "deny"), 1000) == ""
+    assert next(passes, None) is None and entered == left == [1000] * fills
 
 
-def test_process_limit_leaves_room_for_the_user(monkeypatch):
+def test_process_limits_leave_room_for_the_user(monkeypatch):
+    soft = 2666
     monkeypatch.setattr(seatbelt.os, "getuid", lambda: 501)
     monkeypatch.setattr(seatbelt, "_own_pids", lambda: [1] * 400)
-    monkeypatch.setattr(seatbelt.resource, "getrlimit", lambda kind: (2666, 4000))
-    assert seatbelt._process_limit(512) == 912 and seatbelt._process_limit(1) == 401
-    monkeypatch.setattr(seatbelt.resource, "getrlimit", lambda kind: (700, 4000))
-    assert seatbelt._process_limit(512) == 700 - seatbelt._PROCESS_RESERVE
-    monkeypatch.setattr(seatbelt.resource, "getrlimit", lambda kind: (550, 4000))
+    monkeypatch.setattr(seatbelt.resource, "getrlimit", lambda kind: (soft, 4000))
+    assert seatbelt._process_limits(512) == (912, 1488) and seatbelt._process_limits(1) == (401, 466)
+    soft = 1333
+    limit, full = seatbelt._process_limits(512)
+    assert limit == 770 and full <= soft - seatbelt._PROCESS_RESERVE
+    # Even when all processes of the run are gone, the user is above the limit of the run.
+    assert full - (limit - 400) > limit
+    soft = 700
     with pytest.raises(ValueError, match="too many processes"):
-        seatbelt._process_limit(512)
+        seatbelt._process_limits(512)
     monkeypatch.setattr(seatbelt.os, "getuid", lambda: 0)
     with pytest.raises(ValueError, match="root"):
-        seatbelt._process_limit(512)
+        seatbelt._process_limits(512)
 
 
 def test_shortage_of_disk_and_memory(tmp_path, monkeypatch):
@@ -389,6 +412,29 @@ def test_only_a_passed_self_test_is_remembered(monkeypatch):
     assert not seatbelt.available() and seatbelt._SELF_TEST_FAILURE == "a full host"
     assert seatbelt.available() and seatbelt.available()
     assert next(results, "called again") is None
+
+
+def test_callers_that_wait_for_a_self_test_share_its_failure(monkeypatch):
+    waiting, calls = threading.Barrier(2), []
+
+    def self_test():
+        calls.append(1)
+        waiting.wait(10)
+        time.sleep(0.2)  # the second caller reaches the lock
+        return "a slow host"
+
+    monkeypatch.setattr(seatbelt.sys, "platform", "darwin")
+    monkeypatch.setattr(seatbelt.os, "access", lambda path, mode: True)
+    monkeypatch.setattr(seatbelt, "_sandbox_api", lambda: (lambda *args: 0, 0))
+    monkeypatch.setattr(seatbelt, "_audit_signal", lambda: None)
+    monkeypatch.setattr(seatbelt, "_SELF_TEST_FAILURE", None)
+    monkeypatch.setattr(seatbelt, "_self_test", self_test)
+    first = threading.Thread(target=seatbelt.available)
+    first.start()
+    waiting.wait(10)
+    assert not seatbelt.available()
+    first.join(10)
+    assert calls == [1]
 
 
 def test_quarantine_states_and_scopes(tmp_path, monkeypatch):

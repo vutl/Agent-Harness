@@ -1,6 +1,7 @@
 """Real Seatbelt probes. Every denial has a live or successful host control."""
 
 import ctypes
+import errno
 import fcntl
 import mmap
 import os
@@ -726,46 +727,50 @@ while not Path("survivor.pid").exists():
 
 
 _STORM = """\
-import os
-import signal
-import sys
-import time
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
 
-mode, end = sys.argv[1], time.time() + 25  # it ends by itself if cleanup fails
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-children = []
-while time.time() < end:
-    with open("beat", "w"):
-        pass
-    if mode == "resume":
-        for pid in (os.getppid(), *children[-8:]):
-            try:
-                os.kill(pid, signal.SIGCONT)
-            except OSError:
-                pass
-    try:
-        child = os.fork()
-    except BlockingIOError:
-        with open("full", "w"):
-            pass
-        continue
-    if mode == "chain" and child:
-        os._exit(0)
-    if mode == "sessions" and not child:
-        os.setsid()
-    if child:
-        children.append(child)
+static void touch(const char *name) {
+    int fd = open(name, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    write(fd, "x", 1);
+    close(fd);
+}
+
+int main(int argc, char **argv) {
+    const char *mode = argv[1];
+    time_t end = time(0) + 25;  /* it ends by itself if cleanup fails */
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+    for (unsigned turn = 0, full = 0; time(0) < end; turn++) {
+        if (turn % 64 == 0) touch("beat");
+        if (!strcmp(mode, "resume")) kill(0, SIGCONT);
+        pid_t child = fork();
+        if (child < 0 && !full++) touch("full");
+        if (child > 0 && !strcmp(mode, "chain")) _exit(0);
+        if (child == 0 && !strcmp(mode, "sessions")) setsid();
+        if (child == 0 && !strcmp(mode, "groups")) setpgid(0, 0);
+    }
+    return 0;
+}
 """
 
 
-@pytest.mark.parametrize(("mode", "processes"), (("tree", 100), ("sessions", 512), ("resume", 100), ("chain", 100)))
+@pytest.mark.parametrize(("mode", "processes"), (
+    ("tree", 100), ("sessions", 512), ("groups", 100), ("resume", 100), ("resume", 512), ("chain", 100),
+))
 def test_fork_storm_is_limited_and_nothing_is_left(world, mode, processes):
-    """`resume` undoes the first step of the cleanup; in `chain` every process forks once and ends."""
+    """`resume` keeps waking all others up; in `chain` every process forks once and ends."""
     assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    source, storm, beat = world.outside / "storm.c", world.tree / "storm", world.tree / "beat"
+    source.write_text(_STORM)
+    host("/usr/bin/cc", "-O1", "-o", storm, source)
     present = len(seatbelt._own_pids())
     cancelled, results = threading.Event(), []
-    request = world.python(_STORM, mode, timeout=20, rlimits=sandbox.RLimits(processes=processes))
+    request = world.request((storm, mode), timeout=20, rlimits=sandbox.RLimits(processes=processes))
     runner = threading.Thread(target=lambda: results.append(sandbox.run(request, cancel=cancelled)), daemon=True)
     runner.start()
     try:
@@ -775,16 +780,35 @@ def test_fork_storm_is_limited_and_nothing_is_left(world, mode, processes):
             assert eventually((world.tree / "full").exists, seconds=15), (results, len(seatbelt._own_pids()))
             assert len(seatbelt._own_pids()) <= present + processes + 20  # other programs come and go
             host("/usr/bin/true")  # the user can still start programs
+            last = beat.stat().st_mtime_ns
+            assert eventually(lambda: beat.stat().st_mtime_ns != last)
     finally:
         cancelled.set()
         runner.join(timeout=30)
     result, = results
     assert result.status == ("completed" if mode == "chain" else "cancelled") and not result.quarantined, result
-    beat = world.tree / "beat"  # every process of the storm keeps touching it
     last = beat.stat().st_mtime_ns
     time.sleep(0.5)
     assert beat.stat().st_mtime_ns == last
     assert quarantine.check(world.records, world.tree) == []
+    assert eventually(lambda: len(seatbelt._own_pids()) <= present + 20), len(seatbelt._own_pids())
+
+
+def test_run_cannot_have_its_processes_traced(world):
+    """A stopped process whose tracer does not answer ignores SIGKILL: cleanup could never end it."""
+    source = """\
+import ctypes
+import os
+import sys
+lib = ctypes.CDLL(None, use_errno=True)
+child = os.fork()
+if child == 0:
+    result = lib.ptrace(0, 0, None, 0)  # PT_TRACE_ME
+    os._exit(0 if result == 0 else ctypes.get_errno())
+print(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+"""
+    assert host(_PYTHON, "-I", "-S", "-c", source).stdout == b"0\n"
+    assert world.probe(source) == b"%d\n" % errno.EPERM
 
 
 def test_run_ends_before_the_disk_is_full(world):

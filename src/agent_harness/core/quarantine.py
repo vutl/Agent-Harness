@@ -35,15 +35,6 @@ class _ProcBSDInfo(ctypes.Structure):
     )
 
 
-class _ProcShortBSDInfo(ctypes.Structure):
-    _fields_ = (
-        ("process", ctypes.c_uint32 * 3), ("status", ctypes.c_uint32),
-        ("comm", ctypes.c_char * 16), ("flags", ctypes.c_uint32),
-        ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32), ("ruid", ctypes.c_uint32),
-        ("credentials", ctypes.c_uint32 * 4),
-    )
-
-
 class _ProcUniqueIdentifierInfo(ctypes.Structure):
     _fields_ = (
         ("uuid", ctypes.c_ubyte * 16), ("uniqueid", ctypes.c_uint64), ("parent_uniqueid", ctypes.c_uint64),
@@ -72,15 +63,10 @@ def _darwin_info(pid: int, flavor: int, info, arg: int = 0) -> bool:
     raise OSError(f"cannot read process identity for PID {pid}")
 
 
-def _darwin_exited(pid: int) -> bool:
-    """A process that ended and was not reaped yet. Nothing else about it can be read."""
-    info = _ProcShortBSDInfo()
-    return _darwin_info(pid, 13, info, 1) and info.status == 5  # PROC_PIDT_SHORTBSDINFO with zombies, SZOMB
-
-
-def _darwin_idversion(pid: int) -> int | None:
+def _darwin_idversion(pid: int, *, ended: bool = False) -> int | None:
+    """The generation of a process. With `ended`, also of one that is exiting or was not reaped yet."""
     info = _ProcUniqueIdentifierInfo()
-    return info.idversion if _darwin_info(pid, 17, info) else None  # PROC_PIDUNIQIDENTIFIERINFO
+    return info.idversion if _darwin_info(pid, 17, info, int(ended)) else None  # PROC_PIDUNIQIDENTIFIERINFO
 
 
 def _start(info: _ProcBSDInfo) -> str:

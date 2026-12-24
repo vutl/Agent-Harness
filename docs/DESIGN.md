@@ -403,12 +403,13 @@ requested argv with the exact environment. A Darwin exec event confirms startup.
 sysctls, including the process list.
 
 A run may add 512 processes to those the user has when it starts, unless the policy says otherwise. macOS compares
-`RLIMIT_NPROC` with all processes of the user, so the limit is computed for each run and keeps 128 back for the user.
-A run is refused when too few are left, and as root, where the limit has no effect. A policy can also reserve disk
-space: a run does not start, and ends as blocked, when a volume it writes to has less free space than that. The same
-happens when macOS reports critical memory pressure. The files a stopped run wrote to the worktree stay there. Not
-limited are threads, open files over all processes together, and memory below the critical level: there a run can slow
-the machine down until its time is over. A run that uses up its processes can make a fork in another run fail.
+`RLIMIT_NPROC` with all processes of the user, so the limit is computed for each run. It keeps 128 back for the user
+and as many again as the run may use, which cleanup needs. A run gets fewer processes when many are in use, is refused
+when fewer than 64 are left for it, and as root, where the limit has no effect. A policy can also reserve disk space:
+a run does not start, and ends as blocked, when a volume it writes to has less free space than that. The same happens
+when macOS reports critical memory pressure. The files a stopped run wrote to the worktree stay there. Not limited are
+threads, open files over all processes together, and memory below the critical level: there a run can slow the machine
+down until its time is over. A run that uses up its processes can make a fork in another run fail.
 
 Hidden roots grant nothing. Inside one, a read that no other rule grants fails with ENOENT instead of EPERM, so a tool
 that searches parent directories for configuration carries on. Writes still fail with EPERM and deny roots override
@@ -417,14 +418,19 @@ a permissive profile, and the host check would pass without a sandbox.
 
 Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It reads each process's
 generation before checking the markers and signals through a libproc audit token bound to that generation. An exec or
-PID reuse can invalidate the token and prompt a rescan. Each process of the run is stopped as soon as it is identified
-and killed when a scan finds no new one, because a killed process would make room for another under the process limit.
-Cleanup requires two empty scans within a deadline. A scan in which a process ended before it was identified does not
-count as empty: its child may be missing in the list, as in a chain of processes that each fork once and exit. Without
-two such scans the run is quarantined. A lost exit status blocks the result. Capture must reach EOF within two seconds
-after cleanup, or the result is blocked, marked truncated and quarantined. The private Seatbelt APIs and profile
-operations need real macOS probes. A concurrent host writer can race the hard-link scan, and SIGKILL of the harness
-can leave descendants. The self-test runs again until it has passed once.
+PID reuse can invalidate the token and prompt a rescan. A scan kills each process of the run as soon as it is
+identified. A killed process makes room for a new one under the process limit, so killing alone may never end a run
+that forks in a loop. When new ones keep appearing, a helper of the harness fills the room with processes that have
+ended and that it does not reap. They cost almost nothing but count for the limit, so that no process of the run can
+fork any more. Stopping processes with SIGSTOP instead does not work: one that signals its own group wakes itself up
+again. Tracing must stay denied, because a stopped process whose tracer does not answer ignores SIGKILL. Cleanup
+requires two empty scans within a deadline. A scan in which a process ended before it was identified does not count as
+empty: its child may be missing in the list, as in a chain of processes that each fork once and exit. Without two such
+scans within ten seconds the run is quarantined. Processes that are left then have no limits any more, neither of time
+nor of disk space, until a person stops them. A lost exit status blocks the result. Capture must reach EOF within two
+seconds after cleanup, or the result is blocked, marked truncated and quarantined. The private Seatbelt APIs and
+profile operations need real macOS probes. A concurrent host writer can race the hard-link scan, and SIGKILL of the
+harness can leave descendants. The self-test runs again until it has passed once.
 
 A run can change everything in its write roots but cannot move, replace or remove the roots themselves.
 
