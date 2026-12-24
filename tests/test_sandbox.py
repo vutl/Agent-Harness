@@ -251,7 +251,8 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
     markers = tmp_path / "allow", tmp_path / "deny"
     version = 1
     sent = []
-    monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, ended=False: (77, 5, version))
+    monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, ended=False: quarantine.Identity(77, 5, version, 4))
+    monkeypatch.setattr(quarantine, "_darwin_exited", lambda pid: False)
     monkeypatch.setattr(seatbelt, "_own_pids", lambda: [123])
 
     def marker_pair(pid, paths):
@@ -268,7 +269,7 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
 
     monkeypatch.setattr(seatbelt, "_marker_pair", marker_pair)
     monkeypatch.setattr(seatbelt, "_audit_signal", lambda: audit_signal)
-    hunt = seatbelt._Hunt(markers, 0)
+    hunt = seatbelt._Hunt(markers, None)
     assert not hunt.scan(time.monotonic() + 60)
     assert sent == [] and hunt.ours == hunt.others == set()
     scans = iter((None, True, True))
@@ -285,18 +286,24 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
 
 
 class Processes:
-    """Made-up processes: PID to (number, number of the parent, generation), or None if nothing can be read."""
+    """Made-up processes by PID: number, number of the parent, generation, and generation of the creator."""
 
-    def __init__(self, monkeypatch, tmp_path, first):
-        self.table, self.pairs, self.ended, self.killed, self.asked = {}, {}, set(), [], []
-        self.hunt = seatbelt._Hunt((tmp_path / "allow", tmp_path / "deny"), first)
+    launched = quarantine.Identity(100, 10, 1000, 20)
+
+    def __init__(self, monkeypatch, tmp_path, launched=launched):
+        self.table, self.pairs, self.killed, self.asked = {}, {}, [], []
+        self.exiting, self.zombies = set(), set()
+        self.hunt = seatbelt._Hunt((tmp_path / "allow", tmp_path / "deny"), launched)
         monkeypatch.setattr(seatbelt, "_own_pids", lambda: sorted(self.table, reverse=True))
         monkeypatch.setattr(seatbelt, "_marker_pair", self.marker_pair)
         monkeypatch.setattr(seatbelt, "_signal_generation", self.signal)
         monkeypatch.setattr(quarantine, "_darwin_identity", self.identity)
+        monkeypatch.setattr(quarantine, "_darwin_exited", self.zombies.__contains__)
 
     def identity(self, pid, *, ended=False):
-        return None if pid in self.ended and not ended else self.table[pid]
+        if self.table[pid] is None or not ended and pid in self.exiting | self.zombies:
+            return None
+        return quarantine.Identity(*self.table[pid])
 
     def marker_pair(self, pid, markers):
         self.asked.append(pid)
@@ -304,7 +311,7 @@ class Processes:
 
     def signal(self, pid, generation, sig):
         assert sig == signal.SIGKILL
-        if pid in self.ended or self.table[pid][2] != generation:
+        if pid in self.exiting | self.zombies or self.table[pid][2] != generation:
             return False
         self.killed.append(pid)
         return True
@@ -315,47 +322,86 @@ class Processes:
         return self.hunt.scan(time.monotonic() + 60), sorted(self.killed), self.asked
 
 
+NOTHING_FOUND, NOTHING_LEFT = (False, [], []), (True, [], [])
+
+
 def test_scan_goes_by_ancestry(tmp_path, monkeypatch):
-    processes = Processes(monkeypatch, tmp_path, first=100)
+    processes = Processes(monkeypatch, tmp_path)
     processes.table.update({
-        1: (10, 1, 1), 2: (101, 10, 2), 3: (102, 101, 3),  # a program of the user, and what it started since
-        4: (103, 100, 4), 5: (104, 103, 5), 6: (105, 104, 6),  # child, grandchild and the next one of the run
+        1: (1, 0, 1, 0), 2: (10, 1, 20, 1),  # launchd and a program of the user
+        3: (101, 10, 1001, 20), 4: (102, 101, 1002, 1001),  # what it started since, and a child of that
+        5: (103, 100, 1003, 1000), 6: (104, 103, 1004, 1003), 7: (105, 104, 1005, 1004),  # three levels of the run
     })
-    assert processes.scan() == (False, [4, 5, 6], [])
-    for pid in (4, 5, 6):
+    assert processes.scan() == (False, [5, 6, 7], [])
+    for pid in (5, 6, 7):
         del processes.table[pid]
-    processes.table[7] = (106, 105, 7)  # born of a killed one
-    assert processes.scan() == (False, [7], [])
-    processes.table.update({3: (107, 106, 8), 7: (106, 105, 7)})  # 7 is not gone yet, 3 has its PID from a program
-    processes.ended.add(7)
-    assert processes.scan() == processes.scan() == (False, [], [])  # leave out known PIDs, so they prove nothing
-    assert processes.scan() == (False, [3], [])
-    del processes.table[3], processes.table[7]
-    processes.ended.update((1, 2))  # programs of the user that take long to exit
-    assert processes.scan() == (False, [], []) and processes.scan() == processes.scan() == (True, [], [])
+    processes.table[8] = (106, 105, 1006, 1005)  # born of a killed one
+    assert processes.scan() == (False, [8], [])
+    del processes.table[8]
+    processes.table[4] = (107, 106, 1007, 1006)  # one of the run gets the PID of a program that was seen before
+    assert processes.scan() == NOTHING_FOUND  # it leaves out known PIDs, so it proves nothing
+    assert processes.scan() == (False, [4], [])
+    del processes.table[4]
+    assert processes.scan() == NOTHING_FOUND and processes.scan() == processes.scan() == NOTHING_LEFT
 
 
-def test_scan_asks_for_the_markers_when_a_parent_is_unknown(tmp_path, monkeypatch):
-    processes = Processes(monkeypatch, tmp_path, first=100)
-    processes.table.update({1: (110, 108, 1), 2: (111, 109, 2), 3: (112, 111, 3), 4: (113, 107, 4), 5: (114, 113, 5)})
+def test_scan_does_not_trust_the_parent_of_an_orphan(tmp_path, monkeypatch):
+    """After an exec, an orphan has launchd as its parent. The generation of its creator still tells the truth."""
+    processes = Processes(monkeypatch, tmp_path)
+    processes.table.update({1: (1, 0, 1, 0), 2: (10, 1, 20, 1), 3: (101, 10, 1001, 20)})
+    assert processes.scan() == NOTHING_LEFT
+    processes.table.update({
+        3: (101, 10, 1010, 20), 4: (102, 1, 1011, 1010), 5: (103, 1, 1012, 20),  # started by 3 after an exec, and by 2
+        6: (104, 1, 1013, 1005), 7: (105, 104, 1014, 1013),  # of the run: its creator was never seen
+        8: (106, 1, 1015, 1006),  # of the user, but nothing except the markers can tell
+    })
+    processes.pairs.update({6: (0, 1), 8: (0, 0)})
+    assert processes.scan() == (False, [6, 7], [6, 6, 8])
+    del processes.table[6], processes.table[7]
+    assert processes.scan() == NOTHING_FOUND and processes.scan() == NOTHING_LEFT
+
+
+def test_scan_does_not_wait_for_programs_of_the_user_that_exit_slowly(tmp_path, monkeypatch):
+    processes = Processes(monkeypatch, tmp_path)
+    processes.table.update({2: (10, 1, 20, 1), 3: (101, 10, 1001, 20), 4: (102, 101, 1002, 1001)})
+    processes.exiting.update((3, 4))
+    assert processes.scan() == processes.scan() == NOTHING_LEFT  # 4 is listed before its parent, but decided after it
+
+
+@pytest.mark.parametrize("identity", ((103, 100, 1003, 1000), (104, 1, 1004, 1002)), ids=("child", "orphan"))
+def test_scan_waits_until_a_process_of_the_run_has_ended_for_good(tmp_path, monkeypatch, identity):
+    """While it is exiting, its threads can still finish system calls."""
+    processes = Processes(monkeypatch, tmp_path)
+    processes.table.update({2: (10, 1, 20, 1), 5: identity})
+    processes.exiting.add(5)
+    assert [processes.scan() for _ in range(5)] == [NOTHING_FOUND] * 5
+    processes.zombies.add(5)
+    assert [processes.scan() for _ in range(3)] == [NOTHING_FOUND, NOTHING_FOUND, NOTHING_LEFT]
+
+
+def test_scan_asks_for_the_markers_when_nothing_else_is_known(tmp_path, monkeypatch):
+    processes = Processes(monkeypatch, tmp_path, launched=None)
+    processes.table.update({1: (110, 8, 1, 90), 2: (111, 9, 2, 90), 3: (112, 111, 3, 2), 4: (113, 7, 4, 90),
+                            5: (114, 113, 5, 4)})
     # 1 confines itself between the two queries; 4 belongs to the run and 5 is its child
-    processes.pairs.update({1: [(0, 1), (1, 1)], 2: (0, 0), 4: (0, 1)})
-    assert processes.scan() == (False, [4, 5], [1, 1, 2, 4, 4])
+    processes.pairs.update({1: [(0, 1), (1, 1)], 2: (0, 0), 3: (0, 0), 4: (0, 1)})
+    assert processes.scan() == (False, [4, 5], [1, 1, 2, 3, 4, 4])
     del processes.table[4], processes.table[5]
-    assert processes.scan() == (False, [], []) and processes.scan() == (True, [], [])
+    assert processes.scan() == NOTHING_FOUND and processes.scan() == NOTHING_LEFT
     processes.table[6] = None  # vanished, or not ready yet: it may have a child that is not in the list
-    assert processes.scan() == processes.scan() == (False, [], [])
-    processes.table[6] = (115, 106, 6)
-    processes.ended.add(6)
-    assert [processes.scan()[0] for _ in range(3)] == [False, False, True]  # it had ended before the third list
-    processes.table[7], processes.pairs[7] = (116, 106, 7), (1, 0)
+    assert processes.scan() == processes.scan() == NOTHING_FOUND
+    processes.table[6], processes.pairs[6] = (116, 6, 7, 90), (1, 0)
     with pytest.raises(OSError, match="marker"):
         processes.scan()
 
 
-@pytest.mark.parametrize(("passes", "fills"), (((True, False, True, True), 0), ((False, "wait", False, True, True), 1)))
-def test_cleanup_needs_two_empty_passes_and_leaves_no_room_for_a_storm(tmp_path, monkeypatch, passes, fills):
-    passes, entered, left = iter(passes), [], []
+@pytest.mark.parametrize(("passes", "fillers"), (
+    ((True, False, True, True), ()),
+    ((False, "wait", False, True, True), ("runs",)),
+    ((False, "wait", False, "wait", False, "wait", False, "wait", True, True), ("fails", "ends", "runs")),
+))
+def test_cleanup_needs_two_empty_passes_and_leaves_no_room_for_a_storm(tmp_path, monkeypatch, passes, fillers):
+    passes, outcomes, entered, left = iter(passes), iter(fillers), [], []
 
     def scan(hunt, deadline):
         if (result := next(passes)) == "wait":
@@ -365,15 +411,19 @@ def test_cleanup_needs_two_empty_passes_and_leaves_no_room_for_a_storm(tmp_path,
 
     @contextmanager
     def full(processes):
-        entered.append(processes)
-        yield
-        left.append(processes)
+        assert processes == 1000
+        if (outcome := next(outcomes)) == "fails":
+            raise BlockingIOError
+        entered.append(outcome)
+        yield SimpleNamespace(poll=lambda: None if outcome == "runs" else 1)
+        left.append(outcome)
 
     monkeypatch.setattr(seatbelt._Hunt, "scan", scan)
     monkeypatch.setattr(seatbelt, "_full", full)
     child = seatbelt._Child(SimpleNamespace(pid=123, returncode=0))
     assert seatbelt._cleanup(child, (tmp_path / "allow", tmp_path / "deny"), 1000) == ""
-    assert next(passes, None) is None and entered == left == [1000] * fills
+    assert next(passes, None) is next(outcomes, None) is None
+    assert entered == left[::-1] == [outcome for outcome in fillers if outcome != "fails"]
 
 
 def test_process_limits_leave_room_for_the_user(monkeypatch):

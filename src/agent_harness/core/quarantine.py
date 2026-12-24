@@ -15,7 +15,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from .sandbox import EXECUTION_ID, Cancellation, follow, overlaps, path_text
 
@@ -35,10 +35,19 @@ class _ProcBSDInfo(ctypes.Structure):
     )
 
 
+class _ProcShortBSDInfo(ctypes.Structure):
+    _fields_ = (
+        ("process", ctypes.c_uint32 * 3), ("status", ctypes.c_uint32),
+        ("comm", ctypes.c_char * 16), ("flags", ctypes.c_uint32),
+        ("uid", ctypes.c_uint32), ("gid", ctypes.c_uint32), ("ruid", ctypes.c_uint32),
+        ("credentials", ctypes.c_uint32 * 4),
+    )
+
+
 class _ProcUniqueIdentifierInfo(ctypes.Structure):
     _fields_ = (
         ("uuid", ctypes.c_ubyte * 16), ("uniqueid", ctypes.c_uint64), ("parent_uniqueid", ctypes.c_uint64),
-        ("idversion", ctypes.c_int32), ("original_parent_idversion", ctypes.c_uint32),
+        ("idversion", ctypes.c_uint32), ("original_parent_idversion", ctypes.c_uint32),
         ("reserved", ctypes.c_uint64 * 2),
     )
 
@@ -63,18 +72,34 @@ def _darwin_info(pid: int, flavor: int, info, arg: int = 0) -> bool:
     raise OSError(f"cannot read process identity for PID {pid}")
 
 
-def _darwin_identity(pid: int, *, ended: bool = False) -> tuple[int, int, int] | None:
-    """The unique number of a process, that of the parent which created it, and its generation, which an exec
-    changes. With `ended`, also of a process that is exiting or was not reaped yet."""
+class Identity(NamedTuple):
+    """The kernel counts numbers and generations up and uses none twice. A process keeps its number. An exec gives it
+    a new generation, and the number of its parent at that time, which for an orphan is launchd. The generation that
+    its creator had when it created the process never changes."""
+
+    number: int
+    parent: int
+    generation: int
+    creator: int
+
+
+def _darwin_identity(pid: int, *, ended: bool = False) -> Identity | None:
+    """With `ended`, also of a process that is exiting or was not reaped yet."""
     info = _ProcUniqueIdentifierInfo()
     if not _darwin_info(pid, 17, info, int(ended)):  # PROC_PIDUNIQIDENTIFIERINFO
         return None
-    return info.uniqueid, info.parent_uniqueid, info.idversion
+    return Identity(info.uniqueid, info.parent_uniqueid, info.idversion, info.original_parent_idversion)
 
 
 def _darwin_idversion(pid: int) -> int | None:
     identity = _darwin_identity(pid)
-    return None if identity is None else identity[2]
+    return None if identity is None else identity.generation
+
+
+def _darwin_exited(pid: int) -> bool:
+    """It has ended for good. Before that, an exiting process can still finish the system calls of its threads."""
+    info = _ProcShortBSDInfo()
+    return _darwin_info(pid, 13, info, 1) and info.status == 5  # PROC_PIDT_SHORTBSDINFO with zombies, SZOMB
 
 
 def _start(info: _ProcBSDInfo) -> str:

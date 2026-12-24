@@ -615,7 +615,7 @@ def test_detached_children_are_reaped_without_signalling_unrelated_process(world
             unrelated.terminate()
 
 
-@pytest.mark.parametrize("fault", ["permissive", "allow-default", "broken", "no-ack", "unreadable-root"])
+@pytest.mark.parametrize("fault", ["permissive", "allow-default", "broken", "no-ack", "unreadable-root", "unidentified"])
 def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
     sentinel = world.tree / "sentinel"
     request = world.python("import sys; from pathlib import Path; Path(sys.argv[1]).touch()", sentinel)
@@ -635,6 +635,12 @@ def test_startup_failures_do_not_release_command(world, monkeypatch, fault):
         render = seatbelt.render_profile
         monkeypatch.setattr(seatbelt, "render_profile", lambda *args: render(*args).replace(
             '(allow file-read* (literal "/"))', '(deny file-read* (literal "/"))',
+        ))
+    elif fault == "unidentified":
+        launch, identity, launched = seatbelt._launch, quarantine._darwin_identity, []
+        monkeypatch.setattr(seatbelt, "_launch", lambda *args: launched.append(launch(*args)) or launched[0])
+        monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, **options: (
+            None if launched and pid == launched[0].pid else identity(pid, **options)
         ))
     else:
         monkeypatch.setattr(seatbelt, "_TRAMPOLINE", "printf A; exec /bin/sleep 15")
@@ -816,28 +822,103 @@ def test_fork_storm_is_limited_and_nothing_is_left(world, monkeypatch, capsys, m
 
 
 def test_kernel_numbers_identify_descendants():
-    """What cleanup relies on: numbers ascend, survive an exec, and name the creator also after it has ended."""
+    """What cleanup relies on: numbers and generations ascend. An exec changes the generation, and the parent of an
+    orphan, but neither the number of a process nor the generation of its creator."""
     source = """\
 import os
-import sys
 import time
 if os.fork() == 0:
     os.setsid()
     print(os.getpid(), flush=True)
-    os.read(0, 1)
+    while os.getppid() != 1:
+        time.sleep(0.001)
     os.execv("/bin/sleep", ["sleep", "5"])
 os.read(0, 1)
 """
-    identity = quarantine._darwin_identity
+    identity, own = quarantine._darwin_identity, quarantine._darwin_identity(os.getpid())
     with subprocess.Popen([_PYTHON, "-I", "-S", "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as middle:
         pid = int(middle.stdout.readline())
         first, second = identity(middle.pid), identity(pid)
-        assert first[1] == identity(os.getpid())[0] < first[0] == second[1] < second[0]
-        middle.stdin.write(b"xx")
+        assert own.number == first.parent < first.number == second.parent < second.number
+        assert own.generation == first.creator < first.generation == second.creator < second.generation
+        assert not quarantine._darwin_exited(middle.pid)
+        middle.stdin.write(b"x")
         middle.stdin.flush()
-        assert eventually(lambda: middle.poll() is not None and identity(pid)[2] != second[2])
-        assert identity(middle.pid, ended=True) is None and identity(pid)[:2] == second[:2]
+        assert eventually(lambda: quarantine._darwin_exited(middle.pid))
+        assert identity(middle.pid) is None and identity(middle.pid, ended=True).number == first.number
+        assert eventually(lambda: identity(pid).generation != second.generation)
+        third = identity(pid)
+        assert (third.number, third.parent, third.creator) == (second.number, 1, second.creator)
+        assert third.generation > second.generation
+        middle.wait()
+        assert identity(middle.pid, ended=True) is None and identity(pid) == third
         os.kill(pid, signal.SIGKILL)
+
+
+def test_orphan_that_starts_another_program_is_killed(world, monkeypatch):
+    """It gets launchd as its parent while the command still runs, and nothing else shows that it was left behind."""
+    killed, send = [], seatbelt._signal_generation
+
+    def noted_signal(pid, *args):
+        delivered = send(pid, *args)
+        killed.extend([pid] * delivered)
+        return delivered
+
+    monkeypatch.setattr(seatbelt, "_signal_generation", noted_signal)
+    pid = int(world.probe("""\
+import os
+import time
+running, report = os.pipe()
+if os.fork() == 0:
+    if os.fork() == 0:
+        os.setsid()
+        while os.getppid() != 1:
+            time.sleep(0.001)
+        print(os.getpid(), flush=True)
+        null = os.open("/dev/null", os.O_RDWR)
+        for descriptor in range(3):
+            os.dup2(null, descriptor)
+        os.execv("/bin/sleep", ["sleep", "20"])
+    os._exit(0)
+os.close(report)
+os.read(running, 1)  # returns when the exec closes the other end
+"""))
+    assert pid in killed and not _alive(pid)
+    assert quarantine.check(world.records, world.tree) == []
+
+
+def test_run_waits_for_the_system_calls_of_killed_processes(world, monkeypatch):
+    cleanup, clone, seen = seatbelt._cleanup, world.tree / "clone", []
+
+    def noted_cleanup(*args):
+        failure = cleanup(*args)
+        seen.append(clone.exists())
+        return failure
+
+    assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
+    monkeypatch.setattr(seatbelt, "_cleanup", noted_cleanup)
+    world.probe("""\
+import ctypes
+import os
+import threading
+import time
+os.mkdir("many")
+for number in range(20_000):  # a copy takes much longer than it takes to kill the process
+    os.close(os.open(f"many/{number}", os.O_CREAT | os.O_WRONLY))
+system = ctypes.CDLL(None)
+running, report = os.pipe()
+if os.fork() == 0:
+    null = os.open("/dev/null", os.O_RDWR)
+    for descriptor in range(3):
+        os.dup2(null, descriptor)
+    threading.Thread(target=lambda: (os.write(report, b"x"), system.clonefile(b"many", b"clone", 0))).start()
+    time.sleep(20)
+    os._exit(0)
+os.read(running, 1)
+time.sleep(0.01)
+""", timeout=60)
+    time.sleep(1)
+    assert seen == [clone.exists()]
 
 
 def test_run_cannot_have_its_processes_traced(world):

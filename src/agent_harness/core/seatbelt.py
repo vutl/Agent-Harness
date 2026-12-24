@@ -459,39 +459,56 @@ def _shortage(policy: ExecPolicy) -> str:
 class _Hunt:
     """Finds and kills the processes of one run.
 
-    The kernel numbers processes in ascending order, uses no number twice and remembers the number of the parent that
-    created a process, even after it has ended. A descendant of the launched process belongs to the run. A process
-    that is older than the launched one, or whose parent is, does not. The markers decide only when the parent is
-    unknown because it ended before it was seen: asking for them is slow, above all while a run forks in a loop.
+    A process belongs to the run if its parent does. It does not if it is older than the launched process, or if the
+    generation of its creator shows that a process outside the run created it. When neither is known, because its
+    creator has ended, the markers decide. Asking for them is slow, above all while a run forks in a loop.
     """
 
-    def __init__(self, markers: tuple[Path, Path], first: int):
+    def __init__(self, markers: tuple[Path, Path], launched: quarantine.Identity | None):
         self.markers = markers
-        self.first = first  # number of the launched process, or 0: then the markers decide about every process
-        self.ours = {first} if first else set()
+        self.launched = launched  # as it was before the command was released; if unknown, only the markers decide
+        self.ours = {launched.number} if launched else set()
         self.others: set[int] = set()
+        self.creators: set[int] = set()  # generations of others
         self.ended: set[int] = set()
         self.passed: set[int] = set()  # PIDs, which can be used again
         self.busy = False
 
-    def _kill(self, pid: int, generation: int) -> bool:
+    def _kill(self, pid: int, process: quarantine.Identity) -> bool:
         with suppress(OSError):  # every scan finds it again until the deadline
-            return _signal_generation(pid, generation, signal.SIGKILL)
+            return _signal_generation(pid, process.generation, signal.SIGKILL)
         return False
 
-    def _outside(self, pid: int, number: int, generation: int) -> bool:
+    def _claim(self, process: quarantine.Identity) -> bool:
+        if process.number in self.ours or process.parent in self.ours:
+            self.ours.add(process.number)
+            return True
+        return False
+
+    def _foreign(self, process: quarantine.Identity) -> bool:
+        if process.number in self.others or self.launched and (
+            process.number < self.launched.number or process.creator < self.launched.generation
+            or process.creator in self.creators
+        ):
+            self.others.add(process.number)
+            self.creators.add(process.generation)
+            return True
+        return False
+
+    def _outside(self, pid: int, process: quarantine.Identity) -> bool:
+        """Kill it unless the markers show that it does not belong to the run."""
         pair = _marker_pair(pid, self.markers)
         if pair == (0, 1):
             pair = _marker_pair(pid, self.markers)  # one that confines itself in between looks like this once
         if pair == (0, 1):
-            if self._kill(pid, generation):  # so it was this process that the markers were checked for
-                self.ours.add(number)
+            if self._kill(pid, process):  # so it was this process that the markers were checked for
+                self.ours.add(process.number)
             return False
-        if quarantine._darwin_idversion(pid) != generation:
+        if quarantine._darwin_idversion(pid) != process.generation:
             return False
         if pair not in {(0, 0), (1, 1)}:
             raise OSError("unexpected Seatbelt marker result")
-        self.others.add(number)
+        self.others.add(process.number)
         return True
 
     def scan(self, deadline: float) -> bool:
@@ -501,55 +518,43 @@ class _Hunt:
         Every question to the kernel can take long while a run forks in a loop. A scan that cannot be the last one,
         because it or the one before found something, therefore leaves out the PIDs of processes it knows."""
         quick, busy = self.busy, False
-        unknown = []
+        undecided = []
         for pid in _own_pids():
             if time.monotonic() >= deadline:
                 raise OSError("process enumeration exceeded cleanup deadline")
             if (quick or busy) and pid in self.passed:
                 continue
-            identity = quarantine._darwin_identity(pid, ended=True)
-            if identity is None:
+            process = quarantine._darwin_identity(pid, ended=True)
+            if process is None:
                 busy = True
-                continue
-            number, parent, generation = identity
-            if number in self.ours or parent in self.ours:
-                self.ours.add(number)
-                if number not in self.ended:
-                    busy = True
-                    if self._kill(pid, generation):
-                        continue
-            elif number < self.first or parent < self.first or parent in self.others:
-                self.others.add(number)
-            if number not in self.others and number not in self.ended:
-                if quarantine._darwin_idversion(pid) is not None:
-                    unknown.append((number, parent, generation, pid))
-                    continue
-                self.ended.add(number)  # its children are in the next list
+            elif process.number in self.ended or not self._claim(process) and self._foreign(process):
+                self.passed.add(pid)
+            elif process.number in self.ours and self._kill(pid, process):
                 busy = True
-            self.passed.add(pid)
-        for number, parent, generation, pid in sorted(unknown):  # parents before their children
+            else:
+                undecided.append((process, pid))
+        for process, pid in sorted(undecided):  # parents before their children
             if time.monotonic() >= deadline:
                 raise OSError("process enumeration exceeded cleanup deadline")
-            if number in self.ours or parent in self.ours:
-                self.ours.add(number)
-                self._kill(pid, generation)
-                busy = True
-            elif parent in self.others:
-                self.others.add(number)
-            elif not self._outside(pid, number, generation):
-                busy = True
+            if self._claim(process):
+                self._kill(pid, process)
+            elif self._foreign(process) or quarantine._darwin_idversion(pid) and self._outside(pid, process):
+                continue
+            busy = True
+            if quarantine._darwin_exited(pid):
+                self.ended.add(process.number)  # its children are in the next list
         self.busy = busy
         return not (quick or busy)
 
 
 @contextmanager
-def _full(processes: int) -> Iterator[None]:
+def _full(processes: int) -> Iterator[subprocess.Popen]:
     """Keep the user at this number of processes, with some that have ended and are not reaped."""
     filler = subprocess.Popen([str(_PYTHON), "-I", "-S", "-c", _FILLER, str(processes)], cwd="/", env={},
                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               start_new_session=True)
     try:
-        yield
+        yield filler
     finally:
         filler.kill()
         filler.stdin.close()
@@ -559,7 +564,7 @@ def _full(processes: int) -> Iterator[None]:
 class _Child:
     def __init__(self, process: subprocess.Popen):
         self.process = process
-        self.number = 0  # the kernel's unique one, once it is known
+        self.launched: quarantine.Identity | None = None
         self.status_lost = False
 
     def reap(self) -> bool:
@@ -598,10 +603,10 @@ def _cleanup(child: _Child, markers: tuple[Path, Path], full: int) -> str:
                 time.sleep(0.025)
     except OSError as exc:
         failure = str(exc)
-    start = time.monotonic()
-    hunt = _Hunt(markers, child.number)
+    hunt = _Hunt(markers, child.launched)
     empty = 0
-    filled = False
+    filler = None
+    fill_at = time.monotonic() + _FILL_SECONDS
     with ExitStack() as stack:
         while time.monotonic() < deadline:
             pause = True
@@ -621,10 +626,11 @@ def _cleanup(child: _Child, markers: tuple[Path, Path], full: int) -> str:
                 empty = 0
             # A killed process makes room for a new one, and killing alone may never come to an end. Without room no
             # process of the run can fork, whatever else it does.
-            if not filled and time.monotonic() - start > _FILL_SECONDS:
-                filled = True
-                with suppress(OSError):
-                    stack.enter_context(_full(full))
+            if time.monotonic() >= fill_at:
+                if filler is None or filler.poll() is not None:
+                    with suppress(OSError):  # the run may have used up something else: try again
+                        filler = stack.enter_context(_full(full))
+                fill_at = time.monotonic() + _FILL_SECONDS
             if pause:
                 time.sleep(0.01)
     return failure or "sandbox processes survived the cleanup deadline"
@@ -731,8 +737,9 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
                 process = _launch(request, profile, processes, ack_out.fileno(), release_in.fileno())
                 child = _Child(process)
                 stack.enter_context(process.stdout)
-                if identity := quarantine._darwin_identity(process.pid, ended=True):
-                    child.number = identity[0]
+                child.launched = quarantine._darwin_identity(process.pid, ended=True)
+                if child.launched is None:
+                    raise OSError("cannot identify the launched process")
                 ack_out.close()
                 release_in.close()
                 output.start(process.stdout.fileno())
