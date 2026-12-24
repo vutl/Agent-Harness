@@ -890,8 +890,9 @@ assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
 assert resource.getrlimit(resource.RLIMIT_NOFILE) == (96, 96)
 assert resource.getrlimit(resource.RLIMIT_FSIZE) == (1024, 1024)
 import os
-assert os.getpriority(os.PRIO_PROCESS, 0) > 0
-""", rlimits=sandbox.RLimits(open_files=96, file_size=1024))
+import sys
+assert os.getpriority(os.PRIO_PROCESS, 0) == int(sys.argv[1]) + 5, (os.getpriority(os.PRIO_PROCESS, 0), sys.argv)
+""", os.getpriority(os.PRIO_PROCESS, 0), rlimits=sandbox.RLimits(open_files=96, file_size=1024))
 
 
 def test_nested_run_is_blocked(world):
