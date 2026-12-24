@@ -769,7 +769,9 @@ def test_fork_storm_is_limited_and_nothing_is_left(world, mode, processes):
     runner = threading.Thread(target=lambda: results.append(sandbox.run(request, cancel=cancelled)), daemon=True)
     runner.start()
     try:
-        if mode != "chain":
+        if mode == "chain":  # the command itself ends at once
+            runner.join(timeout=30)
+        else:
             assert eventually((world.tree / "full").exists, seconds=15), (results, len(seatbelt._own_pids()))
             assert len(seatbelt._own_pids()) <= present + processes + 20  # other programs come and go
             host("/usr/bin/true")  # the user can still start programs
@@ -778,7 +780,7 @@ def test_fork_storm_is_limited_and_nothing_is_left(world, mode, processes):
         runner.join(timeout=30)
     result, = results
     assert result.status == ("completed" if mode == "chain" else "cancelled") and not result.quarantined, result
-    beat = world.tree / "beat"
+    beat = world.tree / "beat"  # every process of the storm keeps touching it
     last = beat.stat().st_mtime_ns
     time.sleep(0.5)
     assert beat.stat().st_mtime_ns == last
@@ -888,7 +890,7 @@ assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
 assert resource.getrlimit(resource.RLIMIT_NOFILE) == (96, 96)
 assert resource.getrlimit(resource.RLIMIT_FSIZE) == (1024, 1024)
 import os
-assert os.nice(0) > 0
+assert os.getpriority(os.PRIO_PROCESS, 0) > 0
 """, rlimits=sandbox.RLimits(open_files=96, file_size=1024))
 
 
