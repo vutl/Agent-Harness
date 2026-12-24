@@ -251,7 +251,7 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
     markers = tmp_path / "allow", tmp_path / "deny"
     version = 1
     sent = []
-    monkeypatch.setattr(quarantine, "_darwin_idversion", lambda pid, ended=False: version)
+    monkeypatch.setattr(quarantine, "_darwin_identity", lambda pid, ended=False: (77, 5, version))
     monkeypatch.setattr(seatbelt, "_own_pids", lambda: [123])
 
     def marker_pair(pid, paths):
@@ -268,75 +268,95 @@ def test_cleanup_rejects_a_reused_pid_and_remembers_scan_failure(tmp_path, monke
 
     monkeypatch.setattr(seatbelt, "_marker_pair", marker_pair)
     monkeypatch.setattr(seatbelt, "_audit_signal", lambda: audit_signal)
-    assert seatbelt._scan(markers, time.monotonic() + 60, {}) == ([], False)
-    assert sent == []
-    scans = iter((None, ([], True), ([], True)))
+    hunt = seatbelt._Hunt(markers, 0)
+    assert not hunt.scan(time.monotonic() + 60)
+    assert sent == [] and hunt.ours == hunt.others == set()
+    scans = iter((None, True, True))
 
-    def scan(paths, deadline, known):
+    def scan(hunt, deadline):
         result = next(scans)
         if result is None:
             raise OSError("injected scan failure")
         return result
 
-    monkeypatch.setattr(seatbelt, "_scan", scan)
+    monkeypatch.setattr(seatbelt._Hunt, "scan", scan)
     child = seatbelt._Child(SimpleNamespace(pid=123, returncode=0))
     assert seatbelt._cleanup(child, markers, 1000) == "injected scan failure"
 
 
-def test_scan_proves_only_what_it_identified(tmp_path, monkeypatch):
-    """Generations and markers of made-up processes. A generation of None cannot be read at all."""
-    versions, pairs, ended, sent, queried = {}, {}, set(), [], []
+class Processes:
+    """Made-up processes: PID to (number, number of the parent, generation), or None if nothing can be read."""
 
-    def marker_pair(pid, markers):
-        queried.append(pid)
-        return pairs[pid].pop(0) if isinstance(pairs[pid], list) else pairs[pid]
+    def __init__(self, monkeypatch, tmp_path, first):
+        self.table, self.pairs, self.ended, self.killed, self.asked = {}, {}, set(), [], []
+        self.hunt = seatbelt._Hunt((tmp_path / "allow", tmp_path / "deny"), first)
+        monkeypatch.setattr(seatbelt, "_own_pids", lambda: sorted(self.table, reverse=True))
+        monkeypatch.setattr(seatbelt, "_marker_pair", self.marker_pair)
+        monkeypatch.setattr(seatbelt, "_signal_generation", self.signal)
+        monkeypatch.setattr(quarantine, "_darwin_identity", self.identity)
 
-    def signal_generation(*args):
-        sent.append(args)
-        return args[0] not in ended
+    def identity(self, pid, *, ended=False):
+        return None if pid in self.ended and not ended else self.table[pid]
 
-    monkeypatch.setattr(seatbelt, "_own_pids", lambda: list(versions))
-    monkeypatch.setattr(seatbelt, "_marker_pair", marker_pair)
-    monkeypatch.setattr(seatbelt, "_signal_generation", signal_generation)
-    monkeypatch.setattr(quarantine, "_darwin_idversion",
-                        lambda pid, *, ended=False, gone=ended: None if pid in gone and not ended else versions[pid])
-    known = {}
+    def marker_pair(self, pid, markers):
+        self.asked.append(pid)
+        return self.pairs[pid].pop(0) if isinstance(self.pairs[pid], list) else self.pairs[pid]
 
-    def scan():
-        sent.clear()
-        queried.clear()
-        return seatbelt._scan((tmp_path / "allow", tmp_path / "deny"), time.monotonic() + 60, known)
+    def signal(self, pid, generation, sig):
+        assert sig == signal.SIGKILL
+        if pid in self.ended or self.table[pid][2] != generation:
+            return False
+        self.killed.append(pid)
+        return True
 
-    versions.update({1: 10, 2: 20, 3: 30})
-    pairs.update({1: (0, 0), 2: (1, 1), 3: [(0, 1), (1, 1)]})  # 3 confines itself between the two queries
-    assert scan() == ([], True) and sent == []
-    ended.add(2)  # a program of the user that takes long to exit
-    assert scan() == ([], True) and queried == []
-    versions[1], pairs[1] = 11, (0, 1)  # another generation under the same PID
-    assert scan() == ([(1, 11)], True) and sent == [(1, 11, signal.SIGKILL)]
-    versions[1] = None  # vanished, or not ready yet: it may have a child that is not in the list
-    assert scan() == ([], False) and scan() == ([], False)
-    versions[1] = 12
-    ended.add(1)
-    assert scan() == ([], False) and scan() == ([], True)  # it had ended before the second list was made
-    del versions[1]
-    assert scan() == ([], True) and set(known) == {2, 3}
-    versions[4], pairs[4] = 40, (1, 0)
+    def scan(self):
+        """Whether nothing is left, what was killed, and for which processes the markers were checked."""
+        self.killed, self.asked = [], []
+        return self.hunt.scan(time.monotonic() + 60), sorted(self.killed), self.asked
+
+
+def test_scan_goes_by_ancestry(tmp_path, monkeypatch):
+    processes = Processes(monkeypatch, tmp_path, first=100)
+    processes.table.update({
+        1: (10, 1, 1), 2: (101, 10, 2), 3: (102, 101, 3),  # a program of the user, and what it started since
+        4: (103, 100, 4), 5: (104, 103, 5), 6: (105, 104, 6),  # child, grandchild and the next one of the run
+    })
+    assert processes.scan() == (False, [4, 5, 6], [])
+    for pid in (4, 5, 6):
+        del processes.table[pid]
+    processes.table[7] = (106, 105, 7)  # born of a killed one
+    assert processes.scan() == (False, [7], [])
+    del processes.table[7]
+    processes.ended.add(1)  # a program of the user that takes long to exit
+    processes.ended.add(3)
+    assert processes.scan() == (True, [], [])
+
+
+def test_scan_asks_for_the_markers_when_a_parent_is_unknown(tmp_path, monkeypatch):
+    processes = Processes(monkeypatch, tmp_path, first=100)
+    processes.table.update({1: (110, 108, 1), 2: (111, 109, 2), 3: (112, 111, 3), 4: (113, 107, 4), 5: (114, 113, 5)})
+    # 1 confines itself between the two queries; 4 belongs to the run and 5 is its child
+    processes.pairs.update({1: [(0, 1), (1, 1)], 2: (0, 0), 4: (0, 1)})
+    assert processes.scan() == (False, [4, 5], [1, 1, 2, 4, 4])
+    del processes.table[4], processes.table[5]
+    assert processes.scan() == (True, [], [])
+    processes.table[6] = None  # vanished, or not ready yet: it may have a child that is not in the list
+    assert processes.scan() == processes.scan() == (False, [], [])
+    processes.table[6] = (115, 106, 6)
+    processes.ended.add(6)
+    assert processes.scan()[0] is False and processes.scan()[0] is True  # it had ended before the second list
+    processes.table[7], processes.pairs[7] = (116, 106, 7), (1, 0)
     with pytest.raises(OSError, match="marker"):
-        scan()
+        processes.scan()
 
 
-@pytest.mark.parametrize(("passes", "fills"), (
-    ([([], True), ([], False), ([], True), ([], True)], 0),
-    ([([(5, 1)], True), ([(5, 1)], True), ([], True), ([], True)], 0),
-    ([([(5, 1)], True), "wait", ([(6, 1)], True), ([(7, 1)], True), ([], True), ([], True)], 1),
-))
-def test_cleanup_needs_two_complete_passes_and_leaves_no_room_for_a_storm(tmp_path, monkeypatch, passes, fills):
+@pytest.mark.parametrize(("passes", "fills"), (((True, False, True, True), 0), ((False, "wait", False, True, True), 1)))
+def test_cleanup_needs_two_empty_passes_and_leaves_no_room_for_a_storm(tmp_path, monkeypatch, passes, fills):
     passes, entered, left = iter(passes), [], []
 
-    def scan(markers, deadline, known):
+    def scan(hunt, deadline):
         if (result := next(passes)) == "wait":
-            time.sleep(0.12)
+            time.sleep(seatbelt._FILL_SECONDS)
             result = next(passes)
         return result
 
@@ -346,7 +366,7 @@ def test_cleanup_needs_two_complete_passes_and_leaves_no_room_for_a_storm(tmp_pa
         yield
         left.append(processes)
 
-    monkeypatch.setattr(seatbelt, "_scan", scan)
+    monkeypatch.setattr(seatbelt._Hunt, "scan", scan)
     monkeypatch.setattr(seatbelt, "_full", full)
     child = seatbelt._Child(SimpleNamespace(pid=123, returncode=0))
     assert seatbelt._cleanup(child, (tmp_path / "allow", tmp_path / "deny"), 1000) == ""

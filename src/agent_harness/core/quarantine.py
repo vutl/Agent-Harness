@@ -63,10 +63,18 @@ def _darwin_info(pid: int, flavor: int, info, arg: int = 0) -> bool:
     raise OSError(f"cannot read process identity for PID {pid}")
 
 
-def _darwin_idversion(pid: int, *, ended: bool = False) -> int | None:
-    """The generation of a process. With `ended`, also of one that is exiting or was not reaped yet."""
+def _darwin_identity(pid: int, *, ended: bool = False) -> tuple[int, int, int] | None:
+    """The unique number of a process, that of the parent which created it, and its generation, which an exec
+    changes. With `ended`, also of a process that is exiting or was not reaped yet."""
     info = _ProcUniqueIdentifierInfo()
-    return info.idversion if _darwin_info(pid, 17, info, int(ended)) else None  # PROC_PIDUNIQIDENTIFIERINFO
+    if not _darwin_info(pid, 17, info, int(ended)):  # PROC_PIDUNIQIDENTIFIERINFO
+        return None
+    return info.uniqueid, info.parent_uniqueid, info.idversion
+
+
+def _darwin_idversion(pid: int) -> int | None:
+    identity = _darwin_identity(pid)
+    return None if identity is None else identity[2]
 
 
 def _start(info: _ProcBSDInfo) -> str:

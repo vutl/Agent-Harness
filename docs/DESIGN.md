@@ -416,14 +416,15 @@ that searches parent directories for configuration carries on. Writes still fail
 hidden roots. The rule leaves out the marker directory: a rule that covered it would deny the negative marker even in
 a permissive profile, and the host check would pass without a sandbox.
 
-Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It reads each process's
-generation before checking the markers and signals through a libproc audit token bound to that generation. An exec or
-PID reuse can invalidate the token and prompt a rescan. A scan kills each process of the run as soon as it is
-identified. A killed process makes room for a new one under the process limit, so killing alone may never end a run
-that forks in a loop. When new ones keep appearing, a helper of the harness fills the room with processes that have
-ended and that it does not reap. They cost almost nothing but count for the limit, so that no process of the run can
-fork any more. Stopping processes with SIGSTOP instead does not work: one that signals its own group wakes itself up
-again. Tracing must stay denied, because a stopped process whose tracer does not answer ignores SIGKILL. Cleanup
+Cleanup stops the direct child independently of enumeration and reaps it with `waitpid`. It finds the others by
+ancestry: the kernel gives each process a number that is never used again, and keeps the number of the parent that
+created it. Only for a process whose parent ended unseen it checks the markers, which is slow. It signals through a
+libproc audit token bound to the generation of the process that was identified, which an exec or a reused PID
+invalidates. A killed process makes room for a new one under the process limit, so killing alone may never end a run
+that forks in a loop. When cleanup takes longer than usual, a helper of the harness fills the room with processes that
+have ended and that it does not reap. They cost almost nothing but count for the limit, so that no process of the run
+can fork any more. Stopping processes with SIGSTOP instead does not work: one that signals its own group wakes itself
+up again. Tracing must stay denied, because a stopped process whose tracer does not answer ignores SIGKILL. Cleanup
 requires two empty scans within a deadline. A scan in which a process ended before it was identified does not count as
 empty: its child may be missing in the list, as in a chain of processes that each fork once and exit. Without two such
 scans within ten seconds the run is quarantined. Processes that are left then have no limits any more, neither of time

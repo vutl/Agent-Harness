@@ -700,7 +700,7 @@ def test_cancel_while_the_host_verifies_the_sandbox(world, monkeypatch):
 
 def test_survivor_missed_by_the_scan_but_holding_the_output_is_quarantined(world, monkeypatch):
     assert seatbelt.available()
-    monkeypatch.setattr(seatbelt, "_scan", lambda markers, deadline, known: ([], True))
+    monkeypatch.setattr(seatbelt._Hunt, "scan", lambda hunt, deadline: True)
     monkeypatch.setattr(seatbelt, "_OUTPUT_SECONDS", 0.3)
     pid_file = world.tree / "survivor.pid"
     try:
@@ -794,6 +794,31 @@ def test_fork_storm_is_limited_and_nothing_is_left(world, mode, processes):
     assert eventually(lambda: len(seatbelt._own_pids()) <= present + 20), len(seatbelt._own_pids())
 
 
+def test_kernel_numbers_identify_descendants():
+    """What cleanup relies on: numbers ascend, survive an exec, and name the creator also after it has ended."""
+    source = """\
+import os
+import sys
+import time
+if os.fork() == 0:
+    os.setsid()
+    print(os.getpid(), flush=True)
+    os.read(0, 1)
+    os.execv("/bin/sleep", ["sleep", "5"])
+os.read(0, 1)
+"""
+    identity = quarantine._darwin_identity
+    with subprocess.Popen([_PYTHON, "-I", "-S", "-c", source], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as middle:
+        pid = int(middle.stdout.readline())
+        first, second = identity(middle.pid), identity(pid)
+        assert first[1] == identity(os.getpid())[0] < first[0] == second[1] < second[0]
+        middle.stdin.write(b"xx")
+        middle.stdin.flush()
+        assert eventually(lambda: middle.poll() is not None and identity(pid)[2] != second[2])
+        assert identity(middle.pid, ended=True) is None and identity(pid)[:2] == second[:2]
+        os.kill(pid, signal.SIGKILL)
+
+
 def test_run_cannot_have_its_processes_traced(world):
     """A stopped process whose tracer does not answer ignores SIGKILL: cleanup could never end it."""
     source = """\
@@ -873,10 +898,10 @@ print("lost exit status blocked")
 def test_cleanup_kills_direct_child_when_every_scan_fails(world, monkeypatch):
     assert seatbelt.available(), seatbelt._SELF_TEST_FAILURE
 
-    def fail_scan(markers, deadline, known):
+    def fail_scan(hunt, deadline):
         raise OSError("injected process scan failure")
 
-    monkeypatch.setattr(seatbelt, "_scan", fail_scan)
+    monkeypatch.setattr(seatbelt._Hunt, "scan", fail_scan)
     monkeypatch.setattr(seatbelt, "_CLEANUP_SECONDS", 0.6)
     result = sandbox.run(world.python("""\
 import os
