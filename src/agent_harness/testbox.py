@@ -17,7 +17,7 @@ import time
 import unicodedata
 import uuid
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -216,6 +216,14 @@ def sandbox_directory(checkout: Path) -> Path:
     return _private_directory(state, state / "sandbox")
 
 
+@contextmanager
+def admission_lock(checkout: Path) -> Iterator[None]:
+    """While it is held, no sandboxed run of this project starts."""
+    directory = sandbox_directory(checkout)
+    with quarantine.project_lock(directory):
+        yield
+
+
 def _check_relative_denies(options: dict, tree: Path) -> None:
     for entry in options.get("deny_roots", []):
         if not os.path.isabs(os.path.expanduser(entry)) and os.path.lexists(tree / entry):
@@ -265,6 +273,8 @@ def _dependency(options: dict, scope: _Scope) -> tuple[Path | None, bool, Path |
     supplied = _configured("dependency_dir", options["dependency_dir"])
     if supplied.is_symlink():
         raise PolicyRefused(f"dependency_dir {supplied} is a symlink; configure the actual directory")
+    if not supplied.is_dir():
+        raise PolicyRefused(f"dependency_dir {supplied} must be a directory that exists")
     bundle = sandbox.real_path(supplied)
     if not bundle.is_dir() or sandbox.within(scope.home, bundle) or sandbox.within(scope.checkout, bundle):
         raise PolicyRefused(f"dependency_dir {bundle} must be a directory that does not contain the home or checkout")

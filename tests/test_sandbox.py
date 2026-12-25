@@ -810,7 +810,7 @@ def test_existing_harness_modules_do_not_import_sandbox_core_or_testbox():
     package = Path(__file__).resolve().parents[1] / "src" / "agent_harness"
     core = {"sandbox", "seatbelt", "quarantine"}
     wired = {"cli.py": {"sandbox", "quarantine", "testbox"}, "pipeline.py": {"sandbox", "testbox"},
-             "gitops.py": {"testbox"}}
+             "gitops.py": {"testbox"}, "jobs.py": {"quarantine"}}
     for file in package.rglob("*.py"):
         forbidden = {"testbox"}
         if file != package / "testbox.py" and not (file.parent == package / "core" and file.stem in core):

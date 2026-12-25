@@ -132,13 +132,12 @@ def check_quarantine(worktree: Path | None, *, verifying: str | None = None) -> 
 
 @contextmanager
 def quarantine_operation(root: Path, worktree: Path | None = None) -> Iterator[None]:
-    from .core.quarantine import project_lock
-    from .testbox import PolicyRefused, sandbox_directory
+    from .testbox import PolicyRefused, admission_lock
 
     with ExitStack() as lock:
         try:
             with suppress(PolicyRefused):  # others may write there: no sandboxed run is admitted in this project either
-                lock.enter_context(project_lock(sandbox_directory(_real(root))))
+                lock.enter_context(admission_lock(_real(root)))
         except (OSError, ValueError) as exc:
             raise SandboxQuarantineError(f"cannot lock sandbox admission for {root}: {exc}") from exc
         if worktree is not None:

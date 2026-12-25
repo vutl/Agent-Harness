@@ -97,9 +97,9 @@ def test_sigterm_blocks_the_pipeline_without_another_model_call(settings, scratc
 
     finish = pipeline.Run.finish
 
-    def retry_cancel(run):
+    def retry_cancel(run, *args):
         signal.raise_signal(signal.SIGTERM)
-        finish(run)
+        finish(run, *args)
 
     monkeypatch.setattr(sandbox, "run", backend)
     monkeypatch.setattr(pipeline.Run, "finish", retry_cancel)
@@ -328,6 +328,7 @@ def test_sigterm_reaps_model_worker_before_the_pipeline_exits(settings, monkeypa
             patch.setattr(engines.subprocess, "Popen", spawn)
             patch.setattr(engines.os, "killpg", kill_worker)
             if api_shell:
+                patch.setattr(tools, "bash_environment", lambda root: dict(os.environ))  # it starts git
                 tools.tool_bash(tools.Context(root=kwargs["cwd"]), "exec /bin/sleep 60")
             else:
                 command = ["/bin/sh", "-c", "echo started; exec /bin/sleep 60"]
