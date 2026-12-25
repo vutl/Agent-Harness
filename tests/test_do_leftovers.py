@@ -124,9 +124,9 @@ def test_clean_protects_live_and_unknown_scratch(settings, monkeypatch, tmp_path
         os.close(fd)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS has markers")
 def test_a_record_without_markers_can_be_released_by_a_person(settings, monkeypatch, tmp_path, capsys):
     """The harness died after it had written the record and before it had made the markers."""
-    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(hostexec, "tty_available", lambda: True)
     monkeypatch.delenv(hostexec.SURFACE_ENV, raising=False)
     records = tmp_path / "records"
