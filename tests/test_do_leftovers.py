@@ -131,7 +131,9 @@ def test_a_record_without_markers_can_be_released_by_a_person(settings, monkeypa
     monkeypatch.delenv(hostexec.SURFACE_ENV, raising=False)
     records = tmp_path / "records"
     records.mkdir(mode=0o700)
-    quarantine.finish(quarantine.begin(records, tmp_path, "early", "a" * 64), reason="uncertain")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    quarantine.finish(quarantine.begin(records, tree, "early", "a" * 64), reason="uncertain")
     monkeypatch.setattr(testbox, "blocking_records", lambda: quarantine.blocking_records(records))
     with pytest.raises(SystemExit, match="marker directory is missing"):
         command(settings, "quarantine", "stop", "early")

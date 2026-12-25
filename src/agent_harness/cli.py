@@ -757,9 +757,6 @@ def cmd_quarantine(args: argparse.Namespace, settings: Settings) -> int:
         sys.exit(f"ah quarantine {action} requires a person at an interactive terminal")
     if action == "stop" and sys.platform != "darwin":
         sys.exit("ah quarantine stop requires macOS")
-    if sys.platform == "darwin":
-        from .core import seatbelt
-
     try:
         records = testbox.blocking_records()
         for record in records:
@@ -767,7 +764,7 @@ def cmd_quarantine(args: argparse.Namespace, settings: Settings) -> int:
                 if record.path.stem != args.id:
                     continue
                 if action == "stop":
-                    seatbelt.leftovers(record, stop=True)
+                    sandbox.leftovers(record, stop=True)
                     print(f"stopped: {args.id} remains quarantined")
                     return 0
                 if record.state != "quarantined":
@@ -775,8 +772,8 @@ def cmd_quarantine(args: argparse.Namespace, settings: Settings) -> int:
                 marker_dir = None
                 if sys.platform == "darwin":
                     try:
-                        marker_dir, pids = seatbelt.leftovers(record, release=True)
-                    except seatbelt.NoMarkers as exc:  # else such a record could never be released
+                        marker_dir, pids = sandbox.leftovers(record, release=True)
+                    except quarantine.NoMarkers as exc:  # else such a record could never be released
                         pids = []
                         print(hostexec.reason_text(f"warning: cannot tell which processes belong to it: {exc}"))
                     if pids:
@@ -795,7 +792,7 @@ def cmd_quarantine(args: argparse.Namespace, settings: Settings) -> int:
             details += " ".join(map(str, paths))
             if sys.platform == "darwin":
                 try:
-                    _, pids = seatbelt.leftovers(record)
+                    _, pids = sandbox.leftovers(record)
                     details += " | live PIDs: " + (", ".join(map(str, pids)) or "none")
                 except (OSError, ValueError) as exc:
                     details += f" | process inspection unavailable: {exc}"

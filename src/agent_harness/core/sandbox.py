@@ -245,6 +245,15 @@ def unavailable_reason() -> str:
     return backend.unavailable_reason()
 
 
+def leftovers(record, *, stop: bool = False, release: bool = False) -> tuple[Path, list[int]]:
+    """The marker directory of a recorded execution and the processes of it that are alive, optionally stopping them."""
+    if sys.platform != "darwin":
+        raise ValueError("sandbox process inspection requires macOS")
+    from . import seatbelt
+
+    return seatbelt.leftovers(record, stop=stop, release=release)
+
+
 def run(request: ExecRequest, *, cancel: Cancellation | None = None,
         verify: Callable[[], None] | None = None) -> ExecResult:
     """Run once. ``verify`` is called when no other run can hold the write scope any more, before anything starts;

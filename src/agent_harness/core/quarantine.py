@@ -136,6 +136,10 @@ class Record:
     scope: tuple[tuple[Path, int], ...] | None = None  # None when the full scope is unknown
 
 
+class NoMarkers(ValueError):
+    """Nothing can tell which processes belong to an execution: it ended before it had markers, or they are unsafe."""
+
+
 class AdmissionCancelled(Exception):
     pass
 

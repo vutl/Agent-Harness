@@ -282,7 +282,7 @@ def test_clean_darwin_scratch(settings, home):
             fd = child
     finally:
         os.close(fd)
-    subprocess.run(["/bin/chflags", "uchg", immutable], check=True)
+    subprocess.run(["/usr/bin/chflags", "uchg", immutable], check=True)
     try:
         subprocess.run(["/bin/chmod", "+a", "everyone deny delete", denied], check=True)
         options = cli.build_parser().parse_args(["clean"])
@@ -291,7 +291,7 @@ def test_clean_darwin_scratch(settings, home):
         assert outside.read_text() == "keep"
     finally:
         if immutable.exists():
-            subprocess.run(["/bin/chflags", "nouchg", immutable], check=True)
+            subprocess.run(["/usr/bin/chflags", "nouchg", immutable], check=True)
         if denied.exists():
             subprocess.run(["/bin/chmod", "-N", denied], check=True)
 

@@ -5,13 +5,13 @@ function: ``_home``, ``_location``, ``_inside``/``sandbox.within``, ``_private_d
 ``_check_contents``, and ``gitops.bounded_process``.
 """
 
+import ctypes
 import fcntl
 import os
 import pwd
 import re
 import shlex
 import stat
-import subprocess
 import sys
 import time
 import unicodedata
@@ -44,6 +44,7 @@ _COMMON_READS = ("HEAD", "config", "packed-refs", "shallow", "info/exclude", "ob
 _DEPENDENCY_LINKS = ("node_modules", ".venv", "venv")
 _WALK_ENTRIES = 200_000
 _WALK_SECONDS = 5
+_ACL_TYPE_EXTENDED = 0x100  # sys/acl.h
 _SCRATCH_SECONDS = 60
 _CLEAN_SCRATCH_SECONDS = 1800  # for `ah clean`, which a person can interrupt
 _CLEAN_FACTOR = 10  # removing a worker's node_modules takes longer than looking at a clean tree
@@ -548,27 +549,35 @@ def _scratch_parent(parent: Path):
         os.close(fd)
 
 
+def _clear_acl(path: str) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_init.argtypes, libc.acl_init.restype = [ctypes.c_int], ctypes.c_void_p
+    libc.acl_set_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    empty = libc.acl_init(0)
+    if not empty:
+        raise OSError(ctypes.get_errno(), "cannot allocate an access control list")
+    try:
+        if libc.acl_set_link_np(os.fsencode(path), _ACL_TYPE_EXTENDED, empty):
+            raise OSError(ctypes.get_errno(), "cannot clear the access control list")
+    finally:
+        libc.acl_free(empty)
+
+
 def _repair(parent: int, name: str) -> None:
     info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if sys.platform == "darwin":
         if not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1:
             raise PermissionError("cannot repair a multiply linked file")
-        # Neither chflags nor chmod -N takes a directory fd. Change cwd only in the child, so even
-        # a name beyond PATH_MAX can be repaired without changing the harness's working directory.
-        script = """
-import os, stat, subprocess, sys
-os.fchdir(int(sys.argv[1]))
-name = "./" + sys.argv[2]
-if os.lstat(name).st_flags:
-    os.chflags(name, 0, follow_symlinks=False)
-subprocess.run(["/bin/chmod", "-h", "-N", name], check=True)
-if stat.S_ISDIR(os.lstat(name).st_mode):
-    os.chmod(name, 0o700, follow_symlinks=False)
-"""
-        result = subprocess.run([sys.executable, "-I", "-S", "-c", script, str(parent), name],
-                                pass_fds=(parent,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if result.returncode:
-            raise PermissionError(f"cannot clear flags or ACL on {name}")
+        # Flags and access control lists can only be set by path. This one names the open directory by its number, so
+        # it is short at any depth and no link leads elsewhere.
+        folder = os.fstat(parent)
+        path = f"/.vol/{folder.st_dev}/{folder.st_ino}" + ("" if name == "." else f"/{name}")
+        os.chflags(path, 0, follow_symlinks=False)
+        if not stat.S_ISLNK(info.st_mode):  # the system does not support it for a link
+            _clear_acl(path)
+        if stat.S_ISDIR(info.st_mode):
+            os.chmod(path, 0o700, follow_symlinks=False)
         return
     if stat.S_ISDIR(info.st_mode):
         if os.chmod not in os.supports_follow_symlinks:
@@ -601,7 +610,7 @@ def _remove_entry(parent: int, name: str, *, directory: bool, inside: bool) -> N
 
 def _remove_scratch(scratch: Path, *, seconds: float = _SCRATCH_SECONDS) -> str:
     """Walk by directory fd, keeping both path length and the number of open fds bounded. Bounded in time too: a test
-    can leave any number of files that take a process each to repair, and a run cannot be cancelled while it cleans."""
+    can leave any number of files that need a repair, and a run cannot be cancelled while it cleans."""
     deadline = time.monotonic() + seconds
     try:
         fd = os.open(scratch.parent, _DIR_FLAGS)

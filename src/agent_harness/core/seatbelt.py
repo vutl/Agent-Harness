@@ -589,16 +589,12 @@ def _marker_prefix(execution_id: str) -> str:
     return f".markers-{execution_id}-"
 
 
-class NoMarkers(ValueError):
-    """Nothing can tell which processes belong to the execution: it ended before it had markers, or they are unsafe."""
-
-
 def leftovers(record: quarantine.Record, *, stop: bool = False, release: bool = False) -> tuple[Path, list[int]]:
     """Inspect a single execution, optionally stopping it or checking that it can be released."""
     if sys.platform != "darwin":
         raise ValueError("sandbox process inspection requires macOS")
     if record.worktree is None or not quarantine.EXECUTION_ID.fullmatch(record.path.stem):
-        raise NoMarkers("unreadable or invalid execution record")
+        raise quarantine.NoMarkers("unreadable or invalid execution record")
     if stop and (record.state != "quarantined" or quarantine.process_start(record.owner_pid) == record.owner_start):
         raise ValueError("execution owner is still alive")
     directory = record.path.parent
@@ -608,7 +604,7 @@ def leftovers(record: quarantine.Record, *, stop: bool = False, release: bool = 
     matches = [path for path in directory.iterdir() if path.name.startswith(prefix)
                and len(path.name) == len(prefix) + 8]
     if len(matches) != 1:
-        raise NoMarkers("marker directory is missing" if not matches else "ambiguous marker directories")
+        raise quarantine.NoMarkers("marker directory is missing" if not matches else "ambiguous marker directories")
     marker_dir = matches[0]
     try:
         quarantine._directory(marker_dir)
@@ -618,7 +614,7 @@ def leftovers(record: quarantine.Record, *, stop: bool = False, release: bool = 
             if not stat.S_ISREG(info.st_mode) or not quarantine._private(info, 0o600):
                 raise ValueError("invalid marker")
     except (OSError, ValueError) as exc:
-        raise NoMarkers("markers are missing or not private to the user") from exc
+        raise quarantine.NoMarkers("markers are missing or not private to the user") from exc
     hunt = _Hunt(markers, None)
     deadline = time.monotonic() + _CLEANUP_SECONDS
     empty = 0
