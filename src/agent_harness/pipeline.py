@@ -292,9 +292,10 @@ def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float) -> T
     output = result.output.decode("utf-8", errors="replace")
     if result.truncated:
         output += f"\n[output truncated, {result.bytes_seen} bytes seen]\n"
-    reason = result.reason
+    reason = hostexec.reason_text(result.reason)
     if result.quarantined or result.status in ("blocked", "cancelled") or reason.startswith("stopped:"):
-        summary = "cancelled" if result.status == "cancelled" and not result.quarantined else reason or result.status
+        cancelled = result.status == "cancelled" and not result.quarantined and not reason.startswith("stopped:")
+        summary = "cancelled" if cancelled else reason or result.status
         outcome = TestOutcome("blocked", summary, policy=True)
     elif result.status == "timeout":
         summary = f"tests timed out after {timeout}s"
@@ -304,7 +305,7 @@ def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float) -> T
         outcome = TestOutcome("blocked", summary, policy=True)
     else:
         code = result.exit_code
-        summary = _test_summary(output, code)
+        summary = hostexec.reason_text(_test_summary(output, code))
         if code and summary != f"exit code {code}":
             summary = f"exit code {code}: {summary}"
         outcome = TestOutcome("blocked" if code in (126, 127) else "passed" if code == 0 else "failed", summary)
@@ -732,6 +733,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         return token_cap - sum(quota_tokens(usage) or 0 for usage in call_usages)
 
     def config_blocked(reason: str) -> ExecOutcome:
+        reason = hostexec.reason_text(reason)
         run.meta(reason=reason)
         run.log(f"BLOCKED — {reason}")
         return conclude("blocked")
@@ -800,7 +802,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         try:
             testbox.preflight(settings, worktree, command, log=run.log)
         except testbox.PolicyRefused as exc:
-            return tests_blocked(str(exc), f"BLOCKED — {exc}", policy=True)
+            reason = hostexec.reason_text(exc)
+            return tests_blocked(reason, f"BLOCKED — {reason}", policy=True)
         return None
 
     if not checked_tree and (refusal := check_policy()):
@@ -957,8 +960,9 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
                 with hostexec.foreground_run():
                     grant = hostexec.request_run_approval(settings, run, command, base, explicit_host=explicit_host)
         except (hostexec.HostTestsRefused, testbox.PolicyRefused) as refusal:
-            run.meta(status="blocked", tests_status="blocked", reason=str(refusal))
-            run.log(f"blocked: {refusal}; no model was called")
+            reason = hostexec.reason_text(refusal)
+            run.meta(status="blocked", tests_status="blocked", reason=reason)
+            run.log(f"blocked: {reason}; no model was called")
             run.finish()
             return run, "blocked"
         foreground = nullcontext() if sandbox_tests else hostexec.foreground_run()
@@ -982,8 +986,9 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
                               tests_override=tests_override, base_ref=base, sandbox_tests=sandbox_tests)
         return run, outcome.status
     except _SandboxInterrupted as exc:
-        run.meta(status="blocked", tests_status="blocked", tests_summary=str(exc), reason=str(exc))
-        run.log(f"stopped: {exc}")
+        reason = hostexec.reason_text(exc)
+        run.meta(status="blocked", tests_status="blocked", tests_summary=reason, reason=reason)
+        run.log(reason if reason.startswith("stopped:") else f"stopped: {reason}")
         run.finish()
         raise
     except (BudgetExhausted, QuotaExhausted, WorkerBlocked, gitops.WorktreeCollision, gitops.GitTamperError) as exc:
@@ -992,11 +997,12 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
         status = {BudgetExhausted: "budget", QuotaExhausted: "quota", WorkerBlocked: "blocked",
                   gitops.WorktreeCollision: "collision", gitops.GitTamperError: "blocked"}
         terminal = next(value for kind, value in status.items() if isinstance(exc, kind))
+        reason = hostexec.reason_text(exc)
         if isinstance(exc, gitops.SandboxQuarantineError):
-            run.meta(tests_status="blocked", tests_summary=str(exc))
-        run.meta(status=terminal, reason=str(exc),
+            run.meta(tests_status="blocked", tests_summary=reason)
+        run.meta(status=terminal, reason=reason,
                  **({"blocked_by": exc.blocked_by} if isinstance(exc, gitops.GitTamperError) else {}))
-        run.log(f"stopped: {exc}")
+        run.log(reason if reason.startswith("stopped:") else f"stopped: {reason}")
         run.finish()
         return run, terminal
     finally:

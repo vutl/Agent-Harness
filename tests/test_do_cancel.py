@@ -25,7 +25,8 @@ def scratch(settings, tmp_path, monkeypatch):
         paths.append(path)
         request = SimpleNamespace(record_directory=records, worktree=tree, execution_id=path.name,
                                   policy=SimpleNamespace(write_roots=(tree, path)))
-        return SimpleNamespace(scratch=path, request=request, verify=lambda: None)
+        return SimpleNamespace(scratch=path, request=request, verify=lambda: None,
+                               unlock=lambda: None)
 
     monkeypatch.setattr(testbox, "prepare", prepare)
     return paths

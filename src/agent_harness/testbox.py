@@ -5,15 +5,20 @@ function: ``_home``, ``_location``, ``_inside``/``sandbox.within``, ``_private_d
 ``_check_contents``, and ``gitops.bounded_process``.
 """
 
+import fcntl
 import os
 import pwd
 import re
 import shlex
 import stat
+import subprocess
+import sys
 import time
 import unicodedata
 import uuid
+import weakref
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -39,6 +44,8 @@ _COMMON_READS = ("HEAD", "config", "packed-refs", "shallow", "info/exclude", "ob
 _DEPENDENCY_LINKS = ("node_modules", ".venv", "venv")
 _WALK_ENTRIES = 200_000
 _WALK_SECONDS = 5
+_SCRATCH_SECONDS = 60
+_CLEAN_SCRATCH_SECONDS = 1800  # for `ah clean`, which a person can interrupt
 _CLEAN_FACTOR = 10  # removing a worker's node_modules takes longer than looking at a clean tree
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _BASE_PATH = (Path("/usr/bin"), Path("/bin"))
@@ -57,6 +64,7 @@ class Prepared:
     request: sandbox.ExecRequest
     scratch: Path
     verify: Callable[[], None]  # repeats the worktree checks once no other run can change the worktree
+    unlock: Callable[[], None]
 
 
 def _is(path: Path, other: Path) -> bool:
@@ -529,33 +537,166 @@ def _environment(scratch: Path, tools: tuple[Path, ...], developer: Path | None,
     return env
 
 
-def _remove_scratch(scratch: Path) -> str:
-    def remove_contents(path: str | Path, *, parent: int | None = None) -> None:
+@contextmanager
+def _scratch_parent(parent: Path):
+    # Publish a new directory and its lock together with respect to a clean sweep.
+    fd = os.open(parent, _DIR_FLAGS)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _repair(parent: int, name: str) -> None:
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if sys.platform == "darwin":
+        if not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1:
+            raise PermissionError("cannot repair a multiply linked file")
+        # Neither chflags nor chmod -N takes a directory fd. Change cwd only in the child, so even
+        # a name beyond PATH_MAX can be repaired without changing the harness's working directory.
+        script = """
+import os, stat, subprocess, sys
+os.fchdir(int(sys.argv[1]))
+name = "./" + sys.argv[2]
+if os.lstat(name).st_flags:
+    os.chflags(name, 0, follow_symlinks=False)
+subprocess.run(["/bin/chmod", "-h", "-N", name], check=True)
+if stat.S_ISDIR(os.lstat(name).st_mode):
+    os.chmod(name, 0o700, follow_symlinks=False)
+"""
+        result = subprocess.run([sys.executable, "-I", "-S", "-c", script, str(parent), name],
+                                pass_fds=(parent,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            raise PermissionError(f"cannot clear flags or ACL on {name}")
+        return
+    if stat.S_ISDIR(info.st_mode):
+        if os.chmod not in os.supports_follow_symlinks:
+            raise PermissionError(f"cannot safely change permissions on {name}")
+        os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
+
+
+def _open_scratch(parent: int, name: str) -> int:
+    try:
+        return os.open(name, _DIR_FLAGS, dir_fd=parent)
+    except PermissionError:
+        _repair(parent, name)
+        return os.open(name, _DIR_FLAGS, dir_fd=parent)
+
+
+def _remove_entry(parent: int, name: str, *, directory: bool, inside: bool) -> None:
+    remove = os.rmdir if directory else os.unlink
+    try:
+        remove(name, dir_fd=parent)
+    except PermissionError:
+        _repair(parent, name)
         try:
-            fd = os.open(path, _DIR_FLAGS, dir_fd=parent)
+            remove(name, dir_fd=parent)
         except PermissionError:
-            # A test may leave a directory that even its owner cannot open. Never follow a link to repair it.
-            if os.chmod not in os.supports_follow_symlinks:
+            if not inside:
                 raise
-            os.chmod(path, 0o700, dir_fd=parent, follow_symlinks=False)
-            fd = os.open(path, _DIR_FLAGS, dir_fd=parent)
+            _repair(parent, ".")  # A deny ACL can also apply to deletion of children.
+            remove(name, dir_fd=parent)
+
+
+def _remove_scratch(scratch: Path, *, seconds: float = _SCRATCH_SECONDS) -> str:
+    """Walk by directory fd, keeping both path length and the number of open fds bounded. Bounded in time too: a test
+    can leave any number of files that take a process each to repair, and a run cannot be cancelled while it cleans."""
+    deadline = time.monotonic() + seconds
+    try:
+        fd = os.open(scratch.parent, _DIR_FLAGS)
         try:
-            os.fchmod(fd, 0o700)
-            with os.scandir(fd) as entries:
-                for entry in entries:
-                    if entry.is_dir(follow_symlinks=False):
-                        remove_contents(entry.name, parent=fd)
+            stack = [(None, [scratch.name], os.fstat(fd))]
+            while stack:
+                if time.monotonic() >= deadline:
+                    raise OSError(f"not done after {seconds} seconds; ah clean goes on with it")
+                name, entries, _ = stack[-1]
+                if entries:
+                    child = entries.pop()
+                    info = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                    if getattr(info, "st_flags", 0) & (stat.UF_IMMUTABLE | stat.UF_APPEND):
+                        _repair(fd, child)
+                    if stat.S_ISDIR(info.st_mode):
+                        next_fd = _open_scratch(fd, child)
+                        os.close(fd)
+                        fd = next_fd
+                        try:
+                            os.fchmod(fd, 0o700)
+                            names = os.listdir(fd)
+                        except PermissionError:
+                            _repair(fd, ".")
+                            names = os.listdir(fd)
+                        stack.append((child, names, os.fstat(fd)))
                     else:
-                        os.unlink(entry.name, dir_fd=fd)
+                        _remove_entry(fd, child, directory=False, inside=True)
+                else:
+                    stack.pop()
+                    if name is not None:
+                        parent = os.open("..", _DIR_FLAGS, dir_fd=fd)
+                        os.close(fd)
+                        fd = parent
+                        if not os.path.samestat(os.fstat(fd), stack[-1][2]):
+                            raise OSError("scratch directory moved during cleanup")
+                        _remove_entry(fd, name, directory=True, inside=len(stack) > 1)
         finally:
             os.close(fd)
-        os.rmdir(path, dir_fd=parent)
-
-    try:
-        remove_contents(scratch)
-    except (OSError, RecursionError) as exc:
+    except OSError as exc:
         return f"could not remove sandbox scratch {scratch}: {exc}"
     return ""
+
+
+def _reserved_scopes(records_dir: Path) -> list[tuple[Path, int]]:
+    records = quarantine._records(records_dir)
+    if any(record.worktree is None for record in records):
+        raise PolicyRefused("cannot read all execution records")
+    blocking = [record for record in records if record.state in ("running", "quarantined")]
+    if any(record.scope is None for record in blocking):
+        raise PolicyRefused("unknown execution scope")
+    return [entry for record in blocking for entry in record.scope or ()]
+
+
+def clean_scratch(settings: Settings) -> list[str]:
+    """Only sweep private scratch with a known, unreserved scope and no live preparation."""
+    state = settings.state_dir
+    parent = state / "sandbox"
+    try:
+        parent.lstat()
+    except FileNotFoundError:
+        return []
+    _private_directory(state, parent)
+    try:
+        records_dir = _account_home() / _RECORDS
+    except KeyError as exc:
+        raise PolicyRefused("cannot locate the account's execution records") from exc
+    failures = []
+    for name in sorted(os.listdir(parent)):
+        scratch = parent / name
+        lock = None
+        try:
+            # The parent is locked only for the look, so that a new run does not wait for a long removal.
+            with _scratch_parent(parent) as fd:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                    continue
+                if any(info.st_ino == inode or sandbox.overlaps(scratch, root)
+                       for root, inode in _reserved_scopes(records_dir)):
+                    continue
+                lock = _open_scratch(fd, name)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # The lock was held until its run ended. If that run was quarantined, its record says so by now.
+            if any(info.st_ino == inode or sandbox.overlaps(scratch, root)
+                   for root, inode in _reserved_scopes(records_dir)):
+                continue
+            if reason := _remove_scratch(scratch, seconds=_CLEAN_SCRATCH_SECONDS):
+                failures.append(reason)
+        except (BlockingIOError, FileNotFoundError):
+            continue  # A run uses it, or has removed it.
+        except OSError as exc:
+            failures.append(f"could not remove sandbox scratch {scratch}: {exc}")
+        finally:
+            if lock is not None:
+                os.close(lock)
+    return failures
 
 
 def _registered(checkout: Path, state: Path, tree: Path,
@@ -589,6 +730,7 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
             log: Callable[[str], None] | None = None) -> Prepared:
     """Verify the inputs and allocate private scratch for one run."""
     scratch = None
+    lock = None
     try:
         options = settings.section("tests") | project_tests(settings)
         if options.get("network", "deny") != "deny":
@@ -620,9 +762,12 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         if timeout <= 0:
             raise PolicyRefused("set a positive tests.timeout for isolated tests")
 
-        new = _private_directory(state, parent) / f"run-{uuid.uuid4().hex}"
-        new.mkdir(mode=0o700)
-        scratch = new
+        with _scratch_parent(_private_directory(state, parent)) as fd:
+            new = parent / f"run-{uuid.uuid4().hex}"
+            new.mkdir(mode=0o700)
+            scratch = new
+            lock = os.open(scratch.name, _DIR_FLAGS, dir_fd=fd)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         env = _environment(scratch, tool_path, developer, uv_install, bundle, venv, modules, links)
         denies = (*denies, *(pin.git_dir / name for name in ("hooks", "logs", "modules")))
         policy = sandbox.ExecPolicy(
@@ -646,7 +791,11 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
             except gitops.GitError as exc:
                 raise PolicyRefused(f"cannot verify the worktree: {exc}") from exc
 
-        return Prepared(sandbox.validate_request(request), scratch, verify)
+        validated = sandbox.validate_request(request)
+        # A caller using prepare directly can also drop the preparation without running it.
+        unlock = weakref.finalize(verify, os.close, lock)
+        lock = None
+        return Prepared(validated, scratch, verify, unlock)
     except gitops.SandboxQuarantineError:
         if scratch is not None:
             _remove_scratch(scratch)
@@ -659,13 +808,19 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         if scratch is not None:
             _remove_scratch(scratch)
         raise
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 def preflight(settings: Settings, worktree: Path, command: Command, *, log: Callable[[str], None]) -> None:
     """Check a tree that will go to the executor without a fresh baseline."""
     prepared = prepare(settings, worktree, command, log=log)
-    if reason := _remove_scratch(prepared.scratch):
-        raise PolicyRefused(reason)
+    try:
+        if reason := _remove_scratch(prepared.scratch):
+            raise PolicyRefused(reason)
+    finally:
+        prepared.unlock()
     gitops.check_quarantine(worktree)
 
 
@@ -683,16 +838,19 @@ def run(settings: Settings, worktree: Path, command: Command, *,
     try:
         result = sandbox.run(request, cancel=cancel, verify=prepared.verify)
     finally:
-        if result is None:
-            # The backend can leave a blocking record even if it raises before returning a result.
-            records = quarantine.check(request.record_directory, request.worktree or request.cwd,
-                                       write_roots=request.policy.write_roots)
-            keep_scratch = any(record.path.stem == request.execution_id for record in records)
-        else:
-            keep_scratch = result.quarantined and result.admitted
-        reason = ""
-        if not keep_scratch:
-            reason = _remove_scratch(prepared.scratch)
+        try:
+            if result is None:
+                # The backend can leave a blocking record even if it raises before returning a result.
+                records = quarantine.check(request.record_directory, request.worktree or request.cwd,
+                                           write_roots=request.policy.write_roots)
+                keep_scratch = any(record.path.stem == request.execution_id for record in records)
+            else:
+                keep_scratch = result.quarantined and result.admitted
+            reason = ""
+            if not keep_scratch:
+                reason = _remove_scratch(prepared.scratch)
+        finally:
+            prepared.unlock()
     if reason:
         result = replace(result, reason=f"{result.reason}; {reason}" if result.reason else reason)
     return result

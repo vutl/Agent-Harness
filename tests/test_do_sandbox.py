@@ -349,7 +349,7 @@ def test_worktree_guards_and_release(settings, account, monkeypatch, state, tty,
     gitops.merge_locally(settings, other_branch)
     assert (settings.root / "other").exists()
     if state == "running":
-        with pytest.raises(SystemExit, match="no longer quarantined"):
+        with pytest.raises(SystemExit, match="still alive"):
             cli.main(["quarantine", "release", "prior", "--note", "checked"])
         quarantine.finish(record)
     else:

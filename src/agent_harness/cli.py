@@ -511,13 +511,14 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
     run, status = pipeline(settings, task, plan_text=plan, run_id=args.run_id, planner=args.planner,
                            executor=args.executor, max_rounds=args.max_rounds, with_research=args.research,
                            tests_override=args.tests, sandbox_tests=not args.host_tests, explicit_host=args.host_tests)
-    print(f"run {run.id}: {status}; report {run.dir / 'report.md'}")
+    print(hostexec.reason_text(f"run {run.id}: {status}; report {run.dir / 'report.md'}"))
     if status == "blocked":
         try:
             meta = load_run(settings, run.id)
         except (FileNotFoundError, ValueError):
             meta = {}
-        print(f"blocked: {meta.get('reason') or meta.get('tests_summary') or 'see report'}")
+        reason = hostexec.reason_text(meta.get("reason") or meta.get("tests_summary") or "see report")
+        print(reason if reason.startswith("stopped:") else f"blocked: {reason}")
         if args.host_tests and not meta.get("blocked_by"):
             print(f"host tests: {hostexec.POLICY_LINE}")
         if meta.get("sandbox_policy"):
@@ -718,6 +719,13 @@ def cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
     runs = sorted((settings.state_dir / "runs").glob("*/run.json"))
     targets = [p for p in runs if args.all or p.parent.name in args.runs]
     skipped = False
+    try:
+        for reason in testbox.clean_scratch(settings):
+            print(hostexec.reason_text(reason))
+            skipped = True
+    except (OSError, ValueError) as exc:
+        print(hostexec.reason_text(f"skipped sandbox scratch: {exc}"))
+        skipped = True
     for path in targets:
         meta = json.loads(path.read_text(encoding="utf-8"))
         if meta.get("worktree") and Path(meta["worktree"]).exists():
@@ -727,14 +735,14 @@ def cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
                                       delete_branch=not keep_branch, force=args.force)
             except gitops.GitError as exc:
                 hint = "" if isinstance(exc, gitops.SandboxQuarantineError) else " (use --force to remove anyway)"
-                print(f"skipped {meta.get('id', path.parent.name)}: {exc}{hint}")
+                print(hostexec.reason_text(f"skipped {meta.get('id', path.parent.name)}: {exc}{hint}"))
                 skipped = True
                 continue
-            print(f"removed worktree {meta['worktree']}")
+            print(hostexec.reason_text(f"removed worktree {meta['worktree']}"))
     try:
         gitops.prune_worktrees(settings.root)
     except gitops.SandboxQuarantineError as exc:
-        print(f"skipped worktree pruning: {exc}")
+        print(hostexec.reason_text(f"skipped worktree pruning: {exc}"))
         return 1
     return 1 if skipped else 0
 
@@ -744,27 +752,58 @@ QUARANTINE_CHECK = ("before releasing a record, check that all processes of that
 
 
 def cmd_quarantine(args: argparse.Namespace, settings: Settings) -> int:
-    release = args.action == "release"
-    if release and (os.environ.get(hostexec.SURFACE_ENV) == "mcp" or not hostexec.tty_available()):
-        sys.exit("ah quarantine release requires a person at an interactive terminal")
+    action = args.action
+    if action and (os.environ.get(hostexec.SURFACE_ENV) == "mcp" or not hostexec.tty_available()):
+        sys.exit(f"ah quarantine {action} requires a person at an interactive terminal")
+    if action == "stop" and sys.platform != "darwin":
+        sys.exit("ah quarantine stop requires macOS")
+    if sys.platform == "darwin":
+        from .core import seatbelt
+
     try:
         records = testbox.blocking_records()
         for record in records:
-            if release:
+            if action:
                 if record.path.stem != args.id:
                     continue
+                if action == "stop":
+                    seatbelt.leftovers(record, stop=True)
+                    print(f"stopped: {args.id} remains quarantined")
+                    return 0
+                if record.state != "quarantined":
+                    raise ValueError("execution owner is still alive")
+                marker_dir = None
+                if sys.platform == "darwin":
+                    try:
+                        marker_dir, pids = seatbelt.leftovers(record, release=True)
+                    except seatbelt.NoMarkers as exc:  # else such a record could never be released
+                        pids = []
+                        print(hostexec.reason_text(f"warning: cannot tell which processes belong to it: {exc}"))
+                    if pids:
+                        raise ValueError(f"processes still alive, run ah quarantine stop {args.id} first")
                 print(QUARANTINE_CHECK)
                 quarantine.release(record, args.note)
                 print(f"released {args.id}")
+                if marker_dir is not None:
+                    for name in ("allow", "deny"):
+                        (marker_dir / name).unlink()
+                    marker_dir.rmdir()
                 return 0
             paths = [path for path, _ in record.scope or ()] or [record.worktree or "unknown"]
             age = max(0, int(time.time() - record.path.lstat().st_mtime))
-            print(f"{record.path.stem} {record.state} {age}s {record.reason or 'execution still active'} "
-                  + " ".join(map(str, paths)))
+            details = f"{record.path.stem} {record.state} {age}s {record.reason or 'execution still active'} "
+            details += " ".join(map(str, paths))
+            if sys.platform == "darwin":
+                try:
+                    _, pids = seatbelt.leftovers(record)
+                    details += " | live PIDs: " + (", ".join(map(str, pids)) or "none")
+                except (OSError, ValueError) as exc:
+                    details += f" | process inspection unavailable: {exc}"
+            print(hostexec.reason_text(details))
     except (OSError, ValueError) as exc:
-        sys.exit(f"ah quarantine: {exc}")
-    if release:
-        sys.exit(f"no blocking execution record {args.id!r}")
+        sys.exit(hostexec.reason_text(f"ah quarantine: {exc}"))
+    if action:
+        sys.exit(hostexec.reason_text(f"no blocking execution record {args.id!r}"))
     print(QUARANTINE_CHECK if records else "no blocking execution records")
     return 0
 
@@ -1101,9 +1140,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="remove even with uncommitted changes or commits that are not merged or pushed")
     p.set_defaults(func=cmd_clean)
 
-    p = sub.add_parser("quarantine", help="list blocking sandbox records or release one at a terminal")
+    p = sub.add_parser("quarantine", help="list blocking sandbox records, stop processes or release a record")
     p.set_defaults(func=cmd_quarantine)
-    release = p.add_subparsers(dest="action").add_parser("release")
+    actions = p.add_subparsers(dest="action")
+    actions.add_parser("stop").add_argument("id")
+    release = actions.add_parser("release")
     release.add_argument("id")
     release.add_argument("--note", required=True)
 

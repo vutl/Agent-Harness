@@ -14,8 +14,8 @@ from test_pipeline import fake_roles
 from test_seatbelt import _alive, eventually, kill_left_over
 from test_testbox import _DENIED, put, use_account_home
 
-from agent_harness import jobs, pipeline, testbox
-from agent_harness.core import quarantine, sandbox
+from agent_harness import cli, jobs, pipeline, testbox
+from agent_harness.core import hostexec, quarantine, sandbox
 from agent_harness.core.events import EventStore
 from conftest import git
 
@@ -203,6 +203,99 @@ for operation in (lambda: gitops.commit_if_staged(tree, "commit", settings),
                 kill_left_over(SimpleNamespace(records=home / testbox._RECORDS), int(marker.read_text()))
 
 
+def test_stop_and_release_orphan(settings, home, monkeypatch, capsys):
+    monkeypatch.setattr(hostexec, "tty_available", lambda: True)
+    monkeypatch.delenv(hostexec.SURFACE_ENV, raising=False)
+    records = home / testbox._RECORDS
+    records.parent.mkdir(parents=True, exist_ok=True)
+    tree = home / "tree"
+    tree.mkdir()
+    started = tree / "started"
+    source = Path(__file__).resolve().parents[1] / "src"
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from agent_harness.core import sandbox
+tree, records = map(Path, sys.argv[2:])
+worker = "import os, time; from pathlib import Path; Path('started').write_text(str(os.getpid())); time.sleep(45)"
+request = sandbox.ExecRequest((str(Path(sys.executable).resolve()), "-I", "-S", "-c", worker), tree,
+                              sandbox.ExecPolicy(write_roots=(tree,), timeout=50), "orphan", records)
+print(sandbox.run(request), flush=True)
+"""
+
+    def quarantine_command(*args):
+        options = cli.build_parser().parse_args(["quarantine", *args])
+        return options.func(options, settings)
+
+    args = [sys.executable, "-I", "-S", "-c", script, str(source), str(tree), str(records)]
+    with subprocess.Popen(["/bin/sleep", "45"]) as unrelated, subprocess.Popen(args, stdout=subprocess.PIPE) as owner:
+        try:
+            assert eventually(lambda: started.exists() and started.stat().st_size, seconds=12)
+            pid = int(started.read_text())
+            assert _alive(pid)
+            owner.kill()
+            assert owner.wait(timeout=5) == -signal.SIGKILL
+            marker_dir, = records.glob(".markers-orphan-*")
+            assert quarantine_command() == 0
+            assert f"live PIDs: {pid}" in capsys.readouterr().out
+            with pytest.raises(SystemExit, match="ah quarantine stop orphan"):
+                quarantine_command("release", "orphan", "--note", "checked")
+            assert _alive(pid)
+            assert quarantine_command("stop", "orphan") == 0
+            assert eventually(lambda: not _alive(pid))
+            assert unrelated.poll() is None
+            assert testbox.blocking_records(tree) and marker_dir.is_dir()
+            assert quarantine_command("release", "orphan", "--note", "checked") == 0
+            assert not testbox.blocking_records(tree) and not marker_dir.exists()
+        finally:
+            if owner.poll() is None:
+                owner.kill()
+            if started.exists() and started.stat().st_size:
+                kill_left_over(SimpleNamespace(records=records), int(started.read_text()))
+            unrelated.terminate()
+
+
+def test_clean_darwin_scratch(settings, home):
+    parent = settings.state_dir / "sandbox"
+    parent.mkdir(mode=0o700, parents=True)
+    scratch = parent / "leftover"
+    scratch.mkdir()
+    outside = put(home / "outside", "keep")
+    (scratch / "link").symlink_to(outside)
+    immutable = put(scratch / "immutable", "keep")
+    denied = put(scratch / "denied", "keep")
+    blocked = parent / "blocked"
+    blocked.mkdir()
+    tree = home / "tree"
+    tree.mkdir()
+    records = home / testbox._RECORDS
+    records.parent.mkdir(parents=True, exist_ok=True)
+    record = quarantine.begin(records, tree, "blocked", "a" * 64, write_roots=(blocked,))
+    quarantine.finish(record, reason="unknown processes")
+    fd = os.open(scratch, testbox._DIR_FLAGS)
+    try:
+        for _ in range(sys.getrecursionlimit() + 1):
+            os.mkdir("d", dir_fd=fd)
+            child = os.open("d", testbox._DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+    subprocess.run(["/bin/chflags", "uchg", immutable], check=True)
+    try:
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete", denied], check=True)
+        options = cli.build_parser().parse_args(["clean"])
+        assert options.func(options, settings) == 0
+        assert not scratch.exists() and blocked.is_dir()
+        assert outside.read_text() == "keep"
+    finally:
+        if immutable.exists():
+            subprocess.run(["/bin/chflags", "nouchg", immutable], check=True)
+        if denied.exists():
+            subprocess.run(["/bin/chmod", "-N", denied], check=True)
+
+
 def test_cancel_job_cleans_up_sandbox_and_detached_child(settings, home):
     source = Path(__file__).resolve().parents[1] / "src"
     probe = """
@@ -255,7 +348,7 @@ raise SystemExit(cli.main(sys.argv[4:]))
         assert jobs.status(settings, run_id)["state"] in ("cancelling", "cancelled")
         assert eventually(lambda: jobs.status(settings, run_id)["state"] == "cancelled", seconds=35)
         assert all(not _alive(pid) for pid in (owner, *pids))
-        assert eventually(lambda: not _alive(runner.pid), seconds=5)
+        runner.wait(timeout=5)
         meta = pipeline.load_run(settings, run_id)
         assert meta["status"] == "blocked" and meta["reason"] == "cancelled"
         assert tree.exists() and testbox.blocking_records(tree) == []

@@ -321,6 +321,11 @@ def _escape(char: str) -> str:
     return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
 
 
+def reason_text(text: object) -> str:
+    """A single line for logs, prompts and terminals, including visible tabs in worker-chosen names."""
+    return printable(str(text).replace("\t", "\\t"))
+
+
 def printable(text: Any, *, multiline: bool = False) -> str:
     """``text`` made safe to show in an approval prompt (terminal or web), **without deleting anything**: every
     control character (C0, DEL and C1, so the ESC that starts an ANSI/OSC/DCS/APC/PM/SOS sequence and the 8-bit

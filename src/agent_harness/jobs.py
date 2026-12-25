@@ -15,7 +15,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import IO, Any
@@ -91,8 +90,6 @@ def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: P
             path.unlink(missing_ok=True)
         raise
     _children[job_id] = process
-    # Reap the runner even if this session never polls again, so other sessions can see it has ended.
-    threading.Thread(target=process.wait, daemon=True).start()
     return meta
 
 
@@ -127,16 +124,17 @@ def status(settings: Settings, job_id: str) -> dict[str, Any] | None:
         return None
     meta = json.loads(raw)
     exit_file = directory / f"{job_id}.exit"
-    ended = exit_file.exists()  # asked first: later the process number may belong to somebody else
+    alive = _job_alive(meta)  # asked first: a job that ends in between has written its exit file
+    ended = exit_file.exists()  # and then its process number may belong to somebody else
     if ended:
         meta["exit_code"] = int(exit_file.read_text().strip() or -1)
     if meta.get("cancelled"):  # written by versions that did not wait for the job to end
         meta["state"] = "cancelled"
     elif meta.get("cancel_requested"):
-        meta["state"] = "cancelled" if ended or not _job_alive(meta) else "cancelling"
+        meta["state"] = "cancelled" if ended or not alive else "cancelling"
     elif ended:
         meta["state"] = "finished"
-    elif _job_alive(meta):
+    elif alive:
         meta["state"] = "running"
     else:
         meta["state"] = "lost"   # killed without writing an exit code
