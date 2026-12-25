@@ -834,14 +834,16 @@ def preflight(settings: Settings, worktree: Path, command: Command, *, log: Call
 
 
 def run(settings: Settings, worktree: Path, command: Command, *,
+        execution_id: str | None = None,
         cancel: sandbox.Cancellation | None = None, log: Callable[[str], None] | None = None) -> sandbox.ExecResult:
     """Run a test command once, leaving quarantined scratch in place."""
+    execution_id = uuid.uuid4().hex if execution_id is None else execution_id
     try:
-        prepared = prepare(settings, worktree, command, log=log)
+        prepared = prepare(settings, worktree, command, execution_id=execution_id, log=log)
     except gitops.SandboxQuarantineError as exc:
-        return sandbox.ExecResult("blocked", reason=str(exc), quarantined=True)
+        return sandbox.ExecResult("blocked", reason=str(exc), quarantined=True, execution_id=execution_id)
     except PolicyRefused as exc:
-        return sandbox.ExecResult("blocked", reason=str(exc))
+        return sandbox.ExecResult("blocked", reason=str(exc), execution_id=execution_id)
     request = prepared.request
     result = None
     try:
@@ -862,4 +864,4 @@ def run(settings: Settings, worktree: Path, command: Command, *,
             prepared.unlock()
     if reason:
         result = replace(result, reason=f"{result.reason}; {reason}" if result.reason else reason)
-    return result
+    return replace(result, execution_id=request.execution_id)

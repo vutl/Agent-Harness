@@ -49,9 +49,8 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "harness_do",
      "description": "Start a multi-model change in the background: plan, plan review, execute in a git worktree, "
                     "tests, code review and fix rounds. It costs many model calls. Returns a run id at once. "
-                    "An MCP job never runs the project's test command on the user's machine: when the project has "
-                    "a test command, the run ends blocked at once, with no model call and no approval request "
-                    "(host tests run only in a foreground `ah do` the user starts in their own terminal). "
+                    "Project tests use the sandbox on macOS 15.4 or later. With a test command and no available "
+                    "sandbox, the run ends blocked. Host tests require a foreground `ah do --host-tests`. "
                     "Projects without a test command run normally.",
      "inputSchema": {"type": "object", "properties": {
          "repo": _REPO,

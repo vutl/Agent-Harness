@@ -1,6 +1,7 @@
 """Real pipeline probes. Only the model calls and the account's home are substituted."""
 
 import contextlib
+import json
 import os
 import signal
 import socket
@@ -67,6 +68,10 @@ print("both denied")
     saved = quarantine._read(record)
     assert saved.state == "clean" and saved.worktree == tree.resolve()
     assert sandbox.EXECUTION_ID.fullmatch(record.stem) and len(saved.policy_hash) == 64
+    baseline, audited = [json.loads(line) for line in (run.dir / "sandbox.jsonl").read_text().splitlines()]
+    assert baseline["phase"] == "baseline" and audited["phase"] == "round"
+    assert audited["backend"] == "seatbelt" and audited["policy_hash"] == saved.policy_hash
+    assert audited["execution_id"] == record.stem
 
 
 def test_baseline_failure_then_pass(settings, home, monkeypatch):

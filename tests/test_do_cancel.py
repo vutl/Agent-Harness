@@ -19,11 +19,11 @@ def scratch(settings, tmp_path, monkeypatch):
     records = tmp_path / "records"
     records.mkdir(mode=0o700)
 
-    def prepare(settings, tree, command, *, log=None):
+    def prepare(settings, tree, command, *, log=None, execution_id=None):
         path = tmp_path / f"scratch-{len(paths)}"
         path.mkdir()
         paths.append(path)
-        request = SimpleNamespace(record_directory=records, worktree=tree, execution_id=path.name,
+        request = SimpleNamespace(record_directory=records, worktree=tree, execution_id=execution_id or path.name,
                                   policy=SimpleNamespace(write_roots=(tree, path)))
         return SimpleNamespace(scratch=path, request=request, verify=lambda: None,
                                unlock=lambda: None)

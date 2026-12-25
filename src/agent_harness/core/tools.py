@@ -52,9 +52,13 @@ SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|SSH_AUTH_SOC
 SAFE_ENV = re.compile(r"^(GIT_AUTHOR_|GIT_COMMITTER_)|^TOKENIZERS_PARALLELISM$", re.IGNORECASE)
 
 
+def secret_env_name(name: str) -> bool:
+    return bool(SECRET_ENV.search(name) and not SAFE_ENV.search(name))
+
+
 def scrub_env(env: dict[str, str]) -> dict[str, str]:
     """``env`` without secret-looking variables (see ``SECRET_ENV``), keeping the ``SAFE_ENV`` names."""
-    return {key: value for key, value in env.items() if SAFE_ENV.search(key) or not SECRET_ENV.search(key)}
+    return {key: value for key, value in env.items() if not secret_env_name(key)}
 
 DEFAULT_POLICY = {
     "read": "allow", "glob": "allow", "grep": "allow", "edit": "allow", "write": "allow",

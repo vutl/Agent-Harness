@@ -83,6 +83,7 @@ class ExecResult:
     quarantined: bool = False
     # This run reserved its write scope. A quarantined result without it reports an earlier run's quarantine.
     admitted: bool = False
+    execution_id: str = ""
 
 
 class Cancellation(Protocol):

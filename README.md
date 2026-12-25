@@ -57,7 +57,9 @@ The server uses your installed `ah`. Without one, it runs from GitHub with `uvx`
 - `harness_run`, `harness_runs`, `harness_status` and `harness_usage` report on them;
 - `harness_cancel` stops a run;
 - `harness_notifications` and `harness_send` talk to the always-on service (approvals stay with you, from a
-  terminal with `ah approve`; an MCP job never runs the project's test command: it ends `blocked`).
+  terminal with `ah approve`).
+
+`harness_do` runs project tests in the sandbox on macOS 15.4 or later.
 
 Only one run per project at a time (`[mcp] max_jobs`). Shipping and merging stay on the CLI.
 
@@ -328,14 +330,41 @@ has no blocking issues. A repository's own config cannot set it (it is ignored w
   warning, and limits and permissions can only get stricter (see "What a repository's config can change").
 - **There is not yet one central execution gate.** Today every place that starts a process is listed in an
   inventory (`docs/DESIGN.md`, "Host execution entry points", enforced by a test), each with the gate that covers
-  its path: the host-test gate (`core/hostexec.py`) for the repository's test command, the agent's permission
+  its path: the macOS sandbox for `ah do` tests, the host-test gate (`core/hostexec.py`) for explicit host tests,
+  the agent's permission
   policy (`core/shell_policy.py`) for an agent's shell tool, the vendor CLI's own sandbox and flags for Codex and
-  Claude workers, and an OS sandbox only where the Codex CLI applies one. Some rows have gate **none**: `git`,
+  Claude workers. Some rows have gate **none**: `git`,
   `gh`, `osascript` and `launchctl` run with a fixed argument vector and nothing else in front of them, and the
   table says so. S3 will put one central execution gate (and a sandbox) in front of all of them.
 - **Workers are not the coordinator.** The Claude Code session you talk to may use your plugins, MCP servers
   and personal tools. A worker the harness starts inherits none of them and gets only what the harness passes
   for its task (see "Claude workers" below).
+
+### Tests in the macOS sandbox
+
+`ah do` runs `[tests] command` in a worktree in the macOS sandbox by default. It needs macOS 15.4 or later.
+The sandbox denies network access. On Linux, `ah do` with a test command ends `blocked` unless you use
+`--host-tests`. Projects without a test command can run on either platform.
+
+Install test dependencies ahead of time in a bundle outside the checkout. Set `dependency_dir` in your user
+config, under `[tests]` or `[projects."<absolute checkout path>".tests]`. The sandbox reads the bundle.
+
+- **Python.** Create a virtual environment in `~/test-deps/my-python-project` and install pytest and your
+  test dependencies there. Set `dependency_dir = "~/test-deps/my-python-project"` and use
+  `command = "python -m pytest -q"`. With pytest in the bundle, CI also runs
+  `uv run -q --with pytest python -m pytest -q` offline.
+- **Node.** Install the project's dependencies with npm in `~/test-deps/my-node-project` so that it has a
+  `node_modules` directory. Set `dependency_dir = "~/test-deps/my-node-project"` and use
+  `command = "node --test"` for a project using Node's test runner.
+
+If processes survive 30 seconds of cleanup, the worktree stays quarantined. Use `ah quarantine` to list
+records, `ah quarantine stop <id>` to stop the listed processes, and `ah quarantine release <id> --note "checked"`
+to release a record after checking it. Release warns when a record has no process markers. Scratch removal
+is limited to 60 seconds in a run. `ah clean` continues with the rest of its cleanup.
+
+The sandbox has no compiler or POSIX semaphores. It can read the git object store, including previously
+committed secrets. Test output that redaction misses can reach the models. The test sandbox covers
+`ah do` tests only. `ah orchestrate`, goal resume, `ah serve`, and shipping remain outside it.
 
 ### Host tests need your approval
 
@@ -346,14 +375,16 @@ removed from its environment, but **not in a sandbox**. Git identity (`GIT_AUTHO
 kept. So it only runs when you allow it:
 
 - **Per run (a foreground `ah do`).** Before any model call, `ah do` prints `host tests need approval: ah approve <id>`
-  and waits (`[tests] approval_timeout`, default 1800 s). `ah approve <id>` needs an interactive terminal:
+  and waits when you pass `--host-tests` (`[tests] approval_timeout`, default 1800 s).
+  `ah approve <id>` needs an interactive terminal:
   it shows the repository, project id, run, base commit and the exact command, and you type
   `approve <id>`. Scripts, agents, MCP and the web page cannot approve (the page shows the request and says
   `approve from a terminal: ah approve <id>`; `ah deny <id>` works anywhere). The approval is
   bound to that run, base commit and command. On denial or timeout the run ends `blocked` with zero model
   calls. The report says `host tests ran unsandboxed, approved for this run (approval <id>)`.
 - **Always, for a project, in a foreground `ah do` at a terminal (user config only).** `[projects."<absolute path
-  of the checkout>".tests] unsandboxed = true`, optionally with `timeout = <seconds>` for that project's test
+  of the checkout>".tests] unsandboxed = true` applies with `--host-tests`. You can also set
+  `timeout = <seconds>` for that project's test
   runs. A repository cannot set the opt-in, and it counts only for the `ah do` you run yourself with a terminal on
   stdin: not for `ah orchestrate`, goal resume, `ah serve`, threads, background processes or MCP jobs, which
   ignore it. The opt-in is **bound to one command**: with `command = "..."` next to it in the same user-layer
@@ -361,13 +392,12 @@ kept. So it only runs when you allow it:
   recorded in your user config directory (`host-tests-optin/`, next to `config.toml`; `ah doctor` shows the path) and a
   different command asks for the per-run approval instead (pin the command in your user config for a guarantee;
   delete the record to accept a new one).
-- **MCP jobs never run host tests.** A job started through MCP (`harness_do`) with a project test command ends
-  `blocked` at once: no approval is requested, no model is called. Run `ah do` in your own terminal instead.
+- **MCP jobs use sandboxed tests.** Host tests require a foreground `ah do --host-tests`.
 - **Everything else stays blocked.** `ah orchestrate`, goal resume, `ah serve` jobs (CI fixes, shipping),
   chat turns, threads and background work can never hold an approval, and the opt-in does not apply to them:
   their test outcome is `blocked`, never `passed` (coding nodes end `env_blocked` with no model call; the
-  supervisor's merge tests and final verification end `blocked` too), with `[tests] baseline = false` as well,
-  until you run a sandbox. In `ah serve` chat sessions, interpreters, script runners and test runners
+  supervisor's merge tests and final verification end `blocked` too), with `[tests] baseline = false` as well.
+  In `ah serve` chat sessions, interpreters, script runners and test runners
   (`python*`, `node`, `uv run`, `npm`/`npx`/`yarn`/`pnpm`, `sh -c`, `go run|test`, `cargo run|test`, `make`, `ruby`,
   `perl`, `php`, `deno`, `bun`, `pytest`...) are denied, and any other shell command that asks can only be
   approved from a terminal with `ah approve <id>`: nobody at a terminal vouches for a chat tool call. That denial is
@@ -400,8 +430,7 @@ store, and a tty check cannot tell a person from a program that owns your termin
 chat tool, the web page or an MCP client from approving by accident. It does not stop an agent that has a shell
 as you: it can edit the approval store (`serve.db`) or your user config directly. The boundary against that is
 the **coordinator's own permission prompts** (the Claude Code or Codex session that holds your shell). Deny rules
-in that session help, but are defence in depth: a deny rule is a pattern, not a sandbox. The real fix is
-running tests in a sandbox (S3). The command shown in the prompt has control characters, ANSI escapes, bidi
+in that session help, but are defence in depth: a deny rule is a pattern, not a sandbox. The command shown in the prompt has control characters, ANSI escapes, bidi
 overrides, zero-width characters and line/paragraph separators removed, so it cannot redraw the screen or hide
 part of itself; `ah approve` also prints it on `/dev/tty`, so redirecting its output cannot hide it. The
 summary reminds you that the command **runs code the agents wrote in that worktree**: look at the changes, not
@@ -456,8 +485,7 @@ worker's own is never read. Your main checkout's git config is still yours and i
 
 - **Same-user processes.** A program running as you (an agent with a shell, a pty it drives) can edit the approval
   store (`serve.db`) or your user config. The typed confirmation is same-user trust, not proof that a person approved.
-- **Approved tests are unsandboxed** until S3: a test command you approve runs with your privileges, and it runs code
-  the agents wrote.
+- **Approved host tests** run with your privileges. They run code the agents wrote.
 - **Merged code is run by your own tooling.** A `Makefile`, `conftest.py`, package script or hook you merge runs the
   next time you or your tools use the checkout.
 - **Name lists** (interpreter and runner denial, the `ah chat --yes` carve-outs) are defence in depth.
@@ -553,9 +581,9 @@ The user config owns `[supervisor]`, including `approve_plan = "always"`,
 (or `"park"` to opt in to parking), and future goal caps.
 It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`, where `<id>`
 is the absolute path of the main checkout (`ah doctor` prints it). `unsandboxed = true` is the opt-in
-that lets a foreground `ah do` run the project's test command on this machine without asking (see
-Safety); a `command = "..."` in the same user-layer table binds that opt-in to exactly that command. The supervisor
-and `network` policies are stored for later slices.
+that lets a foreground `ah do --host-tests` run the project's test command without asking. A `command = "..."`
+in the same user-layer table binds that opt-in to exactly that command. The supervisor policy
+is stored for a later slice. The sandbox requires `network = "deny"`.
 
 ## Development
 

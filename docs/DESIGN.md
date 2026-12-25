@@ -165,8 +165,8 @@ timer merges duplicates and drops stale notes.
 - **Credentials.** API keys live only in the service process. Tool subprocesses get a scrubbed
   environment. A later option is a credential-injecting proxy for agents that must call
   authenticated APIs.
-- **Host tests.** `[tests] command` is repository-supplied code that runs on the host, unsandboxed,
-  with a scrubbed environment (`core/hostexec.py`). It runs only with (a) the user-layer opt-in
+- **Host tests.** A foreground `ah do --host-tests` runs repository-supplied code with a scrubbed
+  environment and the user's privileges (`core/hostexec.py`). It runs only with (a) the user-layer opt-in
   `[projects."<project id>".tests] unsandboxed = true`, where the project id is the resolved absolute
   path of the main checkout (not `[project] name`, which a repository sets), **honoured only inside a
   foreground `ah do` run** (`hostexec.foreground_run`, entered by `pipeline.pipeline` on the thread
@@ -179,9 +179,8 @@ timer merges duplicates and drops stale notes.
   `ah serve` (CI fix, `on_ship`, chat) and the orchestrate path (goal baseline, node tests,
   `integrate.merge_node`, `integrate.final_verify`) never hold one: they are `blocked`, never `passed`, with
   `[tests] baseline = false` and with the opt-in set too: the opt-in is a convenience for the person at the
-  terminal, not a standing permission for unattended work. An MCP job never runs host tests either:
-  `request_run_approval` raises `HostTestsRefused` at once when `AGENT_HARNESS_SURFACE=mcp` (the run ends
-  `blocked`, no model call, no approval row). A pending approval is expired when its run ends for any
+  terminal, not a standing permission for unattended work. MCP jobs use the test sandbox.
+  `request_run_approval` refuses on the MCP surface. A pending approval is expired when its run ends for any
   reason (a `finally` in `pipeline.pipeline`) and when `ah do` gets SIGTERM while waiting: the handler sets
   SIGTERM to `SIG_IGN` first and the wait becomes a refusal, so a second SIGTERM cannot cut the cleanup
   short; the previous handler comes back (`hostexec.restore_sigterm`) only after the blocked status and the
@@ -364,7 +363,7 @@ Gate words: **hostexec** (`core/hostexec.py`: per-run approval, or the user-laye
 `ah do` only), **OS sandbox** (a sandbox the operating system enforces), **allowlist** (a
 list of what may run: command policy, tool set or fixed argument vector), **none** (nothing stands between the
 caller and the process except the fixed argument vector or the hardening named in the row). Existing callers use
-the vendor CLI's OS sandbox where the table says so. H12 is an unwired core.
+the vendor CLI's OS sandbox where the table says so. H12 is the sandbox used by `ah do`.
 
 | ID | Module | Runs | Gate | Still open |
 | --- | --- | --- | --- | --- |
@@ -372,14 +371,14 @@ the vendor CLI's OS sandbox where the table says so. H12 is an unwired core.
 | H2 | `engines.py` (`run_cli`) | `codex exec` and `claude -p` workers: planner, executor, reviewers, research, fixer | OS sandbox for Codex (role `sandbox`: read-only, or workspace-write for executors; `--ignore-user-config`; project MCP servers disabled; no `--add-dir` into the git dir); allowlist for Claude (`--permission-mode`, `--allowedTools` from `[claude_tool_sets]` with no `Bash` at all, `--tools` likewise, `--restricted`, `--strict-mcp-config`; writes outside the cwd and into `.git` refused); `-c notify=[]` for Codex; a Codex worker is not started (`WorkerBlocked`, run status `blocked`) when `[codex] ignore_user_config = false` and a `.codex/` exists in the main checkout or the worktree; project MCP servers are disabled with bare-key `-c mcp_servers.<name>={...enabled = false}` overrides (a quoted key is not honoured by Codex 0.179.0; a project server whose name is not `[A-Za-z0-9_-]+` makes the worker `blocked`); with `--ignore-user-config` Codex 0.179.0 itself loads no project-local config, hooks, MCP servers or notify (probed); the prompts a Claude worker gets (`fix_ci`, PR review) carry the failing log and the diff the harness computed and tell it to run nothing | Claude has no OS sandbox, and managed (organisation) plugins still load in a worker. A user config can widen a role (`danger-full-access`, `bypassPermissions`); the repository layer cannot |
 | H3 | `engines.py` (`_rev_parse_path`) | `git rev-parse --git-common-dir` for the `--add-dir` guard; skipped when there is nothing to check | none (read-only plumbing; no longer a spawn site of its own: it calls `gitops.git_process` (H1), so in a worktree it is pinned to the registered git directory and refuses a tampered `.git` with `GitTamperError`) | nothing known beyond H1 |
 | H4 | `core/tools.py` (`tool_bash`, `tool_grep`) | a shell command the model chose (`ah serve` chat sessions, `ah chat`, `engine = "api"` roles); `rg` with a fixed argument vector | allowlist (`core/shell_policy.py`: only read-only git and listing commands run unasked; test runners, installs, `git push`, `rm -rf` and anything unparsed ask; in `ah serve` chat sessions interpreters, script runners and test runners are denied (a name list: defence in depth, not a guarantee) and every other `ask` is approvable only from a terminal; `ah chat --yes` answers only an `edit` or `write` the policy asks about that is not a protected path, never a shell command (asked at a terminal, refused unattended), and its "a = always" stores an exact-match rule with glob characters escaped, never for a protected path, an interpreter, script runner or test runner, and matched against the raw command it was made from (never the quote-stripped argument join); a bash command over 4000 characters or 60 lines, or with control, invisible, format or blank-looking characters, is denied, never asked about; an approval shows every line of the command numbered, with printable ASCII (0x20 to 0x7e) **verbatim** (a backslash, a quote or a `[` is never escaped or doubled, so shell quoting reads as it runs) and the display's own markers made only of characters outside ASCII, which can never appear as themselves because every non-ASCII character of the command is itself a marker: a tab as `⟨TAB⟩`, any other character as `⟨U+034F⟩` (uppercase hex, 4 to 6 digits: combining marks, look-alike letters, right-to-left letters, and even `⟨` or `⟦` are not denied, only marked), runs of 3+ spaces and trailing spaces as `⟦N spaces⟧`, more than two empty lines as `⟦N blank lines⟧`, a line over 100 command characters wrapped onto rows with `+` in the prefix (never cut and never inside a marker, so the terminal never wraps a row itself and a row ending in `\` is not a continuation); a legend line above the command (`⟨…⟩ and ⟦…⟧ are added by ah; everything else is the command exactly`) says so, in `ah approve`, `ah chat` and the host-tests summary; the footer's first line of a bash or host-tests command is marked the same way, and its counts describe the stored call; environment = `gitops.git_environment(root)` (in a session's harness worktree the pinned `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` after the `.git` check, `GIT_LITERAL_PATHSPECS=1`; a tampered worktree, a populated gitlink or a missing pin makes `tool_bash` return an error and run nothing, never run unpinned) scrubbed of secrets, plus `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` that force `diff.ignoreSubmodules=all`, `submodule.recurse=false`, `status.submoduleSummary=false`, `core.fsmonitor=`, `core.hooksPath=/dev/null`, `push.recurseSubmodules=no`, `fetch.recurseSubmodules=no` and `safe.bareRepository=explicit` (git never discovers a bare repository a worker wrote into a subdirectory) for every `git` the command starts (git then never looks inside a submodule, unless `.gitmodules` says `ignore = none` for it, which is why a populated gitlink blocks the worktree; the list is shared with H1 and H7, `gitsafe.GIT_SAFE_CONFIG`), and the policy asks about any git argument that mentions a submodule or is `-c`, `-C`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`, `--ignore-submodules…` or `--recurse…`, **or an abbreviation of such a long option** (git accepts any unambiguous prefix on a parse-options command, so `--ignore-=none` is `--ignore-submodules=none` and would look inside a submodule: a long option whose name, two characters or more after `--`, is a prefix of one of them asks: `--op` is `--open-files-in-pager` in `git grep`, `--ou` is `--output`; a bundled short option with `O` on `git grep`, `-lOsh`, asks too), **and about `git add -u`/`--update` and `git commit -a`/`--all` (they refresh every tracked gitlink)**; timeout and process-group kill) | no OS sandbox: a command the user approves, or a policy the user relaxed, runs with the user's privileges, and a program the name list does not know (one the repository ships, `find -exec`, a git alias) is not caught by the denial, only by the terminal approval |
-| H5 | `pipeline.py` (`_run_test_command`) | `[tests] command` with `shell=True` in a run worktree: baseline, fix rounds, orchestrate integration, serve CI fix and ship | hostexec (per-run approval bound to run, base and command, or the opt-in in a foreground `ah do` only; refused when the run's pinned base cannot be read; scrubbed environment; only under the run's worktrees) | no OS sandbox; an agent running as the same user can still edit the approval store or the user config. S3 is the fix |
+| H5 | `pipeline.py` (`_run_test_command`) | `[tests] command` with `shell=True` in a run worktree: baseline and fix rounds of `ah do --host-tests`, orchestrate integration, serve CI fix and ship (`ah do` without the flag uses H12) | hostexec (per-run approval bound to run, base and command, or the opt-in in a foreground `ah do` only; refused when the run's pinned base cannot be read; scrubbed environment; only under the run's worktrees) | no OS sandbox; an agent running as the same user can still edit the approval store or the user config. Without `--host-tests`, `ah do` runs its tests through H12 |
 | H6 | `serve.py` | `osascript` for desktop notifications (fixed argument vector, text JSON-quoted) | none (fixed argument vector) | nothing known. The service reaches H1, H2 (fixer role), H4 (chat sessions), H5 (always blocked there) and H7 through the rows above |
 | H7 | `ship.py` | `gh` (auth status, `pr` list, create, checks, view, diff, review, merge, and `run` list and view) | none (fixed argument vector; runs only from `ah ship`/`ah review`/`ah merge` or an approved serve action, with the user's own `gh` login; the base and remote names pass `gitops.check_ref` first; `gh` starts git in its cwd and cannot be given `-c`, so it always runs with `gitops.git_environment`: in a worktree the same pinned `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` after the same `.git` check, and everywhere the submodule and hook settings of H1 (`gitsafe.GIT_SAFE_CONFIG`: `diff.ignoreSubmodules=all`, `submodule.recurse=false`, `status.submoduleSummary=false`, `core.fsmonitor=`, `core.hooksPath=/dev/null`, `push.recurseSubmodules=no`, `fetch.recurseSubmodules=no`, `safe.bareRepository=explicit`) through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, any inherited `GIT_CONFIG_*`/`GIT_CONFIG_PARAMETERS` replaced, and `GIT_LITERAL_PATHSPECS=1`; `gh` keeps the worktree as its cwd, because `gh pr merge --delete-branch` also deletes the local branch and must not do that in the main checkout) | nothing known beyond the user's `gh` permissions |
 | H8 | `jobs.py` | the MCP job runner `python -P -E -m agent_harness.jobs`, which starts `python -P -E -m agent_harness.cli do`, `review` or `research` (the `ah serve` LaunchAgent and `mcp.py` build the same `-P -E` command line) | allowlist (the MCP tools build the argument vector from fixed words, a run id and task files; `-P` keeps the repository, the job's cwd, off `sys.path` and `-E` ignores `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`...; see "Python launch environment" below; one job slot; `AGENT_HARNESS_SURFACE=mcp`) | a job never runs host tests (`request_run_approval` refuses at once, no approval row) and never takes the opt-in shortcut; `ah approve` refuses an MCP surface |
 | H9 | `cli.py` | `<codex or claude> --version` (`ah doctor`), `launchctl load`/`unload` (`ah serve --install`), `webbrowser.open` (`--open`) | none (fixed argument vector; started by the user's own command; binary paths come from the user layer only) | nothing known |
 | H10 | `serve.py` (`launch_agent`) | the macOS LaunchAgent that `ah serve --install` (H9) writes: launchd keeps `python -P -E -m agent_harness.cli serve` running, with the repository as its working directory | none (fixed argument vector built by `launch_agent`; `-P` keeps the repository, the service's cwd, off `sys.path` so a planted `agent_harness/` there cannot run, and `-E` ignores the `PYTHON*` variables; installed only by the user's own command) | the service then runs unattended with the user's privileges and reaches H1, H2, H4, H6 and H7 (never host tests); it is as trusted as the user config that configures it |
-| H11 | `mcp.py` (`_start`) | the argument vector of an MCP job: `python -P -E -m agent_harness.cli do`, `review` or `research` plus a run id and task/plan files the server wrote; the job itself is started through H8 | allowlist (fixed words, a generated run id and files the server created exclusively under the state directory; `-P -E`; one job slot, `[mcp] max_jobs`; `AGENT_HARNESS_SURFACE=mcp`, which also makes `ah approve` refuse) | the client's task text is a prompt for agents, not a command, but agents it drives reach H1 and H2; a job never runs host tests, so a repository with a test command ends `blocked` |
-| H12 | `core/seatbelt.py` (`_launch`) | the isolated Python launcher, `/usr/bin/sandbox-exec`, the fixed shell trampoline and the requested argv. The backend self-test uses the same path | OS sandbox (default-deny Seatbelt profile, cleared bootstrap port, host-verified per-run markers and a release barrier) | private macOS APIs, hard-link scan and process cleanup race limits. No existing caller reaches this entry |
+| H11 | `mcp.py` (`_start`) | the argument vector of an MCP job: `python -P -E -m agent_harness.cli do`, `review` or `research` plus a run id and task/plan files the server wrote; the job itself is started through H8 | allowlist (fixed words, a generated run id and files the server created exclusively under the state directory; `-P -E`; one job slot, `[mcp] max_jobs`; `AGENT_HARNESS_SURFACE=mcp`, which also makes `ah approve` refuse) | the client's task text is a prompt for agents, not a command, but agents it drives reach H1 and H2; a job never runs host tests: its test command runs through H12, or the run ends `blocked` |
+| H12 | `core/seatbelt.py` (`_launch`) | the isolated Python launcher, `/usr/bin/sandbox-exec`, the fixed shell trampoline and the requested argv. The backend self-test uses the same path | OS sandbox (default-deny Seatbelt profile, cleared bootstrap port, host-verified per-run markers and a release barrier) | private macOS APIs, hard-link scan and process cleanup race limits. Reached by the tests of `ah do` through `testbox.py`, also in MCP jobs |
 
 ### Sandbox core (S3a-1 slice 1)
 
@@ -450,13 +449,16 @@ An admission deletes older `clean` records. Records are atomically replaced and 
 under a lock with a five-second acquisition deadline. `running` becomes `clean` after verified cleanup or
 `quarantined` when cleanup is doubtful. A failed clean write triggers a quarantine write. A lock timeout during finish
 leaves the running record in place. A stale owner blocks its scope. An unreadable or older active record with unknown
-scope blocks all queries. A person can release a quarantined record with a note. Slice 3 wires `check` into commit,
-merge, cleanup, resume and removal.
+scope blocks all queries. The harness checks quarantine before staging and committing, merging, resuming, cleaning,
+and removing worktrees. It also checks before shipping. `ah quarantine` lists records. `ah quarantine stop <id>`
+stops processes using their markers. `ah quarantine release <id> --note "checked"` releases a record after inspection.
+Release warns when the record has no markers.
 
-### Test policy (S3a-1 slice 2)
+### Test policy
 
-No command uses the policy yet. `testbox.py` builds one sandbox request for a test command in a harness worktree, or
-refuses. A refusal never falls back to a run on the host.
+`ah do` uses this policy for baseline and round tests, including MCP jobs. `testbox.py` builds one sandbox request
+for each test command in a harness worktree. A refusal blocks the run. On Linux, `ah do` with a test command is
+`blocked` unless `--host-tests` is given.
 
 **Rules.** Each has one function that applies it. New code uses that function instead of a check of its own.
 
@@ -482,21 +484,36 @@ Codex accounts, the token files of its gateways and providers, and the usual var
 configured tool or credential path that leads through a worker's worktree, or a worktree of another project that was
 placed around the records or the scratch of this one.
 
-**Secrets in git.** The whole object store is readable: a secret that was ever committed or only staged, in any
-worktree, stays readable until git prunes it. The common git config is readable too. The missing network does not
-contain such a secret, because test output goes back to the models that work on the task. Slice 3 redacts secrets it
-recognises, which is no guarantee. Revoke a secret that has been in the repository.
+**Secrets in git.** The whole object store is readable. A secret that was ever committed or even staged stays
+readable until git prunes it. The common git config is readable too. A test can print those secrets. Output that
+redaction misses can reach the models. Revoke a secret that has been in the repository.
 
 **Records.** Execution records live in `~/.local/state/agent-harness/sandbox/records`, one directory for all projects of
 the user, so a run sees every other run's reservation and quarantine. An unreadable record there therefore blocks every
 project.
 
+**Audit and redaction.** `sandbox.jsonl` in the run directory records each sandbox execution or refusal with mode
+0600. It records the execution id, command hash, redacted command, policy and result. The execution id links
+the audit entry to its sandbox record when that record exists. Audit write failures are logged and the test
+result still applies.
+
+The harness redacts captured test output before writing the log or deriving summaries. It also redacts test
+commands and diagnostics before recording or showing them. This applies to the host test log and summaries too.
+It takes the values of secret-named environment variables of the harness and ignores values shorter than
+eight characters. It recognises common token shapes, private key blocks and URL passwords. A redacted test
+id is treated as a new failure. Redaction is a safety net, not a security boundary. It cannot recognise all
+secrets, especially when a test transforms them.
+
+**Job states.** Cancellation moves a background job from `running` to `cancelling` while its runner cleans up.
+The slot stays occupied until the runner exits and the job becomes `cancelled`. A policy refusal or an
+uncertain cleanup blocks the pipeline run. The execution record can keep its worktree quarantined after exit.
+
 **What a run leaves behind.** Files a run leaves in the worktree stay there, ignored ones included. A bytecode file it
 planted under `__pycache__` runs in any Python that does not honour `PYTHONPYCACHEPREFIX`: in a later sandboxed run one
 started with `-E` or `-I`, and outside the sandbox any Python a person starts in that worktree. The worker could have
 written the same file before the test. Scratch is removed after verified cleanup and retained for quarantined results.
-A test can prevent the removal with a file flag, an access control list or very deep directories. The result then names
-the directory that is left.
+A run spends at most 60 seconds removing scratch. `ah clean` proceeds with its other cleanup. A test can prevent
+the removal with a file flag, an access control list or very deep directories. The result names the directory left.
 
 **Limits.** 4096 open files per process, 1 GiB per file, 256 processes, and 5 GiB of free disk space that a run leaves
 alone. The free space is checked every few milliseconds, so a run can use a little of it before it is stopped.
@@ -510,14 +527,13 @@ checkout that lies outside the home directory still fails with EPERM.
 project's user test table. A dependency bundle can provide a read-only venv, `node_modules`, or both. The user
 provisions the bundle and keeps it current. The policy performs no lock-file verification. A bounded, symlink-free walk
 blocks mutable dependency environments with untracked or ignored entries. Dependency symlinks must resolve into the
-bundle. uv operates offline and `uv run --with` requires cached dependencies.
+bundle. uv operates offline. CI runs `uv run -q --with pytest python -m pytest -q` with pytest in the bundle.
 
 **Environment and limits.** The child receives a constructed environment with a scratch home, temporary directory,
 caches, Python bytecode prefix and neutral git identity. A tool installation or bundle is granted as a whole: another
 checkout inside it is readable. The policy uses the configured test timeout, captures up to 4 MiB, and requests a 1 GiB
 file limit and 4,096 open files subject to the hard limits. Seatbelt denies network access and POSIX semaphores,
-including those needed by `multiprocessing.Queue`. Xcode compiler support is out of scope. Developer-directory reads
-alone are insufficient for Xcode's compiler.
+including those needed by `multiprocessing.Queue`. The sandbox has no compiler support.
 
 **Open paths (what the hotfix did not close; B2 is closed by the change that follows it, the rest stays open).**
 
@@ -588,8 +604,8 @@ alone are insufficient for Xcode's compiler.
   store) or your user config. The tty check on `ah approve` stops scripts, chat tools, the web page and MCP clients
   from approving by accident; it is not proof that a person approved. The boundary is the coordinator's own
   permission prompts, and those are patterns, not a sandbox.
-- **Approved tests are unsandboxed.** A test command you approve (or opt in to) runs with your privileges and runs
-  code the agents wrote; the approval summary says so. S3 (a real sandbox) is the fix.
+- **Approved host tests.** A test command you approve or opt in to runs with your privileges. It runs code
+  the agents wrote.
 - **Merged code runs under your own tooling.** What you merge (a hook, a `Makefile`, a `conftest.py`, a package
   script) runs the next time you or your tools use the checkout. The harness refuses protected paths and agent
   or shell configuration in a branch, but it cannot judge every file that something may one day execute.
@@ -617,7 +633,7 @@ its environment and exports `PYTHONSAFEPATH=1` before it starts `ah`; for the `u
 
 Callers that start no process themselves reach these rows:
 
-- **`ah do` (foreground, at a terminal):** H1, H2, H5. Host tests need this run's approval, or the opt-in.
+- **`ah do` (foreground, at a terminal):** H1, H2, H5, H12. `--host-tests` needs this run's approval or the opt-in.
 - **`ah orchestrate`, `ah goal resume`:** H1, H2 (workers through `backends/coding.py` and `pipeline.execute`), H5 for
   the goal baseline, node tests, `integrate.merge_node` and `integrate.final_verify`: always `blocked`, with the
   opt-in set or not.
@@ -625,8 +641,6 @@ Callers that start no process themselves reach these rows:
 - **MCP (`harness_do`, `harness_review`, `harness_research`):** H11 builds the command, H8 starts it, then the
   rows of the command it starts.
 - **`ah serve --install` (LaunchAgent):** H9 writes and loads it; the service it keeps running is H10.
-  `harness_do` never runs host tests: with a project test command the run ends `blocked` at once, before any model
-  call, without asking for an approval.
 - **`ah chat`, `engine = "api"` roles:** H4.
 - **`mcp.py`, `config.py`, `web.py`:** no process of their own. `mcp.py` starts jobs through H8 (H11), `config.py`
   asks git through H1. `supervisor.py`, `integrate.py` and `backends/coding.py` reach H1, H2 and H5 as listed above.
