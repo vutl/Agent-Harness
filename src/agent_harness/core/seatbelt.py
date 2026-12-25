@@ -228,17 +228,25 @@ def _signal_generation(pid: int, version: int, sig: int) -> bool:
     return error == 0
 
 
-def available() -> bool:
-    global _SELF_TEST_FAILURE, _SELF_TESTS
-    if sys.platform != "darwin" or not os.access(SANDBOX_EXEC, os.X_OK):
-        return False
+def _prerequisite_failure() -> str:
+    if sys.platform != "darwin":
+        return "Seatbelt requires macOS 15.4 or later"
+    if not os.access(SANDBOX_EXEC, os.X_OK):
+        return f"cannot execute {SANDBOX_EXEC}"
     try:
         check, _ = _sandbox_api()
         if check(os.getpid(), None, 0) != 0:
-            return False
+            return "already inside a sandbox"
         _audit_signal()
-    except (OSError, AttributeError, ValueError):
-        return False
+    except (OSError, AttributeError, ValueError) as exc:
+        return f"Seatbelt private API unavailable: {exc}"
+    return ""
+
+
+def unavailable_reason() -> str:
+    global _SELF_TEST_FAILURE, _SELF_TESTS
+    if reason := _prerequisite_failure():
+        return reason
     before = _SELF_TESTS
     with _SELF_TEST_LOCK:
         # Only success lasts, because a busy or full host can recover. Who waited here shares the result.
@@ -248,7 +256,11 @@ def available() -> bool:
             except Exception as exc:
                 _SELF_TEST_FAILURE = f"{type(exc).__name__}: {exc}"
             _SELF_TESTS += 1
-        return not _SELF_TEST_FAILURE
+        return f"Seatbelt self-test failed: {_SELF_TEST_FAILURE}" if _SELF_TEST_FAILURE else ""
+
+
+def available() -> bool:
+    return not unavailable_reason()
 
 
 def _runtime() -> tuple[Path, ...]:
@@ -394,6 +406,7 @@ class _Output:
             self._stop.set()
             self._reader.join()  # The reader only uses nonblocking I/O and a short poll.
         result = replace(result, **self.result())
+        result = replace(result, cut=len(self.head) if result.truncated else None)
         if not complete:
             reason = "sandbox output capture ended before EOF"
             if result.reason:
@@ -495,11 +508,15 @@ class _Hunt:
             return True
         return False
 
-    def _outside(self, pid: int, process: quarantine.Identity) -> bool:
-        """Kill it unless the markers show that it does not belong to the run."""
+    def _pair(self, pid: int) -> tuple[int, int]:
         pair = _marker_pair(pid, self.markers)
         if pair == (0, 1):
             pair = _marker_pair(pid, self.markers)  # one that confines itself in between looks like this once
+        return pair
+
+    def _outside(self, pid: int, process: quarantine.Identity) -> bool:
+        """Kill it unless the markers show that it does not belong to the run."""
+        pair = self._pair(pid)
         if pair == (0, 1):
             if self._kill(pid, process):  # so it was this process that the markers were checked for
                 self.ours.add(process.number)
@@ -545,6 +562,72 @@ class _Hunt:
                 self.ended.add(process.number)  # its children are in the next list
         self.busy = busy
         return not (quick or busy)
+
+    def remaining(self, deadline: float, *, stop: bool) -> list[int]:
+        """Without the original launch identity, require fresh marker evidence for each generation."""
+        found = []
+        self.busy = False
+        for pid in _own_pids():
+            if time.monotonic() >= deadline:
+                raise OSError("process enumeration exceeded cleanup deadline")
+            generation = quarantine._darwin_idversion(pid)
+            if generation is None:
+                self.busy |= not quarantine._darwin_exited(pid)
+                continue
+            pair = self._pair(pid)
+            if quarantine._darwin_idversion(pid) != generation:
+                self.busy = True
+            elif pair == (0, 1):
+                found.append(pid)
+                if stop:
+                    _signal_generation(pid, generation, signal.SIGKILL)
+            elif pair not in {(0, 0), (1, 1)}:
+                raise OSError("unexpected Seatbelt marker result")
+        return sorted(found)
+
+
+def _marker_prefix(execution_id: str) -> str:
+    return f".markers-{execution_id}-"
+
+
+def leftovers(record: quarantine.Record, *, stop: bool = False, release: bool = False) -> tuple[Path, list[int]]:
+    """Inspect a single execution, optionally stopping it or checking that it can be released."""
+    if sys.platform != "darwin":
+        raise ValueError("sandbox process inspection requires macOS")
+    if record.worktree is None or not quarantine.EXECUTION_ID.fullmatch(record.path.stem):
+        raise quarantine.NoMarkers("unreadable or invalid execution record")
+    if stop and (record.state != "quarantined" or quarantine.process_start(record.owner_pid) == record.owner_start):
+        raise ValueError("execution owner is still alive")
+    directory = record.path.parent
+    quarantine._directory(directory)
+    prefix = _marker_prefix(record.path.stem)
+    # mkdtemp adds eight characters. An execution id can itself contain hyphens.
+    matches = [path for path in directory.iterdir() if path.name.startswith(prefix)
+               and len(path.name) == len(prefix) + 8]
+    if len(matches) != 1:
+        raise quarantine.NoMarkers("marker directory is missing" if not matches else "ambiguous marker directories")
+    marker_dir = matches[0]
+    try:
+        quarantine._directory(marker_dir)
+        markers = marker_dir / "allow", marker_dir / "deny"
+        for marker in markers:
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode) or not quarantine._private(info, 0o600):
+                raise ValueError("invalid marker")
+    except (OSError, ValueError) as exc:
+        raise quarantine.NoMarkers("markers are missing or not private to the user") from exc
+    hunt = _Hunt(markers, None)
+    deadline = time.monotonic() + _CLEANUP_SECONDS
+    empty = 0
+    while time.monotonic() < deadline:
+        found = hunt.remaining(deadline, stop=stop)
+        if not stop and (found or not release):
+            return marker_dir, found
+        empty = 0 if found or hunt.busy else empty + 1
+        if empty == 2:
+            return marker_dir, []
+        time.sleep(0.01)
+    raise OSError("could not confirm that sandbox processes ended before the cleanup deadline")
 
 
 @contextmanager
@@ -707,7 +790,8 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
     ):
         return replace(result, reason="record directory or write root overlaps trusted launcher files")
     record = quarantine.begin(request.record_directory, request.worktree, request.execution_id, digest,
-                              write_roots=request.policy.write_roots, cancel=cancel)
+                              write_roots=request.policy.write_roots, cancel=cancel,
+                              project_directory=request.project_directory)
     result = replace(result, admitted=True)
     cleanup_reason = ""
     marker_dir = None
@@ -718,9 +802,9 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
         if cancel is not None and cancel.is_set():
             raise _Cancelled
         if short := _shortage(request.policy):
-            raise ValueError(short)
+            raise ValueError(f"stopped: {short}")
         processes, full = _process_limits(request.policy.rlimits.processes)
-        marker_dir = Path(tempfile.mkdtemp(prefix=".markers-", dir=request.record_directory))
+        marker_dir = Path(tempfile.mkdtemp(prefix=_marker_prefix(request.execution_id), dir=request.record_directory))
         markers = marker_dir / "allow", marker_dir / "deny"
         for path in markers:
             path.touch(mode=0o600, exist_ok=False)
@@ -782,8 +866,10 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
                     cleanup_reason = cleanup_reason or "could not complete sandbox cleanup"
                 finally:
                     if child is not None and child.status_lost:
-                        result = replace(result, status="blocked", exit_code=None,
-                                         reason="sandbox child exit status was lost")
+                        lost = "sandbox child exit status was lost"
+                        if result.reason.startswith("stopped:"):
+                            lost = f"{result.reason} ({lost})"
+                        result = replace(result, status="blocked", exit_code=None, reason=lost)
                     elif started:
                         result = replace(result, exit_code=process.returncode)
                     result = output.finish(result)
@@ -805,7 +891,9 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
                     path.unlink()
                 marker_dir.rmdir()
     if cleanup_reason:
-        if result.reason:
+        if result.reason.startswith("stopped:"):
+            cleanup_reason = f"{result.reason} ({cleanup_reason})"
+        elif result.reason:
             cleanup_reason = f"{cleanup_reason} ({result.reason})"
         result = replace(result, status="blocked", reason=cleanup_reason, quarantined=True)
     return replace(result, duration=time.monotonic() - start)
@@ -822,7 +910,8 @@ def run(request: ExecRequest, *, cancel: Cancellation | None = None,
         blocking = quarantine.check(request.record_directory, request.worktree, write_roots=request.policy.write_roots)
         if blocking:
             quarantined = any(record.state == "quarantined" for record in blocking)
-            reason = "write scope has an active or quarantined execution record"
+            ids = ", ".join(record.path.stem for record in blocking)
+            reason = f"write scope has an active or quarantined execution record ({ids})"
         elif cancel is not None and cancel.is_set():
             return ExecResult("cancelled", backend="seatbelt", policy_hash=digest, duration=time.monotonic() - start)
         elif available():

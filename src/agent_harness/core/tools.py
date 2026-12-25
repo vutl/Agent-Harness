@@ -29,7 +29,9 @@ import re
 import shutil
 import signal
 import subprocess
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,9 +54,13 @@ SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|SSH_AUTH_SOC
 SAFE_ENV = re.compile(r"^(GIT_AUTHOR_|GIT_COMMITTER_)|^TOKENIZERS_PARALLELISM$", re.IGNORECASE)
 
 
+def secret_env_name(name: str) -> bool:
+    return bool(SECRET_ENV.search(name) and not SAFE_ENV.search(name))
+
+
 def scrub_env(env: dict[str, str]) -> dict[str, str]:
     """``env`` without secret-looking variables (see ``SECRET_ENV``), keeping the ``SAFE_ENV`` names."""
-    return {key: value for key, value in env.items() if SAFE_ENV.search(key) or not SECRET_ENV.search(key)}
+    return {key: value for key, value in env.items() if not secret_env_name(key)}
 
 DEFAULT_POLICY = {
     "read": "allow", "glob": "allow", "grep": "allow", "edit": "allow", "write": "allow",
@@ -260,8 +266,17 @@ def tool_grep(ctx: Context, pattern: str, path: str = ".", glob: str = "") -> st
     return "\n".join(lines[:300]) + (f"\n[{len(lines) - 300} more matches]" if len(lines) > 300 else "")
 
 
-def tool_edit(ctx: Context, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+def _write_target(ctx: Context, path: str) -> Path:
     target = ctx.path(path)
+    try:
+        gitops.guard_worktree(target)
+    except gitops.GitError as exc:
+        raise ToolError(str(exc)) from exc
+    return target
+
+
+def tool_edit(ctx: Context, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+    target = _write_target(ctx, path)
     if not target.is_file():
         raise ToolError(f"{path}: not a file")
     text = target.read_text(encoding="utf-8")
@@ -276,7 +291,7 @@ def tool_edit(ctx: Context, path: str, old_string: str, new_string: str, replace
 
 
 def tool_write(ctx: Context, path: str, content: str) -> str:
-    target = ctx.path(path)
+    target = _write_target(ctx, path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return f"wrote {ctx.relative(target)} ({len(content.splitlines())} lines)"
@@ -308,18 +323,64 @@ def bash_environment(root: Path) -> dict[str, str]:
         raise ToolError(f"not running a command in this worktree: {error}") from None
 
 
+def kill_and_reap(process: subprocess.Popen) -> None:
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        if pipe is not None:
+            with suppress(OSError):
+                pipe.close()
+    with suppress(OSError):
+        process.wait()
+
+
+@contextmanager
+def _defer_sigterm() -> Iterator[None]:
+    """Let the caller take ownership of a newly spawned child before a handler can raise."""
+    previous = signal.getsignal(signal.SIGTERM)
+    if not callable(previous) or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = False
+
+    def defer(_signum: int, _frame: Any) -> None:
+        nonlocal pending
+        pending = True
+
+    signal.signal(signal.SIGTERM, defer)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if pending:
+            previous(signal.SIGTERM, None)
+
+
+@contextmanager
+def worker_process(command: list[str] | str, **kwargs: Any) -> Iterator[subprocess.Popen]:
+    """Own a model worker's process group through exceptions, including cancellation during spawn."""
+    process = None
+    try:
+        with _defer_sigterm():
+            process = subprocess.Popen(command, start_new_session=True, **kwargs)
+        yield process
+    except BaseException:
+        if process is not None and process.returncode is None:
+            kill_and_reap(process)
+        raise
+
+
 def tool_bash(ctx: Context, command: str, timeout: int | None = None) -> str:
     seconds = min(int(timeout or ctx.bash_timeout), 600)
     env = bash_environment(ctx.root)
-    process = subprocess.Popen(command, shell=True, cwd=ctx.root, env=env, stdout=subprocess.PIPE,  # noqa: S602
-                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
-                               start_new_session=True)
-    try:
-        output, _ = process.communicate(timeout=seconds)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
-        return _clip(output or "") + f"\n[timed out after {seconds}s]"
+    with worker_process(command, shell=True, cwd=ctx.root, env=env, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True) as process:
+        try:
+            output, _ = process.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            output, _ = process.communicate()
+            return _clip(output or "") + f"\n[timed out after {seconds}s]"
     return _clip(output or "") + (f"\n[exit code {process.returncode}]" if process.returncode else "")
 
 

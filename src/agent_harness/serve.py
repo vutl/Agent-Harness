@@ -338,7 +338,9 @@ class Service:
         if self.settings.section("chat").get("workspace", "worktree") == "checkout":
             return self.root
         if state.get("worktree") and Path(state["worktree"]).exists():
-            return Path(state["worktree"])
+            worktree = Path(state["worktree"])
+            gitops.check_quarantine(worktree)
+            return worktree
         base = gitops.configured_base(self.settings)
         verified = gitops.git_process("rev-parse", "--verify", "-q", "--end-of-options", base, cwd=self.root)
         ref = base if verified.returncode == 0 else "HEAD"

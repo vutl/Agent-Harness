@@ -59,7 +59,7 @@ MIN_POLL = 0.5
 MAX_TIMEOUT = 86400.0  # an approval nobody answers for a day is not coming; never wait forever
 SURFACE_ENV = "AGENT_HARNESS_SURFACE"
 
-POLICY_LINE = ("host tests run unsandboxed: they need your approval for each `ah do` run "
+POLICY_LINE = ("host tests run unsandboxed: they need your approval for each `ah do --host-tests` run "
                "(ah approve <id> from a terminal) or, in a foreground `ah do` only, the user-layer opt-in "
                '[projects."<project id>".tests] unsandboxed = true')
 
@@ -319,6 +319,11 @@ def scrubbed_env(env: dict[str, str] | None = None) -> dict[str, str]:
 def _escape(char: str) -> str:
     code = ord(char)
     return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
+
+
+def reason_text(text: object) -> str:
+    """A single line for logs, prompts and terminals, including visible tabs in worker-chosen names."""
+    return printable(str(text).replace("\t", "\\t"))
 
 
 def printable(text: Any, *, multiline: bool = False) -> str:
@@ -746,7 +751,7 @@ def approval_summary(settings: Any, run_id: str, base: str, command: str) -> str
     ])
 
 
-def request_run_approval(settings: Any, run: Any, command: str, base: str, *,
+def request_run_approval(settings: Any, run: Any, command: str, base: str, *, explicit_host: bool = False,
                          clock: Callable[[], float] | None = None,
                          sleep: Callable[[float], None] | None = None,
                          say: Callable[[str], None] | None = None) -> HostGrant | None:
@@ -755,15 +760,18 @@ def request_run_approval(settings: Any, run: Any, command: str, base: str, *,
     The wait ends in a grant or in ``HostTestsRefused`` (denied, no answer within the timeout, or SIGTERM from
     ``harness_cancel`` or a kill). Whatever ends it, a still-pending approval is expired before this returns
     or raises: nobody can approve a run that is no longer waiting."""
-    if not command:
+    if not command and not explicit_host:
         return None
     if unusual_characters(command):
         raise HostTestsRefused(UNUSUAL_COMMAND)
     if os.environ.get(SURFACE_ENV) == "mcp":
         # A job the MCP server started has no person at its terminal, and any agent that can call the MCP tools
         # could otherwise sit behind the approval prompt: it never asks, it never runs the repository's tests.
-        raise HostTestsRefused("MCP jobs never run host tests (nobody is at the terminal); run `ah do` yourself "
-                               "in a terminal, or wait for the sandbox (S3)")
+        raise HostTestsRefused("MCP jobs never run host tests (nobody is at the terminal); run "
+                               "`ah do --host-tests` yourself in a terminal, or leave the flag out: then the "
+                               "tests run in the sandbox")
+    if not command:
+        return None
     if opt_in_honoured(settings, command):
         run.meta(host_tests="user_opt_in")
         return None

@@ -6,23 +6,29 @@ The change is left committed on branch ``<prefix><run>`` in
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import secrets
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import gitops
+from . import gitops, redact, testbox
 from .config import PACKAGE_DIR, Settings
 from .config import tests_timeout as tests_timeout
-from .core import hostexec
+from .core import hostexec, sandbox
 from .engines import (
     BudgetExhausted,
     QuotaExhausted,
@@ -216,7 +222,7 @@ def judge_tests(passed: bool, summary: str, output: str, baseline: set[str]) -> 
     if passed or not baseline:
         return passed, summary, set()
     failures = failing_tests(output)
-    new = failures - baseline
+    new = (failures - baseline) | {failure for failure in failures if redact.MARKER in failure}
     if failures and not new:
         return True, f"{summary} (all {len(failures)} failures already fail on the base branch)", set()
     return False, summary, new
@@ -230,7 +236,8 @@ class TestOutcome:
 
     outcome: str
     summary: str
-    policy: bool = field(default=False, compare=False)  # blocked by the host-test policy, not by the command
+    policy: bool = field(default=False, compare=False)  # a refusal, distinct from a command exit
+    complete: bool = field(default=True, compare=False)  # the log shows the whole run, so its failures can be compared
 
 
 class TestRun(tuple):
@@ -240,26 +247,207 @@ class TestRun(tuple):
 
     outcome: str
     policy: bool = False
+    complete: bool = True
 
-    def __new__(cls, passed: bool, summary: str, outcome: str, policy: bool = False) -> TestRun:
+    def __new__(cls, passed: bool, summary: str, outcome: str, policy: bool = False,
+                complete: bool = True) -> TestRun:
         run = super().__new__(cls, (passed, summary))
         run.outcome = outcome
         run.policy = policy
+        run.complete = complete
         return run
 
-    def __getnewargs__(self) -> tuple[bool, str, str, bool]:  # copy, deepcopy and pickle rebuild it through __new__
-        return self[0], self[1], self.outcome, self.policy
+    def __getnewargs__(self) -> tuple[bool, str, str, bool, bool]:  # copy, deepcopy and pickle use __new__
+        return self[0], self[1], self.outcome, self.policy, self.complete
 
 
-def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestOutcome:
+@dataclass
+class _TestCancellation:
+    signum: int | None = None
+
+    def is_set(self) -> bool:
+        return self.signum is not None
+
+
+class _SandboxInterrupted(KeyboardInterrupt):
+    pass
+
+
+class _PipelineTerminated(SystemExit):
+    pass
+
+
+def _stop_pipeline(signum: int, _frame: Any) -> None:
+    signal.signal(signum, signal.SIG_IGN)
+    raise _PipelineTerminated(128 + signum)
+
+
+@contextmanager
+def pipeline_sigterm() -> Iterator[None]:
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGTERM) is _stop_pipeline):
+        yield
+        return
+
+    previous = signal.signal(signal.SIGTERM, _stop_pipeline)
+    previous = previous if previous is not None else signal.SIG_DFL
+    try:
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+    except _PipelineTerminated:
+        if previous == signal.SIG_DFL:
+            signal.raise_signal(signal.SIGTERM)  # Keep the runner's signal exit status.
+        raise
+
+
+@contextmanager
+def _sandbox_signals() -> Iterator[_TestCancellation]:
+    cancel = _TestCancellation()
+    if threading.current_thread() is not threading.main_thread():
+        yield cancel
+        return
+
+    def request(signum: int, _frame: Any) -> None:
+        if cancel.signum is None or signum == signal.SIGINT:
+            cancel.signum = signum
+
+    def restore(signum: int, previous: Any) -> None:
+        if signum == signal.SIGTERM and cancel.signum is not None and previous is _stop_pipeline:
+            previous = signal.SIG_IGN  # The pipeline still has to record the cancellation.
+        signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
+
+    with ExitStack() as handlers:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(signum, request)
+            handlers.callback(restore, signum, previous)
+        yield cancel
+
+
+def _test_diagnostic(redactor: redact.Redactor, text: object) -> str:
+    return hostexec.reason_text(redactor.text(str(text)))
+
+
+def shown_command(command: object) -> str:
+    """The test command as a prompt, a terminal or an agent may see it."""
+    return _test_diagnostic(redact.Redactor(), command)
+
+
+def _command_hash(command: str) -> str:
+    return hashlib.sha256(command.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _ran_to_its_end(code: int | None) -> bool:
+    """Codes from 126, and negative ones, say that the command did not run or that a signal ended it."""
+    return code is not None and 0 <= code < 126
+
+
+def _redact_test_output(redactor: redact.Redactor, output: str) -> tuple[str, bool]:
+    safe = redactor.text(output)
+    # Replacing a secret can hide a whole failure line, including the runner's prefix.
+    complete = (len(output) <= redact.LIMIT
+                and (safe == output or failing_tests(output) == failing_tests(safe)))
+    if complete and "\ufffd" in safe:  # two names can look the same once their invalid bytes are replaced
+        complete = not any("\ufffd" in failure for failure in failing_tests(safe))
+    return safe, complete
+
+
+def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float, *,
+                     redactor: redact.Redactor | None = None, reason: str | None = None,
+                     audit_failed: bool = False) -> TestOutcome:
+    if redactor is None:
+        redactor = redact.Redactor()
+    if reason is None:
+        reason = _test_diagnostic(redactor, result.reason)
+    head, tail = result.output[:result.cut], b"" if result.cut is None else result.output[result.cut:]
+    text = head.decode("utf-8", errors="replace")
+    if result.truncated:
+        output, rest = redactor.cut(text, tail.decode("utf-8", errors="replace"))
+        output += f"\n[output truncated, {result.bytes_seen} bytes seen]\n{rest}"
+        complete = False
+    else:
+        output, complete = _redact_test_output(redactor, text)
+    stopped = result.reason.startswith("stopped:")
+    if result.quarantined or result.status in ("blocked", "cancelled") or stopped:
+        cancelled = result.status == "cancelled" and not result.quarantined and not stopped
+        summary = "cancelled" if cancelled else reason or result.status
+        outcome = TestOutcome("blocked", summary, policy=True)
+    elif result.status == "timeout":
+        summary = f"tests timed out after {timeout}s"
+        outcome = TestOutcome("failed", summary)
+    elif result.exit_code is None:
+        summary = "sandbox did not report an exit code"
+        outcome = TestOutcome("blocked", summary, policy=True)
+    else:
+        code = result.exit_code
+        summary = hostexec.reason_text(_test_summary(output, code))
+        if code and summary != f"exit code {code}":
+            summary = f"exit code {code}: {summary}"
+        outcome = TestOutcome("blocked" if code in (126, 127) else "passed" if code == 0 else "failed", summary)
+    if result.status != "completed" or outcome.policy:
+        output += f"\n{outcome.summary}\n"
+        if result.status == "cancelled" and reason and reason != outcome.summary:
+            output += f"{reason}\n"
+    elif reason:
+        output += f"\n{reason}\n"
+    if audit_failed:
+        output += "\ncould not append sandbox audit record\n"
+    log.write_text(output, encoding="utf-8")
+    outcome.complete = result.status == "completed" and _ran_to_its_end(result.exit_code) and complete
+    return outcome
+
+
+def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | None = None, *,
+                      sandbox_tests: bool = False, run: Run | None = None, phase: str = "round") -> TestOutcome:
     command = tests_command(settings, override)
     if not command:
         log.write_text("no test command configured\n", encoding="utf-8")
         return TestOutcome("not_configured", "no test command configured ([tests] command)")
+    redactor = run.redactor if run else redact.Redactor()
+    if sandbox_tests:
+        start = time.time()
+        started = time.monotonic()
+        execution_id = secrets.token_hex(16)
+        try:
+            with _sandbox_signals() as cancel:
+                result = testbox.run(settings, cwd, command, execution_id=execution_id, cancel=cancel,
+                                     log=run.test_log if run else None)
+        except (Exception, KeyboardInterrupt) as exc:
+            if run:
+                status = "cancelled" if isinstance(exc, KeyboardInterrupt) else "blocked"
+                result = sandbox.ExecResult(status, reason=_test_diagnostic(redactor, exc),
+                                            execution_id=execution_id, duration=time.monotonic() - started)
+                run.audit_sandbox(phase, command, cwd, start, result)
+            raise
+        if cancel.is_set() and not result.quarantined:
+            result = replace(result, status="cancelled")
+        reason = _test_diagnostic(redactor, result.reason)
+        audit_result = replace(result, reason=reason, execution_id=result.execution_id or execution_id)
+        audit_failed = run is not None and not run.audit_sandbox(phase, command, cwd, start, audit_result)
+        if run and result.backend and (result.status in ("completed", "timeout") or result.exit_code is not None):
+            location = f"sandbox ({result.backend})"
+            run.meta(tests_location=location)
+            run.log(f"tests ran in {location}")
+        outcome = _sandbox_outcome(result, log, tests_timeout(settings), redactor=redactor, reason=reason,
+                                   audit_failed=audit_failed)
+        if result.quarantined:
+            if not result.admitted:
+                try:
+                    gitops.check_quarantine(cwd)
+                except gitops.SandboxQuarantineError as exc:
+                    raise gitops.SandboxQuarantineError(_test_diagnostic(redactor, exc)) from None
+            raise gitops.SandboxQuarantineError(outcome.summary)
+        if cancel.signum == signal.SIGINT:
+            raise _SandboxInterrupted(outcome.summary)
+        return outcome
+    if settings.root is None or cwd.resolve() != settings.root.resolve():
+        gitops.check_quarantine(cwd)
     allowed = hostexec.permission(settings, command, cwd)
     if not allowed.allowed:
-        log.write_text(f"tests not run: {allowed.reason}\n", encoding="utf-8")
-        return TestOutcome("blocked", f"tests not run: {allowed.reason}", policy=True)
+        summary = f"tests not run: {_test_diagnostic(redactor, allowed.reason)}"
+        log.write_text(f"{summary}\n", encoding="utf-8")
+        return TestOutcome("blocked", summary, policy=True)
     if allowed.mode == "approved":
         hostexec.mark_used()
     timeout = tests_timeout(settings)
@@ -273,21 +461,29 @@ def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | 
         output, code = f"tests timed out after {timeout}s", -1
     except OSError as exc:
         output, code, blocked = f"tests could not run: {exc}", -1, True
+    output, complete = _redact_test_output(redactor, output)
     log.write_text(output, encoding="utf-8")
+    outcome = "blocked" if blocked else "passed" if code == 0 else "failed"
+    return TestOutcome(outcome, hostexec.reason_text(_test_summary(output, code)),
+                       complete=complete and _ran_to_its_end(code))
+
+
+def _test_summary(output: str, code: int) -> str:
     summary = next((line for line in reversed(output.splitlines())
                     if any(word in line for word in (" passed", " failed", "Tests:", "ok ", "FAIL"))),
                    output[-300:])
-    outcome = "blocked" if blocked else "passed" if code == 0 else "failed"
-    return TestOutcome(outcome, summary.strip() or f"exit code {code}")
+    return summary.strip() or f"exit code {code}"
 
 
 def run_tests_outcome(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestOutcome:
     return _run_test_command(settings, cwd, log, override)
 
 
-def run_tests(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestRun:
-    result = _run_test_command(settings, cwd, log, override)
-    return TestRun(result.outcome in ("passed", "not_configured"), result.summary, result.outcome, result.policy)
+def run_tests(settings: Settings, cwd: Path, log: Path, override: str | None = None, *,
+              sandbox_tests: bool = False, run: Run | None = None, phase: str = "round") -> TestRun:
+    result = _run_test_command(settings, cwd, log, override, sandbox_tests=sandbox_tests, run=run, phase=phase)
+    return TestRun(result.outcome in ("passed", "not_configured"), result.summary, result.outcome, result.policy,
+                   result.complete)
 
 
 def outcome_of(result: Any) -> str:
@@ -338,6 +534,7 @@ class Run:
     id: str
     dir: Path
     report: list[str]
+    redactor: redact.Redactor = field(default_factory=redact.Redactor, repr=False, compare=False)
 
     @classmethod
     def new(cls, settings: Settings, run_id: str | None = None, *, prefix: str = "",
@@ -359,6 +556,50 @@ class Run:
         print(line, flush=True)
         self.report.append(f"- {line}")
 
+    def test_log(self, line: str) -> None:
+        self.log(self.redactor.text(line))
+
+    def audit_sandbox(self, phase: str, command: str, worktree: Path | None, start: float,
+                      result: sandbox.ExecResult) -> bool:
+        refused = result.status == "blocked" and not result.admitted and result.exit_code is None
+        record = {
+            "run_id": self.redactor.text(self.id),
+            "phase": phase,
+            "execution_id": result.execution_id or secrets.token_hex(16),
+            "backend": "" if refused else result.backend,
+            "policy_hash": "" if refused else result.policy_hash,
+            "command_sha256": _command_hash(command),
+            "command": _test_diagnostic(self.redactor, command),
+            "worktree": self.redactor.text(str(worktree)) if worktree is not None else None,
+            "network": "deny",
+            "start": start,
+            "duration": result.duration,
+            "status": result.status,
+            "exit_code": result.exit_code,
+            "truncated": result.truncated,
+            "bytes_seen": result.bytes_seen,
+            "quarantined": result.quarantined,
+            "reason": result.reason,
+        }
+        data = (json.dumps(record) + "\n").encode("utf-8")
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(self.dir / "sandbox.jsonl", flags, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError("audit path is not a regular file with one link")
+                if stat.S_IMODE(info.st_mode) != 0o600:
+                    os.fchmod(fd, 0o600)
+                if os.write(fd, data) != len(data):
+                    raise OSError("short audit write")
+            finally:
+                os.close(fd)
+        except OSError:
+            self.log("could not append sandbox audit record")
+            return False
+        return True
+
     def save(self, name: str, text: str) -> Path:
         path = self.dir / name
         path.write_text(text, encoding="utf-8")
@@ -370,6 +611,7 @@ class Run:
     def meta(self, **values: Any) -> None:
         path = self.dir / "run.json"
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data.pop("baseline_command", None)
         data.update(values)
         path.write_text(json.dumps(data, indent=1), encoding="utf-8")
 
@@ -469,13 +711,16 @@ def _next_round(run_dir: Path) -> int:
 
 
 def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
-                             tests_override: str | None) -> tuple[bool, str]:
+                             tests_override: str | None, *, sandbox_tests: bool = False,
+                             run: Run | None = None) -> tuple[bool, str]:
     root = gitops._root(settings)
     wt_dir = settings.state_dir / "wt"
     wt_dir.mkdir(parents=True, exist_ok=True)
     temp_root = Path(tempfile.mkdtemp(prefix="base-", dir=wt_dir))
     sample_wt = temp_root / "wt"
-    linked: list[Path] = []
+    gitops.check_quarantine(sample_wt)
+    linked: list[str] = []
+    quarantined = False
     try:
         gitops.git("worktree", "add", "--detach", "-q", str(sample_wt), base, cwd=root)
         for relative in settings.section("worktree").get("link") or []:
@@ -483,15 +728,19 @@ def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
             if source.exists() and not target.exists() and not target.is_symlink():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.symlink_to(source)
-                linked.append(target)
-        return run_tests(settings, sample_wt, base_log, tests_override)
+                linked.append(relative)
+        return run_tests(settings, sample_wt, base_log, tests_override,
+                         sandbox_tests=sandbox_tests, run=run, phase="baseline")
+    except gitops.SandboxQuarantineError:
+        quarantined = True
+        raise
     finally:
-        for target in linked:
-            if target.is_symlink():
-                target.unlink()
-        gitops.git("worktree", "remove", "--force", str(sample_wt), cwd=root, check=False)
-        gitops.git("worktree", "prune", cwd=root, check=False)
-        shutil.rmtree(temp_root, ignore_errors=True)
+        if not quarantined:
+            with gitops.quarantine_operation(root, sample_wt):
+                with gitops.unlink_runtime_links(sample_wt, linked):
+                    gitops.git("worktree", "remove", "--force", str(sample_wt), cwd=root, check=False)
+                gitops.prune_worktrees(root)
+                shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run) -> list[str]:
@@ -502,24 +751,25 @@ def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run)
     anything is staged. A gitlink the base does not have that reached the index anyway (the worker ran ``git add`` or
     ``update-index`` itself) is taken out of the index and ends the run ``blocked`` the same way: the worker is not
     asked to fix it, and nothing is committed from this round."""
-    staged = gitops.stage_safely(settings, worktree)
-    notes = [f"{path} ({reason})" for path, reason in staged.refused]
-    dropped = gitops.drop_staged_gitlinks(worktree)
-    if dropped:
+    with gitops.quarantine_operation(gitops._root(settings), worktree):
+        staged = gitops.stage_safely(settings, worktree)
+        notes = [f"{path} ({reason})" for path, reason in staged.refused]
+        dropped = gitops.drop_staged_gitlinks(worktree)
+        if dropped:
+            if notes:
+                run.log("not staged: " + ", ".join(notes))
+            raise gitops.NestedRepositoryError(
+                f"a submodule or nested repository reached the index ({', '.join(dropped[:10])}); removed from the "
+                "index with update-index; nothing is committed from this worktree")
+        unsafe = gitops.unsafe_staged(settings, worktree)
+        if unsafe:
+            notes.extend(unsafe)
+            run.log("not staged: " + ", ".join(notes))
+            return notes
         if notes:
             run.log("not staged: " + ", ".join(notes))
-        raise gitops.NestedRepositoryError(
-            f"a submodule or nested repository reached the index ({', '.join(dropped[:10])}); removed from the "
-            "index with update-index; nothing is committed from this worktree")
-    unsafe = gitops.unsafe_staged(settings, worktree)
-    if unsafe:
-        notes.extend(unsafe)
-        run.log("not staged: " + ", ".join(notes))
+        gitops.commit_if_staged(worktree, message, settings=settings)
         return notes
-    if notes:
-        run.log("not staged: " + ", ".join(notes))
-    gitops.commit_if_staged(worktree, message, settings=settings)
-    return notes
 
 
 def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str, max_rounds: int,
@@ -527,7 +777,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             resume_worktree: Path | None = None,
             on_child: Callable[[int], None] | None = None, write_git: bool = True,
             token_cap: int | None = None, baseline_ref: str | None = None,
-            stop_on_blocked: bool = False) -> ExecOutcome:
+            stop_on_blocked: bool = False, sandbox_tests: bool = False) -> ExecOutcome:
     """Executor → tests → review rounds in a worktree.
 
     The executor never gets write access to the repository's common ``.git`` (``write_git`` is kept for the
@@ -580,7 +830,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
 
     protect = ", ".join(settings.protect() + list(settings.section("worktree").get("link") or []))
     command = tests_command(settings, tests_override)
-    tests = command or "no test command configured"
+    tests = _test_diagnostic(run.redactor, command) if command else "no test command configured"
     feedback = ""
     status = "changes"
     open_issues: list[dict[str, Any]] = []
@@ -630,8 +880,17 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         return token_cap - sum(quota_tokens(usage) or 0 for usage in call_usages)
 
     def config_blocked(reason: str) -> ExecOutcome:
+        reason = hostexec.reason_text(reason)
         run.meta(reason=reason)
         run.log(f"BLOCKED — {reason}")
+        return conclude("blocked")
+
+    def tests_blocked(summary: str, message: str, *, policy: bool) -> ExecOutcome:
+        nonlocal tests_status, tests_summary
+        tests_status, tests_summary = "blocked", summary
+        configure = sandbox_tests and policy and summary != "cancelled" and not summary.startswith("stopped:")
+        run.meta(tests_summary=summary, reason=summary, sandbox_policy=configure)
+        run.log(message)
         return conclude("blocked")
 
     # Before any model call: a Codex worker with the user's own Codex config loaded does not start in a tree with a
@@ -639,48 +898,75 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     if refusal := codex_roles_refusal(settings, worktree, [executor, "reviewer"]):
         return config_blocked(refusal)
 
-    # The host-test policy is checked before the baseline or any model call: without a user opt-in or this
-    # run's approval, nothing is spent on a run that could not be tested.
-    gate = hostexec.permission(settings, command, worktree)
-    if not gate.allowed:
-        tests_status, tests_summary = "blocked", f"tests not run: {gate.reason}"
-        run.meta(tests_status=tests_status, tests_summary=tests_summary)
-        run.log(f"tests BLOCKED — {gate.reason}; not running the executor")
-        return conclude("blocked")
+    # Only the host path consults the per-run grant or user opt-in.
+    if not sandbox_tests:
+        gate = hostexec.permission(settings, command, worktree)
+        if not gate.allowed:
+            reason = _test_diagnostic(run.redactor, gate.reason)
+            tests_status, tests_summary = "blocked", f"tests not run: {reason}"
+            run.meta(tests_status=tests_status, tests_summary=tests_summary, reason=reason)
+            run.log(f"tests BLOCKED — {reason}; not running the executor")
+            return conclude("blocked")
 
     # Failures already on the base are not this change's to fix; agents told to
     # "make the suite pass" otherwise rewrite unrelated tests or fixtures.
     baseline: set[str] = set()
+    checked_tree = False
+    test_kwargs = {"sandbox_tests": True, "run": run} if sandbox_tests else {}
     if command and settings.section("tests").get("baseline", True):
         base_log = run.dir / "tests.base.log"
         baseline_base = baseline_sha or base
+        command_hash = _command_hash(command)
         can_reuse = (resume_worktree is not None and base_log.exists()
                      and existing_meta.get("baseline_base") == baseline_base
-                     and existing_meta.get("baseline_command") == command
+                     and existing_meta.get("baseline_command_sha256") == command_hash
+                     and existing_meta.get("baseline_sandboxed", False) == sandbox_tests
                      and existing_meta.get("baseline_outcome") != "blocked")
         if can_reuse:
             base_passed = bool(existing_meta.get("baseline_passed"))
-            if not base_passed:
+            if not base_passed and existing_meta.get("baseline_complete"):
                 baseline = failing_tests(base_log.read_text(encoding="utf-8"))
         else:
             if baseline_sha is not None or resume_worktree is not None:
-                base_result = _sample_baseline_on_base(settings, baseline_base, base_log, tests_override)
+                base_result = _sample_baseline_on_base(settings, baseline_base, base_log, tests_override, **test_kwargs)
             else:
-                base_result = run_tests(settings, worktree, base_log, tests_override)
+                phase = {"phase": "baseline"} if sandbox_tests else {}
+                base_result = run_tests(settings, worktree, base_log, tests_override, **phase, **test_kwargs)
+                checked_tree = True
             base_passed, base_summary = base_result
             base_outcome = outcome_of(base_result)
             if base_outcome == "blocked" and not stop_on_blocked and not getattr(base_result, "policy", False):
                 base_outcome = "failed"
-            run.meta(baseline_base=baseline_base, baseline_command=command, baseline_passed=base_passed,
-                     baseline_outcome=base_outcome)
+            base_complete = getattr(base_result, "complete", True)
+            run.meta(baseline_base=baseline_base, baseline_command_sha256=command_hash, baseline_passed=base_passed,
+                     baseline_outcome=base_outcome, baseline_sandboxed=sandbox_tests, baseline_complete=base_complete)
             if base_outcome == "blocked":
-                tests_status, tests_summary = "blocked", base_summary
-                run.meta(tests_status=tests_status, tests_summary=tests_summary)
-                run.log(f"tests on base: BLOCKED — {base_summary}; not running the executor")
-                return conclude("blocked")
+                message = f"tests on base: BLOCKED — {base_summary}; not running the executor"
+                return tests_blocked(base_summary, message, policy=getattr(base_result, "policy", False))
             if not base_passed:
-                baseline = failing_tests(base_log.read_text(encoding="utf-8"))
-                run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block")
+                if base_complete:
+                    baseline = failing_tests(base_log.read_text(encoding="utf-8"))
+                run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block"
+                        + ("" if base_complete else " (the run did not end normally, so it excuses no failure)"))
+
+    def check_policy() -> ExecOutcome | None:
+        if not sandbox_tests or not command:
+            return None
+        start = time.time()
+        try:
+            testbox.preflight(settings, worktree, command, log=run.test_log)
+        except (testbox.PolicyRefused, gitops.SandboxQuarantineError) as exc:
+            reason = _test_diagnostic(run.redactor, exc)
+            quarantined = isinstance(exc, gitops.SandboxQuarantineError)
+            run.audit_sandbox("round", command, worktree, start,
+                              sandbox.ExecResult("blocked", reason=reason, quarantined=quarantined))
+            if quarantined:
+                raise gitops.SandboxQuarantineError(reason) from None
+            return tests_blocked(reason, f"BLOCKED — {reason}", policy=True)
+        return None
+
+    if not checked_tree and (refusal := check_policy()):
+        return refusal
     role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
 
     def call_kwargs() -> dict[str, Any]:
@@ -707,23 +993,26 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if result.capped:
             run.log("executor call stopped at the token cap")
             return conclude("budget_stopped")
+        # An unignored venv could otherwise become tracked when the harness stages the worker's files.
+        if sandbox_tests and command:
+            gitops.block_populated_gitlinks(worktree)
+        if refusal := check_policy():
+            return refusal
         stage_and_commit(settings, worktree, f"harness {run.id}: round {round_number}", run)
         test_log = run.dir / f"tests.r{round_number}.log"
-        test_result = run_tests(settings, worktree, test_log, tests_override)
+        test_result = run_tests(settings, worktree, test_log, tests_override, **test_kwargs)
         passed, summary = test_result
         outcome = outcome_of(test_result)
         if outcome == "blocked" and not stop_on_blocked and not getattr(test_result, "policy", False):
             outcome = "failed"
         if outcome == "blocked":
-            tests_status, tests_summary = "blocked", summary
-            run.meta(tests_status=tests_status, tests_summary=summary)
-            run.log(f"execute round {round_number} ({result.model} via {result.account}): "
-                    f"{format_tests(tests_status, summary)}; stopping, no retry")
-            return conclude("blocked")
+            message = (f"execute round {round_number} ({result.model} via {result.account}): "
+                       f"{format_tests('blocked', summary)}; stopping, no retry")
+            return tests_blocked(summary, message, policy=getattr(test_result, "policy", False))
         new_failures: set[str] = set()
         if outcome in ("passed", "failed"):
-            passed, summary, new_failures = judge_tests(passed, summary, test_log.read_text(encoding="utf-8"),
-                                                        baseline)
+            known = baseline if getattr(test_result, "complete", True) else set()  # else a new failure may be missing
+            passed, summary, new_failures = judge_tests(passed, summary, test_log.read_text(encoding="utf-8"), known)
         tests_status = test_state(settings, passed, tests_override)
         tests_summary = summary
         run.meta(tests_status=tests_status, tests_summary=summary)
@@ -794,7 +1083,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if not passed:
             problem = f"tests fail: {summary}"
             if new_failures:
-                problem += "; new failures (not failing on the base): " + ", ".join(sorted(new_failures)[:20])
+                problem += "; new failures (not failing on the base): " + ", ".join(
+                    _test_diagnostic(run.redactor, name) for name in sorted(new_failures)[:20])
             fix = ("fix these new failures; tests that already fail on the base branch are out of scope"
                    if baseline else "make the test suite pass")
             issues.append({"severity": "blocking", "file": None, "line": None, "problem": problem, "fix": fix})
@@ -807,26 +1097,42 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     return conclude(status)
 
 
+@pipeline_sigterm()
 def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run_id: str | None = None,
              planner: str = "planner", executor: str = "executor", max_rounds: int | None = None,
-             with_research: bool | None = None, tests_override: str | None = None) -> tuple[Run, str]:
+             with_research: bool | None = None, tests_override: str | None = None,
+             sandbox_tests: bool = False, explicit_host: bool = False) -> tuple[Run, str]:
     run = Run.new(settings, run_id, worktree=True)
     run.save("task.md", task)
     run.meta(id=run.id, status="planning")
     rounds = max_rounds if max_rounds is not None else int(settings.section("pipeline").get("max_rounds", 2))
     try:
-        # Before any model call: pin the base, then get this run's host-test approval (if the policy needs one).
-        # This is the foreground `ah do` context: the only one where the user-layer opt-in counts.
+        # Before any model call, pin the base and check the selected test runner.
+        if run_id:
+            gitops.check_quarantine(gitops.worktree_names(settings, run.id)[0])
         base = gitops.git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}", cwd=gitops._root(settings))
         try:
-            with hostexec.foreground_run():
-                grant = hostexec.request_run_approval(settings, run, tests_command(settings, tests_override), base)
-        except hostexec.HostTestsRefused as refusal:
-            run.meta(status="blocked", tests_status="blocked", reason=str(refusal))
-            run.log(f"blocked: {refusal}; no model was called")
+            command = tests_command(settings, tests_override)
+            grant = None
+            if sandbox_tests:
+                if command and (reason := sandbox.unavailable_reason()):
+                    raise testbox.PolicyRefused(reason)
+                if command:
+                    testbox.check_options(settings, command)
+            else:
+                with hostexec.foreground_run():
+                    grant = hostexec.request_run_approval(settings, run, command, base, explicit_host=explicit_host)
+        except (hostexec.HostTestsRefused, testbox.PolicyRefused) as refusal:
+            reason = _test_diagnostic(run.redactor, refusal)
+            if isinstance(refusal, testbox.PolicyRefused):
+                phase = "baseline" if settings.section("tests").get("baseline", True) else "round"
+                run.audit_sandbox(phase, command, None, time.time(), sandbox.ExecResult("blocked", reason=reason))
+            run.meta(status="blocked", tests_status="blocked", reason=reason)
+            run.log(f"blocked: {reason}; no model was called")
             run.finish()
             return run, "blocked"
-        with hostexec.foreground_run(), hostexec.run_grant(grant):
+        foreground = nullcontext() if sandbox_tests else hostexec.foreground_run()
+        with foreground, hostexec.run_grant(grant):
             if plan_text:
                 plan = plan_text
                 run.save("plan.md", plan)
@@ -843,17 +1149,26 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
                     run.finish()
                     return run, "no_plan"
             outcome = execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
-                              tests_override=tests_override, base_ref=base)
+                              tests_override=tests_override, base_ref=base, sandbox_tests=sandbox_tests)
         return run, outcome.status
+    except _SandboxInterrupted as exc:
+        reason = hostexec.reason_text(exc)
+        run.meta(status="blocked", tests_status="blocked", tests_summary=reason, reason=reason)
+        run.log(reason if reason.startswith("stopped:") else f"stopped: {reason}")
+        run.finish()
+        raise
     except (BudgetExhausted, QuotaExhausted, WorkerBlocked, gitops.WorktreeCollision, gitops.GitTamperError) as exc:
         # A worktree whose ``.git`` a worker changed is ``blocked`` (never ``ready``): nothing more is staged,
         # committed or pushed from it. ``GitTamperError`` is a ``GitError``, but no other ``GitError`` ends here.
         status = {BudgetExhausted: "budget", QuotaExhausted: "quota", WorkerBlocked: "blocked",
                   gitops.WorktreeCollision: "collision", gitops.GitTamperError: "blocked"}
         terminal = next(value for kind, value in status.items() if isinstance(exc, kind))
-        run.meta(status=terminal, reason=str(exc),
+        reason = hostexec.reason_text(exc)
+        if isinstance(exc, gitops.SandboxQuarantineError):
+            run.meta(tests_status="blocked", tests_summary=reason)
+        run.meta(status=terminal, reason=reason,
                  **({"blocked_by": exc.blocked_by} if isinstance(exc, gitops.GitTamperError) else {}))
-        run.log(f"stopped: {exc}")
+        run.log(reason if reason.startswith("stopped:") else f"stopped: {reason}")
         run.finish()
         return run, terminal
     finally:

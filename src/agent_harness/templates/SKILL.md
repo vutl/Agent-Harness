@@ -34,14 +34,13 @@ once. `harness_run` checks a run (poll every few minutes, not seconds). `harness
 `harness_status`, `harness_usage` and `harness_cancel` are also available. Only one run per project
 runs at a time. Shipping and merging stay on the CLI, after the user agrees.
 
-When the project has a test command, a foreground `ah do` first asks the user to approve running it on
-their machine (`host tests need approval: ah approve <id>`). You cannot approve it: tell the user to run
-`ah approve <id>` in a terminal. A run started through MCP (`harness_do`) never runs the project's test
-command: it ends `blocked` at once, with no model call and no approval request, so for a project with a test
-command ask the user to run `ah do` in their own terminal. The terminal check is same-user trust, not proof
-that a human approved: never try to approve anything yourself, by the store, the config or a shell. The
-boundary is your own permission prompts. `ah orchestrate` and `ah serve` never hold an approval: their tests
-end `blocked`, and a chat session of `ah serve` cannot run interpreters, script runners or test runners.
+On macOS 15.4 or later, `ah do` and `harness_do` run the project's tests in the sandbox. A configured test
+command blocks the run if the sandbox is unavailable. The user can run `ah do --host-tests` in their own
+terminal and approve with `ah approve <id>` if asked. You cannot approve it. The terminal check is same-user trust, not
+proof that a human approved: never try to approve anything yourself, by the store, the config or a shell. The
+boundary is your own permission prompts. Never release a quarantined worktree yourself either
+(`ah quarantine release`): that is for the user. Tests in `ah orchestrate`
+and `ah serve` still end `blocked`. `ah serve` chat denies interpreters, script runners and test runners.
 
 Run artifacts: `.agent-harness/state/runs/<run>/` (task, research, plan, plan
 reviews, execute notes, test logs, reviews, report.md). The branch lives in

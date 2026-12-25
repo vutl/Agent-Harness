@@ -18,7 +18,6 @@ import re
 import secrets
 import selectors
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -32,7 +31,7 @@ from . import gitops
 from .config import KNOWN_EFFORTS, ConfigError, Settings
 from .core import providers, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
-from .core.tools import DEFAULT_POLICY, Context, tool_set
+from .core.tools import DEFAULT_POLICY, Context, kill_and_reap, tool_set, worker_process
 
 DEFAULT_COOLDOWN_SECONDS = 20 * 60
 NO_CREDITS_COOLDOWN_SECONDS = 6 * 3600
@@ -206,17 +205,6 @@ def accounts(settings: Settings) -> list[dict[str, str]]:
     return result
 
 
-def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(process.pid, signal.SIGKILL)
-    for pipe in (process.stdin, process.stdout, process.stderr):
-        if pipe is not None:
-            with contextlib.suppress(OSError):
-                pipe.close()
-    with contextlib.suppress(OSError):
-        process.wait()
-
-
 def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None = None,
             env: dict[str, str] | None = None, on_child: Callable[[int], None] | None = None,
             max_output_chars: int | None = None,
@@ -228,15 +216,15 @@ def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None =
     only kills the direct child, and a grandchild that keeps the pipes open makes
     it wait indefinitely.
     """
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               cwd=cwd, env=env, start_new_session=True)
-    if on_child is not None:
-        try:
+    with worker_process(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        cwd=cwd, env=env) as process:
+        if on_child is not None:
             on_child(process.pid)
-        except Exception:
-            _kill_and_reap(process)
-            raise
+        return _communicate_cli(process, prompt, timeout, max_output_chars, stop_when)
 
+
+def _communicate_cli(process: subprocess.Popen[bytes], prompt: str, timeout: int, max_output_chars: int | None,
+                     stop_when: Callable[[str], bool] | None) -> tuple[str, str, int]:
     prompt_bytes = prompt.encode("utf-8")
     stdin_offset = 0
     selector = selectors.DefaultSelector()
@@ -362,7 +350,7 @@ def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None =
         selector.close()
 
     if timed_out or cap_reason is not None:
-        _kill_and_reap(process)
+        kill_and_reap(process)
         out = "".join(out_chunks)
         err = "".join(err_chunks)
         if timed_out:
@@ -377,7 +365,7 @@ def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None =
     try:
         code = process.wait(timeout=remaining)
     except subprocess.TimeoutExpired:
-        _kill_and_reap(process)
+        kill_and_reap(process)
         out = "".join(out_chunks)
         err = "".join(err_chunks)
         return out, f"TIMEOUT after {timeout}s\n{err}", -1
@@ -1203,6 +1191,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
     if fallback in _seen:
         fallback = None
     cwd = Path(cwd or settings.root or Path.cwd())
+    gitops.guard_worktree(cwd)
     log_dir = Path(log_dir or settings.state_dir / "logs")
     try:
         engine = config.get("engine", "codex")

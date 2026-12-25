@@ -28,15 +28,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, gitops
+from . import __version__, gitops, testbox
 from .config import PACKAGE_DIR, PROJECT_DIR, Settings, load, user_dir
-from .core import hostexec, usage
+from .core import hostexec, quarantine, sandbox, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
 from .core.events import human_only
 from .core.providers import Message, ProviderError, ToolCall, resolve_key
 from .core.tools import Context, call_hash, needs_terminal, tool_set
 from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
-from .pipeline import Run, load_run, pipeline, research
+from .pipeline import Run, load_run, pipeline, pipeline_sigterm, research, shown_command
 from .ship import ShipError, clip_diff, gh_ready, review_pr, ship
 
 TEMPLATES = PACKAGE_DIR / "templates"
@@ -176,6 +176,8 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         line(None, f"warning: {warning}")
     line(sys.version_info >= (3, 11), f"python {sys.version.split()[0]}")
     line(bool(shutil.which("git")), "git")
+    reason = sandbox.unavailable_reason()
+    line(None, f"test sandbox: unavailable ({reason})" if reason else "test sandbox: available (seatbelt)")
     used = _used_providers(settings)
     for name in ("codex", "claude"):
         try:
@@ -215,13 +217,14 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         config = settings.root / PROJECT_DIR / "config.toml"
         line(config.exists(), f"project config: {config if config.exists() else 'missing (ah init)'}")
         tests = settings.section("tests").get("command")
-        line(bool(tests), f"tests: {tests or 'not set'}")
-        mode = ("user opt-in, bound to the test command (a foreground `ah do` at a terminal runs that command "
-                "unsandboxed without asking; a pinned [projects.\"<id>\".tests] command in your user config, or the "
+        line(bool(tests), f"tests: {shown_command(tests) if tests else 'not set'}")
+        mode = ("user opt-in, bound to the test command (a foreground `ah do --host-tests` at a terminal runs "
+                "that command unsandboxed without asking; a pinned [projects.\"<id>\".tests] command in your user "
+                "config, or the "
                 f"command first used, recorded in {hostexec.opt_in_record_path(settings)}; a changed command asks "
                 "for the per-run approval; orchestrate, serve and MCP jobs never run host tests)"
                 if hostexec.opt_in(settings)
-                else "blocked by default; a foreground `ah do` asks for approval per run "
+                else "blocked by default; a foreground `ah do --host-tests` asks for approval per run "
                      "(ah approve <id> from a terminal); orchestrate, serve and MCP jobs never run host tests")
         line(None, f"host tests [{hostexec.project_id(settings)}]: {mode}")
         line(None, "warning: worktrees and command allowlists are not a sandbox; S3 is the real fix")
@@ -240,7 +243,7 @@ def cmd_status(args: argparse.Namespace, settings: Settings) -> int:
     from .pipeline import tests_command
 
     command = tests_command(settings)
-    print(f"tests: configured ({command})" if command else "tests: not configured")
+    print(f"tests: configured ({shown_command(command)})" if command else "tests: not configured")
     state = read_state(settings)
     now = time.time()
     logged = {a["name"] for a in accounts(settings)}
@@ -497,6 +500,7 @@ def cmd_research(args: argparse.Namespace, settings: Settings) -> int:
     return 0 if brief else 1
 
 
+@pipeline_sigterm()
 def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
     _need_root(settings)
     task = args.task.read_text(encoding="utf-8") if args.task else args.text
@@ -507,17 +511,20 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
         print(f"warning: {warning}", file=sys.stderr)
     run, status = pipeline(settings, task, plan_text=plan, run_id=args.run_id, planner=args.planner,
                            executor=args.executor, max_rounds=args.max_rounds, with_research=args.research,
-                           tests_override=args.tests)
-    print(f"run {run.id}: {status}; report {run.dir / 'report.md'}")
+                           tests_override=args.tests, sandbox_tests=not args.host_tests, explicit_host=args.host_tests)
+    print(hostexec.reason_text(f"run {run.id}: {status}; report {run.dir / 'report.md'}"))
     if status == "blocked":
         try:
             meta = load_run(settings, run.id)
         except (FileNotFoundError, ValueError):
             meta = {}
-        if meta.get("blocked_by") in ("worktree_git_dir", "nested_repository"):  # GitTamperError, not host tests
-            print(f"blocked: {meta.get('reason')}")
-        else:
+        reason = hostexec.reason_text(meta.get("reason") or meta.get("tests_summary") or "see report")
+        print(reason if reason.startswith("stopped:") else f"blocked: {reason}")
+        if args.host_tests and not meta.get("blocked_by"):
             print(f"host tests: {hostexec.POLICY_LINE}")
+        if meta.get("sandbox_policy"):
+            print("Check [tests] command and timeout, and your user configuration for dependency_dir, "
+                  "toolchain_roots, deny_roots and network = \"deny\".")
     if status == "ready" and args.ship:
         return cmd_ship(argparse.Namespace(run=run.id, executor=args.executor, merge=None), settings)
     return 0 if status == "ready" else 1
@@ -685,6 +692,8 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
 def cmd_merge(args: argparse.Namespace, settings: Settings) -> int:
     meta = load_run(settings, args.run)
     try:
+        if meta.get("worktree"):
+            gitops.check_quarantine(Path(meta["worktree"]))
         head = gitops.merge_locally(settings, meta["branch"])
     except gitops.GitError as exc:
         print(f"ah merge: {exc}", file=sys.stderr)
@@ -711,6 +720,13 @@ def cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
     runs = sorted((settings.state_dir / "runs").glob("*/run.json"))
     targets = [p for p in runs if args.all or p.parent.name in args.runs]
     skipped = False
+    try:
+        for reason in testbox.clean_scratch(settings):
+            print(hostexec.reason_text(reason))
+            skipped = True
+    except (OSError, ValueError) as exc:
+        print(hostexec.reason_text(f"skipped sandbox scratch: {exc}"))
+        skipped = True
     for path in targets:
         meta = json.loads(path.read_text(encoding="utf-8"))
         if meta.get("worktree") and Path(meta["worktree"]).exists():
@@ -719,12 +735,75 @@ def cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
                 gitops.remove_worktree(settings, Path(meta["worktree"]), meta.get("branch"),
                                       delete_branch=not keep_branch, force=args.force)
             except gitops.GitError as exc:
-                print(f"skipped {meta.get('id', path.parent.name)}: {exc} (use --force to remove anyway)")
+                hint = "" if isinstance(exc, gitops.SandboxQuarantineError) else " (use --force to remove anyway)"
+                print(hostexec.reason_text(f"skipped {meta.get('id', path.parent.name)}: {exc}{hint}"))
                 skipped = True
                 continue
-            print(f"removed worktree {meta['worktree']}")
-    gitops.git("worktree", "prune", cwd=settings.root, check=False)
+            print(hostexec.reason_text(f"removed worktree {meta['worktree']}"))
+    try:
+        gitops.prune_worktrees(settings.root)
+    except gitops.SandboxQuarantineError as exc:
+        print(hostexec.reason_text(f"skipped worktree pruning: {exc}"))
+        return 1
     return 1 if skipped else 0
+
+
+QUARANTINE_CHECK = ("before releasing a record, check that all processes of that run have ended, and inspect its "
+                    "worktree: releasing does not clean or verify anything")
+
+
+def cmd_quarantine(args: argparse.Namespace, settings: Settings) -> int:
+    action = args.action
+    if action and (os.environ.get(hostexec.SURFACE_ENV) == "mcp" or not hostexec.tty_available()):
+        sys.exit(f"ah quarantine {action} requires a person at an interactive terminal")
+    if action == "stop" and sys.platform != "darwin":
+        sys.exit("ah quarantine stop requires macOS")
+    try:
+        records = testbox.blocking_records()
+        for record in records:
+            if action:
+                if record.path.stem != args.id:
+                    continue
+                if action == "stop":
+                    sandbox.leftovers(record, stop=True)
+                    print(f"stopped: {args.id} remains quarantined")
+                    return 0
+                if record.state != "quarantined":
+                    raise ValueError("execution owner is still alive")
+                marker_dir = None
+                if sys.platform == "darwin":
+                    try:
+                        marker_dir, pids = sandbox.leftovers(record, release=True)
+                    except quarantine.NoMarkers as exc:  # else such a record could never be released
+                        pids = []
+                        print(hostexec.reason_text(f"warning: cannot tell which processes belong to it: {exc}"))
+                    if pids:
+                        raise ValueError(f"processes still alive, run ah quarantine stop {args.id} first")
+                print(QUARANTINE_CHECK)
+                quarantine.release(record, args.note)
+                print(f"released {args.id}")
+                if marker_dir is not None:
+                    for name in ("allow", "deny"):
+                        (marker_dir / name).unlink()
+                    marker_dir.rmdir()
+                return 0
+            paths = [path for path, _ in record.scope or ()] or [record.worktree or "unknown"]
+            age = max(0, int(time.time() - record.path.lstat().st_mtime))
+            details = f"{record.path.stem} {record.state} {age}s {record.reason or 'execution still active'} "
+            details += " ".join(map(str, paths))
+            if sys.platform == "darwin":
+                try:
+                    _, pids = sandbox.leftovers(record)
+                    details += " | live PIDs: " + (", ".join(map(str, pids)) or "none")
+                except (OSError, ValueError) as exc:
+                    details += f" | process inspection unavailable: {exc}"
+            print(hostexec.reason_text(details))
+    except (OSError, ValueError) as exc:
+        sys.exit(hostexec.reason_text(f"ah quarantine: {exc}"))
+    if action:
+        sys.exit(hostexec.reason_text(f"no blocking execution record {args.id!r}"))
+    print(QUARANTINE_CHECK if records else "no blocking execution records")
+    return 0
 
 
 def cmd_skills(args: argparse.Namespace, settings: Settings) -> int:
@@ -1010,6 +1089,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-rounds", type=int)
     p.add_argument("--research", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--tests", help="test command for this run")
+    p.add_argument("--host-tests", action="store_true", help="run tests on the host with approval or user opt-in")
     p.add_argument("--ship", action="store_true", help="ship when ready")
     p.set_defaults(func=cmd_do)
 
@@ -1057,6 +1137,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true",
                    help="remove even with uncommitted changes or commits that are not merged or pushed")
     p.set_defaults(func=cmd_clean)
+
+    p = sub.add_parser("quarantine", help="list blocking sandbox records, stop processes or release a record")
+    p.set_defaults(func=cmd_quarantine)
+    actions = p.add_subparsers(dest="action")
+    actions.add_parser("stop").add_argument("id")
+    release = actions.add_parser("release")
+    release.add_argument("id")
+    release.add_argument("--note", required=True)
 
     p = sub.add_parser("mcp", help="serve the harness as an MCP server on stdio (for Claude Code, Codex, ...)")
     p.set_defaults(func=cmd_mcp)

@@ -16,7 +16,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -49,9 +48,8 @@ TOOLS: list[dict[str, Any]] = [
     {"name": "harness_do",
      "description": "Start a multi-model change in the background: plan, plan review, execute in a git worktree, "
                     "tests, code review and fix rounds. It costs many model calls. Returns a run id at once. "
-                    "An MCP job never runs the project's test command on the user's machine: when the project has "
-                    "a test command, the run ends blocked at once, with no model call and no approval request "
-                    "(host tests run only in a foreground `ah do` the user starts in their own terminal). "
+                    "Project tests use the sandbox on macOS 15.4 or later. With a test command and no available "
+                    "sandbox, the run ends blocked. Host tests require a foreground `ah do --host-tests`. "
                     "Projects without a test command run normally.",
      "inputSchema": {"type": "object", "properties": {
          "repo": _REPO,
@@ -60,7 +58,7 @@ TOOLS: list[dict[str, Any]] = [
          "plan": {"type": "string", "description": "an approved plan; skips planning"},
          "executor": {"type": "string", "description": "role that writes the code (default executor)"},
          "research": {"type": "boolean", "description": "research the web before planning"}},
-         "required": ["task"]}},
+         "required": ["task"], "additionalProperties": False}},
     {"name": "harness_review", "description": "Start a code review of a PR or of the current branch against its "
                                               "base, in the background. Returns a run id.",
      "inputSchema": {"type": "object", "properties": {"repo": _REPO, "pr": {"type": "string"},
@@ -168,8 +166,6 @@ def _start(settings: Settings, kind: str, argv: list[str], *, task: str | None =
 
 
 def _run_report(settings: Settings, run_id: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", run_id):
-        raise ToolFailure("invalid run id")
     parts = []
     job = jobs.status(settings, run_id)
     if job:
@@ -189,7 +185,7 @@ def _run_report(settings: Settings, run_id: str) -> str:
     reviews = sorted(run_dir.glob("review*.json"), key=lambda path: path.stat().st_mtime)
     if reviews:
         parts.append(f"--- latest review ({reviews[-1].name})\n" + reviews[-1].read_text(encoding="utf-8")[-4000:])
-    if job and job["log_tail"] and job["state"] != "running":
+    if job and job["log_tail"] and job["state"] not in jobs.ACTIVE_STATES:
         parts.append("--- log tail\n" + job["log_tail"][-2500:])
     elif job:
         lines = [line for line in job["log_tail"].splitlines() if line.strip()]
@@ -209,7 +205,8 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
     if name == "harness_runs":
         listing = _cli(settings, "runs", "--limit", str(int(arguments.get("limit") or 20)))
         busy = jobs.running(settings)
-        return listing + ("\n\nrunning jobs: " + ", ".join(f"{j['id']} ({j['kind']})" for j in busy) if busy else "")
+        details = [f"{j['id']} ({j['kind']})" + (" [cancelling]" if j["state"] == "cancelling" else "") for j in busy]
+        return listing + ("\n\nrunning jobs: " + ", ".join(details) if details else "")
     if name == "harness_run":
         return _run_report(settings, str(arguments["run_id"]))
     if name == "harness_notifications":
@@ -220,8 +217,15 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
         session, event = serve.send(settings, str(arguments["text"]), arguments.get("session"))
         return f"queued in session {session}" + ("" if event else " (duplicate)") + "; ah serve must be running"
     if name == "harness_cancel":
-        return "cancelled" if jobs.cancel(settings, str(arguments["run_id"])) else "not running"
+        run_id = str(arguments["run_id"])
+        if not jobs.cancel(settings, run_id):
+            return "not running"
+        job = jobs.status(settings, run_id)
+        return "cancelling" if job and job["state"] == "cancelling" else "cancelled"
     if name == "harness_do":
+        schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)
+        if arguments.keys() - schema["properties"].keys():
+            raise ToolFailure("unsupported harness_do argument")
         argv = ["do"]
         if arguments.get("executor"):
             argv += ["--executor", str(arguments["executor"])]

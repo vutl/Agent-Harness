@@ -64,6 +64,7 @@ class ExecRequest:
     run_label: str = ""
     role_label: str = ""
     worktree: Path | None = None  # supply the tree explicitly when cwd is a subdirectory
+    project_directory: Path | None = None  # private sandbox state for the admission lock
 
     def __post_init__(self):
         object.__setattr__(self, "argv", tuple(self.argv))
@@ -83,6 +84,8 @@ class ExecResult:
     quarantined: bool = False
     # This run reserved its write scope. A quarantined result without it reports an earlier run's quarantine.
     admitted: bool = False
+    execution_id: str = ""
+    cut: int | None = None  # where the output lacks its middle, in bytes
 
 
 class Cancellation(Protocol):
@@ -91,6 +94,8 @@ class Cancellation(Protocol):
 
 class Backend(Protocol):
     def available(self) -> bool: ...
+
+    def unavailable_reason(self) -> str: ...
 
     def run(self, request: ExecRequest, *, cancel: Cancellation | None = None,
             verify: Callable[[], None] | None = None) -> ExecResult: ...
@@ -230,6 +235,26 @@ def _backend() -> Backend | None:
 
         return seatbelt
     return None
+
+
+def unavailable_reason() -> str:
+    """An empty reason means the backend passed its checks."""
+    try:
+        backend = _backend()
+    except ImportError as exc:
+        return f"cannot load Seatbelt: {exc}"
+    if backend is None:
+        return "no sandbox backend available (Seatbelt requires macOS 15.4 or later)"
+    return backend.unavailable_reason()
+
+
+def leftovers(record, *, stop: bool = False, release: bool = False) -> tuple[Path, list[int]]:
+    """The marker directory of a recorded execution and the processes of it that are alive, optionally stopping them."""
+    if sys.platform != "darwin":
+        raise ValueError("sandbox process inspection requires macOS")
+    from . import seatbelt
+
+    return seatbelt.leftovers(record, stop=stop, release=release)
 
 
 def run(request: ExecRequest, *, cancel: Cancellation | None = None,

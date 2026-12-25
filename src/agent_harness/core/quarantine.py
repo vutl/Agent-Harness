@@ -9,9 +9,10 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, replace
 from functools import cache
 from pathlib import Path
@@ -22,6 +23,8 @@ from .sandbox import EXECUTION_ID, Cancellation, follow, overlaps, path_text
 State = Literal["running", "clean", "quarantined", "released"]
 _MAX_RECORD = 32 * 1024
 _LOCK_SECONDS = 5
+_PROJECT_LOCK_SECONDS = 30
+_project_locks = threading.local()
 _START_TIME = re.compile(r"(?:[0-9]+\.[0-9]{6}|[a-f0-9-]{36}:[0-9]+)")
 
 
@@ -136,6 +139,10 @@ class Record:
     scope: tuple[tuple[Path, int], ...] | None = None  # None when the full scope is unknown
 
 
+class NoMarkers(ValueError):
+    """Nothing can tell which processes belong to an execution: it ended before it had markers, or they are unsafe."""
+
+
 class AdmissionCancelled(Exception):
     pass
 
@@ -157,18 +164,40 @@ def _locked(directory: Path, cancel: Cancellation | None = None) -> Iterator[Non
     except FileExistsError:
         pass
     _directory(directory)
-    fd = os.open(directory / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with _file_lock(directory / ".lock", _LOCK_SECONDS, "execution record", cancel):
+        yield
+
+
+@contextmanager
+def project_lock(directory: Path, cancel: Cancellation | None = None) -> Iterator[None]:
+    """Serialize admission and worktree changes for one project, with same-thread nesting."""
+    key = (os.getpid(), directory)
+    held = _project_locks.__dict__.setdefault("held", set())
+    if key in held:
+        yield
+        return
+    with _file_lock(directory / ".admission.lock", _PROJECT_LOCK_SECONDS, "sandbox admission", cancel):
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.remove(key)
+
+
+@contextmanager
+def _file_lock(path: Path, seconds: float, description: str, cancel: Cancellation | None) -> Iterator[None]:
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not _private(info, 0o600):
-            raise ValueError("invalid execution record lock")
-        deadline = time.monotonic() + _LOCK_SECONDS
+            raise ValueError(f"invalid {description} lock")
+        deadline = time.monotonic() + seconds
         while True:
             if cancel is not None and cancel.is_set():
                 raise AdmissionCancelled
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("execution record lock acquisition timed out")
+                raise TimeoutError(f"{description} lock acquisition timed out")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
@@ -328,6 +357,11 @@ def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()
     return _overlapping(_records(Path(directory)), worktree, write_roots)
 
 
+def blocking_records(directory: Path) -> list[Record]:
+    """All reservations and quarantines, including running records whose owner has disappeared."""
+    return [_blocking(record) for record in _records(directory) if record.state in ("running", "quarantined")]
+
+
 def _inode(root: Path) -> int:
     """Of a directory that the policy grants. The record must name that path and not what a link leads to."""
     info = root.lstat()
@@ -337,14 +371,16 @@ def _inode(root: Path) -> int:
 
 
 def begin(directory: Path, worktree: Path, execution_id: str, policy_hash: str, *,
-          write_roots: tuple[Path, ...] = (), cancel: Cancellation | None = None) -> Record:
+          write_roots: tuple[Path, ...] = (), cancel: Cancellation | None = None,
+          project_directory: Path | None = None) -> Record:
     if not EXECUTION_ID.fullmatch(execution_id):
         raise ValueError("invalid execution id")
     roots = tuple(dict.fromkeys((worktree, *write_roots)))
     state_directory = directory.resolve()
     if any(overlaps(state_directory, root) for root in roots):
         raise ValueError("execution record directory overlaps the write scope")
-    with _locked(directory, cancel):
+    admission = nullcontext() if project_directory is None else project_lock(project_directory, cancel)
+    with admission, _locked(directory, cancel):
         records = _records(directory)
         if _overlapping(records, worktree, roots[1:]):
             raise ValueError("write scope has an active or quarantined execution record")

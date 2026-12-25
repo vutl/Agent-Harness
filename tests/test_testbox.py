@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -781,6 +782,42 @@ def test_scratch_that_nobody_can_open_is_repaired_or_reported(tmp_path):
     else:
         assert str(scratch) in reason and locked.is_dir()
         locked.chmod(0o700)
+
+
+def test_clean_scratch_only_sweeps_generated_names(settings):
+    parent = testbox.sandbox_directory(settings.root.resolve())
+    generated = parent / ("run-" + "a" * 32)
+    generated.mkdir()
+    others = [parent / name for name in ("keep", "run-short", "run-" + "g" * 32, "run-" + "b" * 33)]
+    for directory in others:
+        directory.mkdir()
+    assert not testbox.clean_scratch(settings)
+    assert not generated.exists() and all(directory.is_dir() for directory in others)
+
+
+def test_scratch_deadline_is_checked_during_directory_enumeration(tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    enumerated = 0
+    now = 0
+
+    def entries():
+        nonlocal enumerated, now
+        for entry in range(1024):
+            enumerated += 1
+            now = 2
+            yield SimpleNamespace(name=str(entry))
+
+    def listdir(_fd):
+        return [entry.name for entry in entries()]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(testbox.os, "scandir", lambda _fd: nullcontext(entries()))
+        patch.setattr(testbox.os, "listdir", listdir)
+        patch.setattr(testbox.time, "monotonic", lambda: now)
+        reason = testbox._remove_scratch(scratch, seconds=1)
+    assert "not done after 1 seconds" in reason and scratch.is_dir()
+    assert 0 < enumerated < 1024
 
 
 def test_quarantine_keeps_scratch_and_unavailable_backend_does_not(box, monkeypatch):

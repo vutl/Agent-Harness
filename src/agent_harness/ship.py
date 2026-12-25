@@ -22,6 +22,7 @@ from .pipeline import (
     blocking,
     prompt,
     review_with_retry,
+    shown_command,
     stage_and_commit,
     tests_command,
 )
@@ -59,11 +60,14 @@ def guard(settings: Settings, worktree: Path, base: str) -> None:
 
 
 def push(settings: Settings, worktree: Path, branch: str) -> None:
+    gitops.check_quarantine(worktree)
+    gitops.check_branch_worktree(gitops._root(settings), branch)
     remote = gitops.configured_remote(settings)
     gitops.git("push", "-q", "-u", remote, gitops.check_ref(branch, "branch"), cwd=worktree)
 
 
 def open_pr(settings: Settings, worktree: Path, branch: str, title: str, body_file: Path) -> str:
+    gitops.check_quarantine(worktree)
     base_branch = gitops.configured_base(settings)
 
     def usable_url(value: Any) -> bool:
@@ -163,7 +167,7 @@ def fix_ci_prompt(settings: Settings, worktree: Path, *, branch: str, checks: st
     """The CI fixer's task: the failing log excerpt and the branch's diff, which the harness gathered. The harness
     also runs the tests; the worker is not told to run anything."""
     return prompt("fix_ci", settings, branch=branch, checks=checks, log=log, diff=ci_diff(worktree, bases),
-                  tests=tests_command(settings) or "no test command configured")
+                  tests=shown_command(tests_command(settings)) or "no test command configured")
 
 
 def review_pr(settings: Settings, pr: str, *, cwd: Path, log_dir: Path, post: bool = False) -> dict[str, Any]:
@@ -205,13 +209,14 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
         reason = (f"the worktree's git directory was changed: {exc}" if exc.blocked_by == "worktree_git_dir"
                   else str(exc))
         run = Run(settings, run_meta["id"], settings.state_dir / "runs" / run_meta["id"], [])
-        run.meta(status="blocked", reason=reason)
+        run.meta(status="blocked", reason=reason, blocked_by=exc.blocked_by)
         run.log(f"BLOCKED — {reason}; nothing further is committed, pushed or merged")
         raise ShipError(reason) from exc
 
 
 def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge: str | None) -> str:
     worktree, base, branch = Path(run_meta["worktree"]), run_meta["base"], run_meta["branch"]
+    gitops.check_quarantine(worktree)
     run = Run(settings, run_meta["id"], settings.state_dir / "runs" / run_meta["id"], [])
     policy = merge or settings.section("git").get("merge", "manual")
     if not gitops.has_remote(settings):

@@ -937,7 +937,7 @@ def test_mcp_do_job_is_blocked_at_once_and_the_slot_frees(gated, monkeypatch, ca
     monkeypatch.setenv("AGENT_HARNESS_SURFACE", "mcp")
     calls = fake_roles(monkeypatch)
     clock = fake_time(monkeypatch)
-    assert cli.main(["do", "--run-id", "do-mcp-blocked", "add a thing"]) == 1
+    assert cli.main(["do", "--host-tests", "--run-id", "do-mcp-blocked", "add a thing"]) == 1
     assert calls == [] and clock.sleeps == [] and not gated.sentinel.exists()
     assert "do-mcp-blocked: blocked" in capsys.readouterr().out
     meta = json.loads((gated.settings.state_dir / "runs" / "do-mcp-blocked" / "run.json").read_text())
