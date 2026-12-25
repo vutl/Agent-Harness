@@ -103,9 +103,9 @@ def test_clean_protects_live_and_unknown_scratch(settings, monkeypatch, tmp_path
     monkeypatch.setattr(testbox, "_account_home", lambda: tmp_path)
     parent = settings.state_dir / "sandbox"
     parent.mkdir(mode=0o700, parents=True)
-    live = parent / "live"
+    live = parent / ("run-" + "a" * 32)
     live.mkdir()
-    orphan = parent / "orphan"
+    orphan = parent / ("run-" + "b" * 32)
     orphan.mkdir()
     records = tmp_path / testbox._RECORDS
     records.mkdir(mode=0o700, parents=True)
@@ -154,6 +154,10 @@ def test_deep_scratch_and_outside_symlink(tmp_path):
     scratch.mkdir()
     outside = tmp_path / "outside"
     outside.write_text("keep")
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "sentinel").write_text("keep")
+    (scratch / "folder").symlink_to(folder, target_is_directory=True)
     fd = os.open(scratch, testbox._DIR_FLAGS)
     try:
         for _ in range(sys.getrecursionlimit() + 1):
@@ -166,3 +170,13 @@ def test_deep_scratch_and_outside_symlink(tmp_path):
         os.close(fd)
     assert not testbox._remove_scratch(scratch)
     assert not scratch.exists() and outside.read_text() == "keep"
+    assert (folder / "sentinel").read_text() == "keep"
+
+
+def test_a_wide_scratch_directory_is_removed_in_parts(tmp_path, monkeypatch):
+    monkeypatch.setattr(testbox, "_SCRATCH_NAMES", 256)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    for number in range(700):
+        (scratch / str(number)).touch()
+    assert not testbox._remove_scratch(scratch) and not scratch.exists()

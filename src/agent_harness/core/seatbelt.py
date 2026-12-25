@@ -406,6 +406,7 @@ class _Output:
             self._stop.set()
             self._reader.join()  # The reader only uses nonblocking I/O and a short poll.
         result = replace(result, **self.result())
+        result = replace(result, cut=len(self.head) if result.truncated else None)
         if not complete:
             reason = "sandbox output capture ended before EOF"
             if result.reason:
@@ -789,7 +790,8 @@ def _execute(request: ExecRequest, cancel: Cancellation | None, start: float,
     ):
         return replace(result, reason="record directory or write root overlaps trusted launcher files")
     record = quarantine.begin(request.record_directory, request.worktree, request.execution_id, digest,
-                              write_roots=request.policy.write_roots, cancel=cancel)
+                              write_roots=request.policy.write_roots, cancel=cancel,
+                              project_directory=request.project_directory)
     result = replace(result, admitted=True)
     cleanup_reason = ""
     marker_dir = None

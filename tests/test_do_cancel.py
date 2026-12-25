@@ -1,5 +1,8 @@
+import contextlib
 import json
+import os
 import signal
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,8 +10,8 @@ from types import SimpleNamespace
 import pytest
 from test_pipeline import fake_roles
 
-from agent_harness import jobs, mcp, pipeline, testbox
-from agent_harness.core import sandbox
+from agent_harness import cli, engines, jobs, mcp, pipeline, testbox
+from agent_harness.core import sandbox, tools
 
 
 @pytest.fixture
@@ -92,8 +95,19 @@ def test_sigterm_blocks_the_pipeline_without_another_model_call(settings, scratc
         assert cancel.is_set()
         return sandbox.ExecResult("cancelled", reason="cancelled before release", admitted=True)
 
+    finish = pipeline.Run.finish
+
+    def retry_cancel(run):
+        signal.raise_signal(signal.SIGTERM)
+        finish(run)
+
     monkeypatch.setattr(sandbox, "run", backend)
-    run, status = pipeline.pipeline(settings, "task", plan_text="plan", sandbox_tests=True)
+    monkeypatch.setattr(pipeline.Run, "finish", retry_cancel)
+    previous = signal.signal(signal.SIGTERM, lambda *_: pytest.fail("retried SIGTERM interrupted the pipeline"))
+    try:
+        run, status = pipeline.pipeline(settings, "task", plan_text="plan", sandbox_tests=True)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     meta = pipeline.load_run(settings, run.id)
     assert status == meta["status"] == meta["tests_status"] == "blocked"
     assert meta["reason"] == "cancelled" and Path(meta["worktree"]).is_dir() and not meta["sandbox_policy"]
@@ -191,7 +205,7 @@ def test_cancelled_sandbox_keeps_quarantined_scratch(settings, scratch, monkeypa
 def job_record(settings):
     directory = jobs.jobs_dir(settings)
     path = directory / "old.json"
-    path.write_text(json.dumps({"id": "old", "kind": "do", "pid": 123, "started": 1}))
+    path.write_text(json.dumps({"id": "old", "kind": "do", "pid": 123, "started": 1, "process_start": "start"}))
     return path
 
 
@@ -207,7 +221,7 @@ def test_slow_cancel_holds_slot_until_runner_ends(settings, job_record, monkeypa
         now += seconds
 
     monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now, sleep=sleep))
-    monkeypatch.setattr(jobs, "_alive", lambda pid: alive)
+    monkeypatch.setattr(jobs.quarantine, "process_start", lambda pid: "start" if alive else None)
     monkeypatch.setattr(jobs.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
     monkeypatch.setattr(jobs.hostexec, "expire_run_approvals", lambda settings, run_id: expired.append(run_id))
     monkeypatch.setattr(mcp, "_settings", lambda arguments: settings)
@@ -238,5 +252,112 @@ def test_slow_cancel_holds_slot_until_runner_ends(settings, job_record, monkeypa
 def test_legacy_cancel_marker_is_recognized(settings, job_record, monkeypatch):
     stored = json.loads(job_record.read_text())
     job_record.write_text(json.dumps({**stored, "cancelled": 2}))
-    monkeypatch.setattr(jobs, "_alive", lambda pid: True)  # its process number was given to another process
+    monkeypatch.setattr(jobs.quarantine, "process_start", lambda pid: "replacement")
     assert jobs.status(settings, "old")["state"] == "cancelled" and jobs.running(settings) == []
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_job_cannot_signal_an_unverified_process(settings, job_record, monkeypatch, legacy):
+    if legacy:
+        meta = json.loads(job_record.read_text())
+        del meta["process_start"]
+        job_record.write_text(json.dumps(meta))
+    monkeypatch.setattr(jobs.quarantine, "process_start", lambda pid: "replacement")
+    monkeypatch.setattr(jobs.os, "kill", lambda *_: None)
+    monkeypatch.setattr(jobs.os, "killpg", lambda *_: pytest.fail("signalled an unverified process"))
+    assert jobs.status(settings, "old")["state"] == "lost"
+    assert not jobs.cancel(settings, "old")
+
+
+def test_job_identity_is_checked_again_before_signalling(settings, job_record, monkeypatch):
+    starts = iter(("start", "replacement"))
+    monkeypatch.setattr(jobs.quarantine, "process_start", lambda pid: next(starts, None))
+    monkeypatch.setattr(jobs.os, "kill", lambda *_: None)
+    monkeypatch.setattr(jobs.os, "killpg", lambda *_: pytest.fail("signalled a replaced process"))
+    assert jobs.cancel(settings, "old")
+
+
+def test_old_job_can_still_cancel_its_own_child(settings, job_record, monkeypatch):
+    meta = json.loads(job_record.read_text())
+    del meta["process_start"]
+    job_record.write_text(json.dumps(meta))
+    child = SimpleNamespace(pid=123, returncode=None)
+    child.poll = lambda: child.returncode
+    monkeypatch.setitem(jobs._children, "old", child)
+    signals = []
+
+    def killpg(pid, signum):
+        signals.append((pid, signum))
+        child.returncode = -signum
+
+    monkeypatch.setattr(jobs.os, "killpg", killpg)
+    assert jobs.cancel(settings, "old")
+    assert signals == [(123, signal.SIGTERM)]
+
+
+@pytest.mark.parametrize(("phase", "during_spawn", "api_shell"), [
+    ("planner", True, False), ("executor", False, False), ("reviewer", False, False), ("executor", True, True),
+    ("ship", False, False),
+])
+def test_sigterm_reaps_model_worker_before_the_pipeline_exits(settings, monkeypatch, phase, during_spawn, api_shell):
+    settings.data["tests"] = {"command": ""}
+    fake_roles(monkeypatch, executor_writes=lambda tree: (tree / "feature").touch())
+    fake_role = pipeline.run_role
+    popen, killpg = subprocess.Popen, os.killpg
+    children, killed = [], []
+
+    def spawn(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        if during_spawn:
+            signal.raise_signal(signal.SIGTERM)
+        return child
+
+    def stop_when(_line):
+        signal.raise_signal(signal.SIGTERM)
+
+    def kill_worker(pid, signum):
+        killed.append((pid, signum))
+        signal.raise_signal(signal.SIGTERM)
+        killpg(pid, signum)
+
+    def run_role(settings, role, prompt, **kwargs):
+        if role != phase:
+            return fake_role(settings, role, prompt, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(engines.subprocess, "Popen", spawn)
+            patch.setattr(engines.os, "killpg", kill_worker)
+            if api_shell:
+                tools.tool_bash(tools.Context(root=kwargs["cwd"]), "exec /bin/sleep 60")
+            else:
+                command = ["/bin/sh", "-c", "echo started; exec /bin/sleep 60"]
+                engines.run_cli(command, "", timeout=5, stop_when=stop_when)
+        pytest.fail("model call returned after SIGTERM")
+
+    def outside(_signum, _frame):
+        pytest.fail("the pipeline did not handle SIGTERM")
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    previous = signal.signal(signal.SIGTERM, outside)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            if phase == "ship":
+                run = SimpleNamespace(id="ship", dir=settings.state_dir / "runs" / "ship")
+                monkeypatch.setattr(cli, "pipeline", lambda *args, **kwargs: (run, "ready"))
+                monkeypatch.setattr(cli, "cmd_ship", lambda *args: run_role(settings, "ship", ""))
+                cli.cmd_do(cli.build_parser().parse_args(["do", "--ship", "task"]), settings)
+            else:
+                pipeline.pipeline(settings, "task", sandbox_tests=True)
+        child, = children
+        assert stopped.value.code == 128 + signal.SIGTERM
+        assert killed == [(child.pid, signal.SIGKILL)] and child.returncode == -signal.SIGKILL
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)
+        assert signal.getsignal(signal.SIGTERM) is outside
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        for child in children:
+            if child.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=5)

@@ -43,8 +43,8 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -128,6 +128,22 @@ def check_quarantine(worktree: Path | None, *, verifying: str | None = None) -> 
         raise SandboxQuarantineError(f"sandbox record {record.path.stem} ({record.state}) blocks {worktree}: "
                                      f"{record.reason or 'execution still active'}")
     return False
+
+
+@contextmanager
+def quarantine_operation(root: Path, worktree: Path | None = None) -> Iterator[None]:
+    from .core.quarantine import project_lock
+    from .testbox import PolicyRefused, sandbox_directory
+
+    with ExitStack() as lock:
+        try:
+            with suppress(PolicyRefused):  # others may write there: no sandboxed run is admitted in this project either
+                lock.enter_context(project_lock(sandbox_directory(_real(root))))
+        except (OSError, ValueError) as exc:
+            raise SandboxQuarantineError(f"cannot lock sandbox admission for {root}: {exc}") from exc
+        if worktree is not None:
+            check_quarantine(worktree)
+        yield
 
 
 class NestedRepositoryError(GitTamperError):
@@ -648,11 +664,12 @@ def _worktree_entries(root: Path) -> list[dict[str, Any]]:
 
 def prune_worktrees(root: Path) -> None:
     """Git prunes repository-wide. Leave the registry intact if a missing tree is still reserved."""
-    if check_quarantine(None):
-        for entry in _worktree_entries(root):
-            if entry.get("prunable"):
-                check_quarantine(Path(entry["path"]))
-    git("worktree", "prune", cwd=root, check=False)
+    with quarantine_operation(root):
+        if check_quarantine(None):
+            for entry in _worktree_entries(root):
+                if entry.get("prunable"):
+                    check_quarantine(Path(entry["path"]))
+        git("worktree", "prune", cwd=root, check=False)
 
 
 def validate_resume_worktree(settings: Settings, worktree: Path, expected_branch: str) -> Path:
@@ -721,34 +738,58 @@ def unsaved_work(settings: Settings, worktree: Path, branch: str | None = None) 
     return reasons
 
 
+@contextmanager
+def unlink_runtime_links(worktree: Path, entries: list[str]) -> Iterator[None]:
+    """Unlink runtime symlinks using verified parent fds, and restore them if Git refuses removal."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    unlinked = []
+    with ExitStack() as opened:
+        root_fd = None
+        try:
+            if entries:
+                root_fd = os.open(worktree, flags)
+                opened.callback(os.close, root_fd)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+        for relative in entries if root_fd is not None else ():
+            path = Path(relative)
+            if path.is_absolute() or not path.parts or ".." in path.parts:
+                continue
+            parent = root_fd
+            try:
+                for part in path.parts[:-1]:
+                    parent = os.open(part, flags, dir_fd=parent)
+                    opened.callback(os.close, parent)
+                saved = os.readlink(path.name, dir_fd=parent)
+                os.unlink(path.name, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EINVAL):
+                    raise
+            else:
+                unlinked.append((parent, path.name, saved))
+        try:
+            yield
+        except GitError:
+            for parent, name, saved in unlinked:
+                with suppress(FileExistsError):
+                    os.symlink(saved, name, dir_fd=parent)
+            raise
+
+
 def remove_worktree(settings: Settings, worktree: Path, branch: str | None = None, *,
                     delete_branch: bool = True, force: bool = False) -> None:
-    check_quarantine(worktree)
     root = _root(settings)
-    if not force:
-        reasons = unsaved_work(settings, worktree, branch)
-        if reasons:
-            raise GitError("; ".join(reasons))
-    # Unlink runtime links first so nothing can follow them while removing.
-    unlinked = []
-    for relative in settings.section("worktree").get("link") or []:
-        target = worktree / relative
-        if target.is_symlink():
-            saved = os.readlink(target)
-            target.unlink()
-            unlinked.append((target, saved))
-    if force:
-        git("worktree", "remove", "--force", str(worktree), cwd=root, check=False)
-    else:
-        try:
-            git("worktree", "remove", str(worktree), cwd=root)
-        except GitError:
-            for target, saved in unlinked:
-                if not target.exists() and not target.is_symlink():
-                    target.symlink_to(saved)
-            raise
-    if branch and delete_branch:
-        git("branch", "-D", branch, cwd=root, check=not force)
+    with quarantine_operation(root, worktree):
+        if not force:
+            reasons = unsaved_work(settings, worktree, branch)
+            if reasons:
+                raise GitError("; ".join(reasons))
+        with unlink_runtime_links(worktree, settings.section("worktree").get("link") or []):
+            args = ("--force",) if force else ()
+            git("worktree", "remove", *args, str(worktree), cwd=root, check=not force)
+        if branch and delete_branch:
+            git("branch", "-D", branch, cwd=root, check=not force)
 
 
 # --- staging -----------------------------------------------------------------
@@ -963,32 +1004,35 @@ def stage_safely(settings: Settings, cwd: Path) -> StageResult:
     ``block_populated_gitlinks`` removes the ``.git`` and raises ``NestedRepositoryError``, and nothing is staged.
     Any other nested repository or gitlink (the work-tree path is a directory, has a ``.git``, or is a gitlink in the
     index or in HEAD) is refused with ``NESTED_REASON`` and given to no git command that could look inside it."""
-    protect = settings.protect() + list(settings.section("worktree").get("link") or [])
-    max_bytes = int(float(settings.section("safety").get("max_file_mb", 5)) * 1024 * 1024)
-    result = StageResult()
-    block_populated_gitlinks(cwd)
-    gitlinks = gitlink_paths(cwd)
-    for status, path in changed_paths(cwd):
-        full = cwd / path
-        reason = None
-        if is_protected(path, protect):
-            reason = "protected path"
-        elif full.is_symlink():
-            reason = "symlink"
-        elif _nested(cwd, path, status, gitlinks):
-            reason = NESTED_REASON
-        elif full.is_file() and full.stat().st_size > max_bytes:
-            reason = f"larger than {max_bytes // (1024 * 1024)} MB"
-        if reason:
-            if (path.rstrip("/"), reason) not in result.refused and (path, reason) not in result.refused:
-                result.refused.append((path, reason))
-            continue
-        if status.strip() == "D" or not full.exists():
-            git("rm", "-q", "--cached", "--ignore-unmatch", "--", path, cwd=cwd)
-        else:
-            git("add", "--", path, cwd=cwd)
-        result.staged.append(path)
-    return result
+    root = _root(settings)
+    operation = nullcontext() if _real(cwd) == _real(root) else quarantine_operation(root, cwd)
+    with operation:
+        protect = settings.protect() + list(settings.section("worktree").get("link") or [])
+        max_bytes = int(float(settings.section("safety").get("max_file_mb", 5)) * 1024 * 1024)
+        result = StageResult()
+        block_populated_gitlinks(cwd)
+        gitlinks = gitlink_paths(cwd)
+        for status, path in changed_paths(cwd):
+            full = cwd / path
+            reason = None
+            if is_protected(path, protect):
+                reason = "protected path"
+            elif full.is_symlink():
+                reason = "symlink"
+            elif _nested(cwd, path, status, gitlinks):
+                reason = NESTED_REASON
+            elif full.is_file() and full.stat().st_size > max_bytes:
+                reason = f"larger than {max_bytes // (1024 * 1024)} MB"
+            if reason:
+                if (path.rstrip("/"), reason) not in result.refused and (path, reason) not in result.refused:
+                    result.refused.append((path, reason))
+                continue
+            if status.strip() == "D" or not full.exists():
+                git("rm", "-q", "--cached", "--ignore-unmatch", "--", path, cwd=cwd)
+            else:
+                git("add", "--", path, cwd=cwd)
+            result.staged.append(path)
+        return result
 
 
 def _staged_entries(cwd: Path) -> list[tuple[str, str, str, str, str]]:
@@ -1047,14 +1091,19 @@ def unsafe_staged(settings: Settings, cwd: Path) -> list[str]:
 
 
 def commit_if_staged(cwd: Path, message: str, settings: Settings | None = None) -> bool:
-    if settings is not None:
-        problems = unsafe_staged(settings, cwd)
-        if problems:
-            raise GitError("refusing to commit unsafe staged changes:\n  " + "\n  ".join(problems))
-    if not git("diff", "--cached", "--name-only", SUBMODULES_SEE, cwd=cwd):
-        return False
-    git("commit", "--no-verify", "-q", "-m", message, cwd=cwd)
-    return True
+    root = settings.root if settings is not None else None
+    if root is None and (pin := pin_for(cwd)) is not None:
+        root = next((trusted.root for trusted in _TRUSTED.values() if pin.common == trusted.common), None)
+    operation = quarantine_operation(root, cwd) if root is not None else nullcontext()
+    with operation:
+        if settings is not None:
+            problems = unsafe_staged(settings, cwd)
+            if problems:
+                raise GitError("refusing to commit unsafe staged changes:\n  " + "\n  ".join(problems))
+        if not git("diff", "--cached", "--name-only", SUBMODULES_SEE, cwd=cwd):
+            return False
+        git("commit", "--no-verify", "-q", "-m", message, cwd=cwd)
+        return True
 
 
 # --- branch checks -----------------------------------------------------------
@@ -1339,23 +1388,24 @@ def check_branch_worktree(root: Path, branch: str) -> None:
 def merge_locally(settings: Settings, branch: str, base_branch: str | None = None) -> str:
     """Guarded ``git merge --no-ff`` of ``branch`` into the base branch of the main checkout."""
     root = _root(settings)
-    target = check_ref(base_branch, "base branch") if base_branch else configured_base(settings)
-    check_ref(branch, "branch")
-    check_branch_worktree(root, branch)
-    current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
-    if current != target:
-        raise GitError(f"main checkout is on {current!r}, not {target!r}")
-    if git("status", "--porcelain", "--untracked-files=no", SUBMODULES_SKIP, cwd=root):
-        raise GitError("main checkout has uncommitted changes to tracked files")
-    merge_base = git("merge-base", "--end-of-options", target, branch, cwd=root)
-    problems = unsafe_changes(settings, root, merge_base, branch)
-    risky = local_paths_at_risk(settings, branch, merge_base)
-    if risky:
-        problems += [f"{path}: exists locally (untracked/ignored); the merge would overwrite it" for path in risky]
-    if problems:
-        raise GitError("refusing to merge:\n  " + "\n  ".join(problems))
-    git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options", branch, cwd=root)
-    return git("rev-parse", "--short", "HEAD", cwd=root)
+    with quarantine_operation(root):
+        target = check_ref(base_branch, "base branch") if base_branch else configured_base(settings)
+        check_ref(branch, "branch")
+        check_branch_worktree(root, branch)
+        current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
+        if current != target:
+            raise GitError(f"main checkout is on {current!r}, not {target!r}")
+        if git("status", "--porcelain", "--untracked-files=no", SUBMODULES_SKIP, cwd=root):
+            raise GitError("main checkout has uncommitted changes to tracked files")
+        merge_base = git("merge-base", "--end-of-options", target, branch, cwd=root)
+        problems = unsafe_changes(settings, root, merge_base, branch)
+        risky = local_paths_at_risk(settings, branch, merge_base)
+        if risky:
+            problems += [f"{path}: exists locally (untracked/ignored); the merge would overwrite it" for path in risky]
+        if problems:
+            raise GitError("refusing to merge:\n  " + "\n  ".join(problems))
+        git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options", branch, cwd=root)
+        return git("rev-parse", "--short", "HEAD", cwd=root)
 
 
 def _fingerprint_entry(parent: int, path: Path, record: Callable[..., None], expected: int | None = None) -> None:

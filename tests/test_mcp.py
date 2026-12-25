@@ -380,10 +380,11 @@ def test_jobs_start_runs_the_runner_with_dash_P(repo, monkeypatch):
         return real(command, *args, **kwargs)
 
     monkeypatch.setattr(jobs.subprocess, "Popen", spy)
-    jobs.start(settings, "dash-p", "test", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=repo)
+    meta = jobs.start(settings, "dash-p", "test", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=repo)
     try:
         [command] = seen
         assert command[:5] == [sys.executable, "-P", "-E", "-m", "agent_harness.jobs"]
+        assert meta["process_start"] and meta["process_start"] == jobs.quarantine.process_start(meta["pid"])
     finally:
         jobs.cancel(settings, "dash-p")
 
@@ -401,3 +402,24 @@ def test_jobs_run_record_exit_codes_and_cancel(repo):
     assert jobs.running(settings) == [] and not jobs.cancel(settings, "j2")
     report = call("harness_run", repo=str(repo), run_id="j1")["content"][0]["text"]
     assert "job: finished (exit 3)" in report and "hello" in report
+
+
+@pytest.mark.parametrize("run_id", ["../../wt/x/evil", ".", "..", "x" * 101])
+def test_job_and_mcp_paths_require_a_valid_id(settings, monkeypatch, run_id):
+    monkeypatch.setattr(jobs, "jobs_dir", lambda *_: pytest.fail("looked up job paths with an invalid id"))
+    for operation in (jobs.status, jobs.cancel):
+        with pytest.raises(ValueError, match="invalid run id"):
+            operation(settings, run_id)
+    for name in ("harness_run", "harness_cancel"):
+        result = call(name, repo=str(settings.root), run_id=run_id)
+        assert result["isError"] and "invalid run id" in result["content"][0]["text"]
+
+
+def test_job_metadata_symlinks_are_refused(settings, monkeypatch, tmp_path):
+    metadata = tmp_path / "job.json"
+    metadata.write_text(json.dumps({"id": "linked", "pid": 123, "kind": "do", "process_start": "start"}))
+    (jobs.jobs_dir(settings) / "linked.json").symlink_to(metadata)
+    monkeypatch.setattr(jobs.quarantine, "process_start", lambda pid: "start")
+    monkeypatch.setattr(jobs.os, "killpg", lambda *_: pytest.fail("signalled a symlinked job"))
+    assert jobs.status(settings, "linked") is None
+    assert not jobs.cancel(settings, "linked")

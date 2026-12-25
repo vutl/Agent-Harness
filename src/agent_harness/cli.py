@@ -36,7 +36,7 @@ from .core.events import human_only
 from .core.providers import Message, ProviderError, ToolCall, resolve_key
 from .core.tools import Context, call_hash, needs_terminal, tool_set
 from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
-from .pipeline import Run, load_run, pipeline, research
+from .pipeline import Run, load_run, pipeline, pipeline_sigterm, research, shown_command
 from .ship import ShipError, clip_diff, gh_ready, review_pr, ship
 
 TEMPLATES = PACKAGE_DIR / "templates"
@@ -217,7 +217,7 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
         config = settings.root / PROJECT_DIR / "config.toml"
         line(config.exists(), f"project config: {config if config.exists() else 'missing (ah init)'}")
         tests = settings.section("tests").get("command")
-        line(bool(tests), f"tests: {tests or 'not set'}")
+        line(bool(tests), f"tests: {shown_command(tests) if tests else 'not set'}")
         mode = ("user opt-in, bound to the test command (a foreground `ah do --host-tests` at a terminal runs "
                 "that command unsandboxed without asking; a pinned [projects.\"<id>\".tests] command in your user "
                 "config, or the "
@@ -243,7 +243,7 @@ def cmd_status(args: argparse.Namespace, settings: Settings) -> int:
     from .pipeline import tests_command
 
     command = tests_command(settings)
-    print(f"tests: configured ({command})" if command else "tests: not configured")
+    print(f"tests: configured ({shown_command(command)})" if command else "tests: not configured")
     state = read_state(settings)
     now = time.time()
     logged = {a["name"] for a in accounts(settings)}
@@ -500,6 +500,7 @@ def cmd_research(args: argparse.Namespace, settings: Settings) -> int:
     return 0 if brief else 1
 
 
+@pipeline_sigterm()
 def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
     _need_root(settings)
     task = args.task.read_text(encoding="utf-8") if args.task else args.text

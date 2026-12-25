@@ -1,5 +1,7 @@
 """Pipeline and worktree guards with a fake backend and real local Git repositories."""
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -148,15 +150,25 @@ def test_doctor_reports_backend(settings, monkeypatch, capsys, reason):
 
 @pytest.mark.parametrize("baseline", [True, False])
 def test_policy_refusal_before_executor(settings, isolated, monkeypatch, baseline, capsys):
-    settings.data["tests"].update(baseline=baseline, network="allow")
+    settings.data["tests"].update(baseline=baseline, dependency_dir=str(settings.root / "missing"))
     seen = fake_roles(monkeypatch, executor_writes=lambda tree: put(tree / "feature"))
     args = cli.build_parser().parse_args(["do", "--run-id", "policy", "task"])
     assert cli.cmd_do(args, settings) == 1
     meta = pipeline.load_run(settings, "policy")
     assert Path(meta["worktree"]).is_dir() and meta["tests_status"] == "blocked"
-    assert seen == ["planner", "plan_review"] and "tests.network" in meta["reason"]
+    assert seen == ["planner", "plan_review"] and "dependency_dir" in meta["reason"]
     out = capsys.readouterr().out
     assert "dependency_dir" in out and "host tests" not in out
+
+
+@pytest.mark.parametrize("options", [{"network": "allow"}, {"timeout": 0}])
+def test_settings_that_need_no_worktree_are_refused_before_any_model_call(settings, isolated, monkeypatch, options):
+    settings.data["tests"].update(options)
+    seen = fake_roles(monkeypatch, executor_writes=lambda tree: pytest.fail("executor"))
+    run, status = pipeline.pipeline(settings, "task", sandbox_tests=True)
+    meta = pipeline.load_run(settings, run.id)
+    assert status == meta["tests_status"] == "blocked" and seen == []
+    assert f"tests.{next(iter(options))}" in meta["reason"]
 
 
 @pytest.mark.parametrize(("status", "code", "reason", "expected", "summary"), [
@@ -206,6 +218,50 @@ def test_known_failures_excuse_only_a_complete_run(settings, isolated, monkeypat
     assert pipeline.load_run(settings, run.id)["tests_location"] == "sandbox (seatbelt)"
 
 
+_KNOWN = b"FAILED tests/test_old.py::test_known - old\n1 failed\n"
+
+
+@pytest.mark.parametrize("code", [126, 127, 137])
+def test_a_command_that_did_not_run_to_its_end_is_never_excused(settings, isolated, monkeypatch, code):
+    fake_roles(monkeypatch, executor_writes=lambda tree: put(tree / "feature"))
+    results = iter([sandbox.ExecResult("completed", 1, _KNOWN), sandbox.ExecResult("completed", code, _KNOWN)])
+    monkeypatch.setattr(testbox, "run", lambda *a, **kw: next(results))
+    run, status = pipeline.pipeline(settings, "task", plan_text="plan", sandbox_tests=True, max_rounds=0)
+    assert status == "changes" and pipeline.load_run(settings, run.id)["tests_status"] == "failed"
+
+
+@pytest.mark.parametrize("base", [
+    sandbox.ExecResult("completed", 1, _KNOWN, truncated=True), sandbox.ExecResult("timeout", None, _KNOWN),
+    sandbox.ExecResult("completed", 137, _KNOWN)])
+def test_an_incomplete_baseline_excuses_nothing_also_on_resume(settings, isolated, monkeypatch, base):
+    fake_roles(monkeypatch, executor_writes=lambda tree: put(tree / "feature"))
+    failed = sandbox.ExecResult("completed", 1, _KNOWN)
+    results = iter([base, failed, failed])
+    monkeypatch.setattr(testbox, "run", lambda *a, **kw: next(results))
+    monkeypatch.setattr(testbox, "preflight", lambda *a, **kw: None)
+    run = pipeline.Run.new(settings, "incomplete")
+    options = dict(run=run, task="task", plan="plan", executor="executor", max_rounds=0,
+                   baseline_ref="HEAD", sandbox_tests=True)
+    outcome = pipeline.execute(settings, **options)
+    assert outcome.status == "changes"
+    assert pipeline.execute(settings, resume_worktree=outcome.worktree, **options).status == "changes"
+    assert next(results, None) is None  # the baseline was reused, not sampled again
+
+
+def test_an_undecodable_failure_id_is_not_compared(settings, tmp_path):
+    result = sandbox.ExecResult("completed", 1, b"FAILED t.py::test[\xff] - x\n")
+    assert not pipeline._sandbox_outcome(result, tmp_path / "log", 5).complete
+
+
+def test_shared_state_directory_does_not_stop_a_commit(settings, account):
+    """Nobody runs sandboxed tests in such a project, so there is nothing to exclude."""
+    tree, _ = make_run(settings, "shared")
+    settings.state_dir.chmod(0o775)
+    put(tree / "new")
+    git(tree, "add", "new")
+    assert gitops.commit_if_staged(tree, "commit", settings=settings)
+
+
 def test_cleanup_keeps_a_link_into_the_bundle(tmp_path):
     tree, bundle, removed = tmp_path / "tree", (tmp_path / "bundle").resolve(), []
     put(bundle / "node_modules/package")
@@ -232,6 +288,8 @@ def test_sampled_baseline_and_reused_policy(settings, isolated, monkeypatch):
     settings.data["tests"]["network"] = "allow"
     resumed = pipeline.execute(settings, resume_worktree=outcome.worktree, **options)
     assert resumed.status == "blocked" and seen == ["executor", "reviewer"]
+    audited = [json.loads(line)["phase"] for line in (run.dir / "sandbox.jsonl").read_text().splitlines()]
+    assert audited == ["baseline", "round", "round"]  # the reused baseline did not run again
     assert not list((settings.state_dir / "sandbox").glob("run-*"))
 
 
@@ -366,7 +424,7 @@ def test_worktree_guards_and_release(settings, account, monkeypatch, state, tty,
     assert not tree.exists()
 
 
-def test_no_account_or_records_needs_no_process(settings, account, monkeypatch):
+def test_missing_records_need_no_process(settings, account, monkeypatch):
     tree, _ = make_run(settings, "empty")
     monkeypatch.setattr(quarantine, "check", lambda *a, **kw: pytest.fail("record scan"))
     monkeypatch.setattr(gitops, "git_process", lambda *a, **kw: pytest.fail("git process"))
@@ -374,11 +432,121 @@ def test_no_account_or_records_needs_no_process(settings, account, monkeypatch):
     gitops.check_quarantine(tree)
     gitops.check_branch_worktree(settings.root, "harness/empty")
 
+
+@pytest.mark.parametrize("worktree", [False, True])
+def test_missing_account_blocks_quarantine_check(settings, monkeypatch, worktree):
     def missing():
         raise KeyError
 
     monkeypatch.setattr(testbox, "_account_home", missing)
-    gitops.check_quarantine(tree)
+    with pytest.raises(gitops.SandboxQuarantineError, match="cannot locate the account"):
+        gitops.check_quarantine(settings.root if worktree else None)
+
+
+@pytest.mark.parametrize("operation", ["remove", "merge", "prune", "stage and commit", "commit", "dependency cleanup"])
+def test_admission_cannot_interleave_with_worktree_changes(settings, account, monkeypatch, operation):
+    tree, branch = make_run(settings, "exclusive")
+    commit(tree, "feature")
+    put(tree / "new")
+    git(tree, "add", "new")
+    state = testbox.sandbox_directory(settings.root.resolve())
+    account.mkdir(mode=0o700, parents=True)
+    monkeypatch.setattr(quarantine, "_PROJECT_LOCK_SECONDS", 0.1)
+    checked = []
+
+    def try_admission():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            admission = pool.submit(quarantine.begin, account, tree.resolve(), "overlap", "a" * 64,
+                                    project_directory=state)
+            with pytest.raises(TimeoutError, match="sandbox admission lock"):
+                admission.result(timeout=5)
+        checked.append(operation)
+
+    if operation == "stage and commit":
+        stage = gitops.stage_safely
+
+        def stage_then_try(*args):
+            result = stage(*args)
+            try_admission()
+            return result
+
+        monkeypatch.setattr(gitops, "stage_safely", stage_then_try)
+        pipeline.stage_and_commit(settings, tree, "commit", SimpleNamespace(log=lambda _: None))
+    elif operation == "dependency cleanup":
+        scan = testbox._scan_dependencies
+
+        def scan_then_try(*args, **kwargs):
+            try_admission()
+            return scan(*args, **kwargs)
+
+        monkeypatch.setattr(testbox, "_scan_dependencies", scan_then_try)
+        testbox.preflight(settings, tree, "true", log=lambda _: None)
+    else:
+        original_git = gitops.git
+        match = {"remove": ("worktree", "remove"), "prune": ("worktree", "prune"),
+                 "merge": ("merge",), "commit": ("commit",)}[operation]
+
+        def git_then_try(*args, **kwargs):
+            if args[:len(match)] == match:
+                try_admission()
+            return original_git(*args, **kwargs)
+
+        monkeypatch.setattr(gitops, "git", git_then_try)
+        if operation == "remove":
+            gitops.remove_worktree(settings, tree, branch, force=True)
+        elif operation == "prune":
+            gitops.prune_worktrees(settings.root)
+        elif operation == "merge":
+            gitops.merge_locally(settings, branch)
+        else:
+            gitops.commit_if_staged(tree, "commit")
+    assert checked == [operation]
+
+    record = quarantine.begin(account, settings.root.resolve(), "later", "a" * 64, project_directory=state)
+    quarantine.finish(record)
+
+
+def test_pipeline_test_admission_passes_the_project_lock_and_times_out(settings, account, monkeypatch):
+    tree, _ = make_run(settings, "admission")
+    monkeypatch.setattr(quarantine, "_PROJECT_LOCK_SECONDS", 0.1)
+    monkeypatch.setattr(seatbelt, "available", lambda: True)
+    monkeypatch.setattr(sandbox, "_backend", lambda: seatbelt)
+    monkeypatch.setattr(seatbelt, "_launch", lambda *a: pytest.fail("started tests during a worktree operation"))
+    with gitops.quarantine_operation(settings.root, tree), ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(testbox.run, settings, tree, "true").result(timeout=5)
+        with pytest.raises(gitops.SandboxQuarantineError, match="sandbox admission lock acquisition timed out"):
+            pool.submit(gitops.prune_worktrees, settings.root).result(timeout=5)
+    assert result.status == "blocked" and "sandbox admission lock acquisition timed out" in result.reason
+    assert not result.admitted and not list(account.glob("*.json"))
+
+
+@pytest.mark.parametrize("baseline", [False, True])
+def test_worktree_teardown_does_not_follow_a_runtime_link_parent(settings, monkeypatch, tmp_path, baseline):
+    settings.data["worktree"] = {"link": ["runtime/input"]}
+    source = put(settings.root / "runtime/input")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = outside / "input"
+    link.symlink_to(source)
+
+    def replace_parent(tree):
+        (tree / "runtime/input").unlink()
+        (tree / "runtime").rmdir()
+        (tree / "runtime").symlink_to(outside, target_is_directory=True)
+
+    if baseline:
+        def fake_tests(_settings, tree, *_args, **_kwargs):
+            replace_parent(tree)
+            return True, "passed"
+
+        monkeypatch.setattr(pipeline, "run_tests", fake_tests)
+        pipeline._sample_baseline_on_base(settings, "HEAD", tmp_path / "baseline.log", None)
+    else:
+        tree, branch = make_run(settings, "links")
+        replace_parent(tree)
+        gitops.remove_worktree(settings, tree, branch, force=True)
+        assert not tree.exists()
+    assert link.readlink() == source
 
 
 @pytest.mark.parametrize("state", ["quarantined", "ownerless"])

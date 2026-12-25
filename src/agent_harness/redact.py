@@ -24,6 +24,7 @@ _PARTIAL_TOKEN = re.compile(
     r"|AIza[A-Za-z0-9_-]*|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?)\Z"
 )
 _KEY_KIND = r"(?:(?:[A-Z0-9]+ ){0,4}PRIVATE KEY|PGP PRIVATE KEY BLOCK)"
+_KEY_END = re.compile(rf"\A(?:(?!-----BEGIN ).)*?-----END {_KEY_KIND}-----", re.S)
 _KEY = re.compile(rf"-----BEGIN {_KEY_KIND}-----.*?(?:-----END {_KEY_KIND}-----|\Z)", re.S)
 # Up to the last @ before the host ends: a password may itself hold an @.
 _USERINFO = _START + r"[A-Za-z][A-Za-z0-9+.-]{0,30}://[^:/@\s]*:([^/\s\"'<>]+)"
@@ -36,6 +37,9 @@ def _literal_spans(text: str, value: str) -> Iterator[tuple[int, int]]:
     while (start := text.find(value, end)) != -1:
         end = start + len(value)
         yield start, end
+
+
+_FIRST_WORD = re.compile(r"\A\S+")
 
 
 def _prefix_at_end(text: str, value: str) -> int:
@@ -63,7 +67,8 @@ class Redactor:
         values = (os.environ.get(name, "") for name in os.environ if secret_env_name(name))
         self._values = {value for value in values if len(value) >= 8}
 
-    def text(self, text: str, *, truncated: bool = False) -> str:
+    def text(self, text: str, *, truncated: bool = False, continued: bool = False) -> str:
+        """``truncated``: something is missing after the text. ``continued``: something is missing before it."""
         clipped = len(text) > LIMIT
         text = text[:LIMIT]
         spans = [
@@ -72,6 +77,12 @@ class Redactor:
             (match.span(1) for match in _PASSWORD.finditer(text)),
         ]
         spans.extend(_literal_spans(text, value) for value in self._values)
+        if continued:  # the text can start inside a secret, and nothing tells a token's end from another word
+            start = max((_prefix_at_end(text[:len(value) - 1][::-1], value[::-1]) for value in self._values), default=0)
+            for pattern in (_FIRST_WORD, _KEY_END):
+                start = max(start, match.end() if (match := pattern.match(text)) else 0)
+            if start:
+                spans.append(iter([(0, start)]))
         if truncated or clipped:
             cut = max((_prefix_at_end(text, value) for value in self._values), default=0)
             if cut:

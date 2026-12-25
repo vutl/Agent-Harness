@@ -125,8 +125,17 @@ if os.fork() == 0:
 while not Path("child.pid").exists() or not Path("child.pid").stat().st_size:
     time.sleep(0.01)
 """
+    at_review = []
+    original = pipeline.review_diff
+
+    def before_review(cwd, *args):
+        at_review.append(_alive(int((cwd / "child.pid").read_text())))
+        return original(cwd, *args)
+
+    monkeypatch.setattr(pipeline, "review_diff", before_review)
     run, status, tree = run_project(settings, monkeypatch, "python3 probe.py",
                                     lambda path: put(path / "probe.py", source), baseline=False)
+    assert at_review == [False]
     assert status == "ready" and not _alive(int((tree / "child.pid").read_text())), run.dir
     assert testbox.blocking_records(tree) == []
 
@@ -264,13 +273,13 @@ print(sandbox.run(request), flush=True)
 def test_clean_darwin_scratch(settings, home):
     parent = settings.state_dir / "sandbox"
     parent.mkdir(mode=0o700, parents=True)
-    scratch = parent / "leftover"
+    scratch = parent / ("run-" + "a" * 32)
     scratch.mkdir()
     outside = put(home / "outside", "keep")
     (scratch / "link").symlink_to(outside)
     immutable = put(scratch / "immutable", "keep")
     denied = put(scratch / "denied", "keep")
-    blocked = parent / "blocked"
+    blocked = parent / ("run-" + "b" * 32)
     blocked.mkdir()
     tree = home / "tree"
     tree.mkdir()

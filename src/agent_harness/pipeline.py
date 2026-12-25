@@ -273,6 +273,35 @@ class _SandboxInterrupted(KeyboardInterrupt):
     pass
 
 
+class _PipelineTerminated(SystemExit):
+    pass
+
+
+def _stop_pipeline(signum: int, _frame: Any) -> None:
+    signal.signal(signum, signal.SIG_IGN)
+    raise _PipelineTerminated(128 + signum)
+
+
+@contextmanager
+def pipeline_sigterm() -> Iterator[None]:
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGTERM) is _stop_pipeline):
+        yield
+        return
+
+    previous = signal.signal(signal.SIGTERM, _stop_pipeline)
+    previous = previous if previous is not None else signal.SIG_DFL
+    try:
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+    except _PipelineTerminated:
+        if previous == signal.SIG_DFL:
+            signal.raise_signal(signal.SIGTERM)  # Keep the runner's signal exit status.
+        raise
+
+
 @contextmanager
 def _sandbox_signals() -> Iterator[_TestCancellation]:
     cancel = _TestCancellation()
@@ -284,15 +313,25 @@ def _sandbox_signals() -> Iterator[_TestCancellation]:
         if cancel.signum is None or signum == signal.SIGINT:
             cancel.signum = signum
 
+    def restore(signum: int, previous: Any) -> None:
+        if signum == signal.SIGTERM and cancel.signum is not None and previous is _stop_pipeline:
+            previous = signal.SIG_IGN  # The pipeline still has to record the cancellation.
+        signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
+
     with ExitStack() as handlers:
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous = signal.signal(signum, request)
-            handlers.callback(signal.signal, signum, previous if previous is not None else signal.SIG_DFL)
+            handlers.callback(restore, signum, previous)
         yield cancel
 
 
 def _test_diagnostic(redactor: redact.Redactor, text: object) -> str:
     return hostexec.reason_text(redactor.text(str(text)))
+
+
+def shown_command(command: object) -> str:
+    """The test command as a prompt, a terminal or an agent may see it."""
+    return _test_diagnostic(redact.Redactor(), command)
 
 
 def _command_hash(command: str) -> str:
@@ -304,6 +343,8 @@ def _redact_test_output(redactor: redact.Redactor, output: str, *, truncated: bo
     # Replacing a secret can hide a whole failure line, including the runner's prefix.
     complete = (not truncated and len(output) <= redact.LIMIT
                 and (safe == output or failing_tests(output) == failing_tests(safe)))
+    if complete and "\ufffd" in safe:  # two names can look the same once their invalid bytes are replaced
+        complete = not any("\ufffd" in failure for failure in failing_tests(safe))
     return safe, complete
 
 
@@ -314,10 +355,11 @@ def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float, *,
         redactor = redact.Redactor()
     if reason is None:
         reason = _test_diagnostic(redactor, result.reason)
-    raw_output = result.output.decode("utf-8", errors="replace")
-    output, complete = _redact_test_output(redactor, raw_output, truncated=result.truncated)
+    head, tail = result.output[:result.cut], b"" if result.cut is None else result.output[result.cut:]
+    output, complete = _redact_test_output(redactor, head.decode("utf-8", errors="replace"), truncated=result.truncated)
     if result.truncated:
         output += f"\n[output truncated, {result.bytes_seen} bytes seen]\n"
+        output += redactor.text(tail.decode("utf-8", errors="replace"), truncated=True, continued=True)
     stopped = result.reason.startswith("stopped:")
     if result.quarantined or result.status in ("blocked", "cancelled") or stopped:
         cancelled = result.status == "cancelled" and not result.quarantined and not stopped
@@ -344,7 +386,9 @@ def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float, *,
     if audit_failed:
         output += "\ncould not append sandbox audit record\n"
     log.write_text(output, encoding="utf-8")
-    outcome.complete = result.status == "completed" and complete
+    # Codes from 126 say that the command did not run, or that a signal ended it.
+    ended = result.exit_code is not None and 0 <= result.exit_code < 126
+    outcome.complete = result.status == "completed" and ended and complete
     return outcome
 
 
@@ -668,7 +712,7 @@ def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
     temp_root = Path(tempfile.mkdtemp(prefix="base-", dir=wt_dir))
     sample_wt = temp_root / "wt"
     gitops.check_quarantine(sample_wt)
-    linked: list[Path] = []
+    linked: list[str] = []
     quarantined = False
     try:
         gitops.git("worktree", "add", "--detach", "-q", str(sample_wt), base, cwd=root)
@@ -677,7 +721,7 @@ def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
             if source.exists() and not target.exists() and not target.is_symlink():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.symlink_to(source)
-                linked.append(target)
+                linked.append(relative)
         return run_tests(settings, sample_wt, base_log, tests_override,
                          sandbox_tests=sandbox_tests, run=run, phase="baseline")
     except gitops.SandboxQuarantineError:
@@ -685,13 +729,11 @@ def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
         raise
     finally:
         if not quarantined:
-            gitops.check_quarantine(sample_wt)
-            for target in linked:
-                if target.is_symlink():
-                    target.unlink()
-            gitops.git("worktree", "remove", "--force", str(sample_wt), cwd=root, check=False)
-            gitops.prune_worktrees(root)
-            shutil.rmtree(temp_root, ignore_errors=True)
+            with gitops.quarantine_operation(root, sample_wt):
+                with gitops.unlink_runtime_links(sample_wt, linked):
+                    gitops.git("worktree", "remove", "--force", str(sample_wt), cwd=root, check=False)
+                gitops.prune_worktrees(root)
+                shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run) -> list[str]:
@@ -702,24 +744,25 @@ def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run)
     anything is staged. A gitlink the base does not have that reached the index anyway (the worker ran ``git add`` or
     ``update-index`` itself) is taken out of the index and ends the run ``blocked`` the same way: the worker is not
     asked to fix it, and nothing is committed from this round."""
-    staged = gitops.stage_safely(settings, worktree)
-    notes = [f"{path} ({reason})" for path, reason in staged.refused]
-    dropped = gitops.drop_staged_gitlinks(worktree)
-    if dropped:
+    with gitops.quarantine_operation(gitops._root(settings), worktree):
+        staged = gitops.stage_safely(settings, worktree)
+        notes = [f"{path} ({reason})" for path, reason in staged.refused]
+        dropped = gitops.drop_staged_gitlinks(worktree)
+        if dropped:
+            if notes:
+                run.log("not staged: " + ", ".join(notes))
+            raise gitops.NestedRepositoryError(
+                f"a submodule or nested repository reached the index ({', '.join(dropped[:10])}); removed from the "
+                "index with update-index; nothing is committed from this worktree")
+        unsafe = gitops.unsafe_staged(settings, worktree)
+        if unsafe:
+            notes.extend(unsafe)
+            run.log("not staged: " + ", ".join(notes))
+            return notes
         if notes:
             run.log("not staged: " + ", ".join(notes))
-        raise gitops.NestedRepositoryError(
-            f"a submodule or nested repository reached the index ({', '.join(dropped[:10])}); removed from the "
-            "index with update-index; nothing is committed from this worktree")
-    unsafe = gitops.unsafe_staged(settings, worktree)
-    if unsafe:
-        notes.extend(unsafe)
-        run.log("not staged: " + ", ".join(notes))
+        gitops.commit_if_staged(worktree, message, settings=settings)
         return notes
-    if notes:
-        run.log("not staged: " + ", ".join(notes))
-    gitops.commit_if_staged(worktree, message, settings=settings)
-    return notes
 
 
 def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str, max_rounds: int,
@@ -874,7 +917,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                      and existing_meta.get("baseline_outcome") != "blocked")
         if can_reuse:
             base_passed = bool(existing_meta.get("baseline_passed"))
-            if not base_passed:
+            if not base_passed and existing_meta.get("baseline_complete"):
                 baseline = failing_tests(base_log.read_text(encoding="utf-8"))
         else:
             if baseline_sha is not None or resume_worktree is not None:
@@ -887,14 +930,17 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             base_outcome = outcome_of(base_result)
             if base_outcome == "blocked" and not stop_on_blocked and not getattr(base_result, "policy", False):
                 base_outcome = "failed"
+            base_complete = getattr(base_result, "complete", True)
             run.meta(baseline_base=baseline_base, baseline_command_sha256=command_hash, baseline_passed=base_passed,
-                     baseline_outcome=base_outcome, baseline_sandboxed=sandbox_tests)
+                     baseline_outcome=base_outcome, baseline_sandboxed=sandbox_tests, baseline_complete=base_complete)
             if base_outcome == "blocked":
                 message = f"tests on base: BLOCKED — {base_summary}; not running the executor"
                 return tests_blocked(base_summary, message, policy=getattr(base_result, "policy", False))
             if not base_passed:
-                baseline = failing_tests(base_log.read_text(encoding="utf-8"))
-                run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block")
+                if base_complete:
+                    baseline = failing_tests(base_log.read_text(encoding="utf-8"))
+                run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block"
+                        + ("" if base_complete else " (the run did not end normally, so it excuses no failure)"))
 
     def check_policy() -> ExecOutcome | None:
         if not sandbox_tests or not command:
@@ -1030,7 +1076,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if not passed:
             problem = f"tests fail: {summary}"
             if new_failures:
-                problem += "; new failures (not failing on the base): " + ", ".join(sorted(new_failures)[:20])
+                problem += "; new failures (not failing on the base): " + ", ".join(
+                    _test_diagnostic(run.redactor, name) for name in sorted(new_failures)[:20])
             fix = ("fix these new failures; tests that already fail on the base branch are out of scope"
                    if baseline else "make the test suite pass")
             issues.append({"severity": "blocking", "file": None, "line": None, "problem": problem, "fix": fix})
@@ -1043,6 +1090,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     return conclude(status)
 
 
+@pipeline_sigterm()
 def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run_id: str | None = None,
              planner: str = "planner", executor: str = "executor", max_rounds: int | None = None,
              with_research: bool | None = None, tests_override: str | None = None,
@@ -1062,6 +1110,8 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
             if sandbox_tests:
                 if command and (reason := sandbox.unavailable_reason()):
                     raise testbox.PolicyRefused(reason)
+                if command:
+                    testbox.check_options(settings, command)
             else:
                 with hostexec.foreground_run():
                     grant = hostexec.request_run_approval(settings, run, command, base, explicit_host=explicit_host)

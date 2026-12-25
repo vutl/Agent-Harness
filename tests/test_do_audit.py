@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from test_pipeline import fake_roles
 
-from agent_harness import gitops, pipeline, redact, testbox
+from agent_harness import cli, gitops, pipeline, redact, ship, testbox
 from agent_harness.core import hostexec, sandbox
 
 
@@ -43,6 +43,34 @@ def test_secrets_directly_after_an_escape_or_a_colour(before):
 def test_text_that_only_resembles_a_token():
     text = "task-" + "a" * 40 + " http://localhost:8080/x user@example.org disk-" + "b" * 40
     assert redact.Redactor().text(text) == text
+
+
+def test_secret_across_the_cut_in_the_middle_of_the_output(tmp_path, monkeypatch):
+    secret = "planted " + "value-with-a-space"
+    monkeypatch.setenv("AH_TEST_SECRET", secret)
+    token = "gh" + "p_" + "x" * 36
+    key = "-----BE" + "GIN PRIVATE KEY-----\nbody one\nbody two\n-----END PRIVATE KEY-----"
+    for value, split in ((token, 12), (secret, 5), (secret, 12), (key, 32), (f"https://u:{token}@h", 20)):
+        output = f"start {value} end".encode()
+        cut = len("start ") + split
+        log = tmp_path / "tests.log"
+        result = sandbox.ExecResult("completed", 1, output, truncated=True, bytes_seen=999, cut=cut)
+        pipeline._sandbox_outcome(result, log, 5)
+        text = log.read_text()
+        assert text.startswith("start ") and " end" in text and "999 bytes seen" in text
+        for part in (value[:split], value[split:]):
+            assert part.strip() not in text, text
+
+
+def test_configured_command_is_shown_redacted(settings, monkeypatch, capsys):
+    secret = "planted-" + "command-credential"
+    monkeypatch.setenv("AH_TEST_PASSWORD", secret)
+    settings.data["tests"]["command"] = f"run-tests --password {secret}"
+    prompt = ship.fix_ci_prompt(settings, settings.root, branch="b", checks="c", log="l", bases=[])
+    assert secret not in prompt and f"--password {redact.MARKER}" in prompt
+    cli.cmd_status(None, settings)
+    out = capsys.readouterr().out
+    assert secret not in out and redact.MARKER in out
 
 
 def test_environment_snapshot_and_safe_names(monkeypatch):

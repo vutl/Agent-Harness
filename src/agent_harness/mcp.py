@@ -16,7 +16,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -167,8 +166,6 @@ def _start(settings: Settings, kind: str, argv: list[str], *, task: str | None =
 
 
 def _run_report(settings: Settings, run_id: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", run_id):
-        raise ToolFailure("invalid run id")
     parts = []
     job = jobs.status(settings, run_id)
     if job:

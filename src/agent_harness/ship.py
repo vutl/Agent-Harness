@@ -22,6 +22,7 @@ from .pipeline import (
     blocking,
     prompt,
     review_with_retry,
+    shown_command,
     stage_and_commit,
     tests_command,
 )
@@ -166,7 +167,7 @@ def fix_ci_prompt(settings: Settings, worktree: Path, *, branch: str, checks: st
     """The CI fixer's task: the failing log excerpt and the branch's diff, which the harness gathered. The harness
     also runs the tests; the worker is not told to run anything."""
     return prompt("fix_ci", settings, branch=branch, checks=checks, log=log, diff=ci_diff(worktree, bases),
-                  tests=tests_command(settings) or "no test command configured")
+                  tests=shown_command(tests_command(settings)) or "no test command configured")
 
 
 def review_pr(settings: Settings, pr: str, *, cwd: Path, log_dir: Path, post: bool = False) -> dict[str, Any]:

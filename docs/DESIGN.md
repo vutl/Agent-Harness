@@ -450,7 +450,8 @@ under a lock with a five-second acquisition deadline. `running` becomes `clean` 
 `quarantined` when cleanup is doubtful. A failed clean write triggers a quarantine write. A lock timeout during finish
 leaves the running record in place. A stale owner blocks its scope. An unreadable or older active record with unknown
 scope blocks all queries. The harness checks quarantine before staging and committing, merging, resuming, cleaning,
-and removing worktrees. It also checks before shipping. `ah quarantine` lists records. `ah quarantine stop <id>`
+and removing worktrees. It also checks before shipping. One lock per project, `state/sandbox/.admission.lock`, keeps
+admission apart from staging, committing, merging, pruning and removal, so no run starts between a check and its use. `ah quarantine` lists records. `ah quarantine stop <id>`
 stops processes using their markers. `ah quarantine release <id> --note "checked"` releases a record after inspection.
 Release warns when the record has no markers.
 
@@ -517,6 +518,10 @@ the removal with a file flag, an access control list or very deep directories. T
 
 **Limits.** 4096 open files per process, 1 GiB per file, 256 processes, and 5 GiB of free disk space that a run leaves
 alone. The free space is checked every few milliseconds, so a run can use a little of it before it is stopped.
+An audit line is written when an execution ends, so a harness that is killed leaves none; the execution record remains.
+Only the test's own output says which tests failed, so a test can lie about names. Only an exit code below 126 and a
+complete log of both runs can excuse a failure as known on the base. An access control list on the home directory that
+lets another user write is not detected.
 
 **Hidden files.** Whatever is not granted in the main checkout, or in the home directory when that contains the
 checkout, looks absent. pytest, for one, stops with an error when it may not read a `pyproject.toml` above the worktree.

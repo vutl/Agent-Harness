@@ -64,6 +64,7 @@ class ExecRequest:
     run_label: str = ""
     role_label: str = ""
     worktree: Path | None = None  # supply the tree explicitly when cwd is a subdirectory
+    project_directory: Path | None = None  # private sandbox state for the admission lock
 
     def __post_init__(self):
         object.__setattr__(self, "argv", tuple(self.argv))
@@ -84,6 +85,7 @@ class ExecResult:
     # This run reserved its write scope. A quarantined result without it reports an earlier run's quarantine.
     admitted: bool = False
     execution_id: str = ""
+    cut: int | None = None  # where the output lacks its middle, in bytes
 
 
 class Cancellation(Protocol):

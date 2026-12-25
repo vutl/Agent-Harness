@@ -21,10 +21,11 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import islice
 from pathlib import Path
 
 from . import gitops
-from .config import Settings, project_tests, tests_timeout, user_dir
+from .config import PROJECT_DIR, Settings, project_tests, tests_timeout, user_dir
 from .core import quarantine, sandbox
 
 _HOMEBREW = Path("/opt/homebrew")
@@ -46,6 +47,7 @@ _WALK_ENTRIES = 200_000
 _WALK_SECONDS = 5
 _ACL_TYPE_EXTENDED = 0x100  # sys/acl.h
 _SCRATCH_SECONDS = 60
+_SCRATCH_NAMES = 65_536  # of one directory held in memory at a time
 _CLEAN_SCRATCH_SECONDS = 1800  # for `ah clean`, which a person can interrupt
 _CLEAN_FACTOR = 10  # removing a worker's node_modules takes longer than looking at a clean tree
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -156,8 +158,8 @@ def blocking_records(worktree: Path | None = None) -> list[quarantine.Record]:
     """Use the account's records even for a caller with a different HOME."""
     try:
         directory = _account_home() / _RECORDS
-    except KeyError:
-        return []
+    except KeyError as exc:
+        raise PolicyRefused("cannot locate the account's execution records") from exc
     try:
         directory.lstat()
     except FileNotFoundError:
@@ -207,6 +209,11 @@ def _private_directory(base: Path, path: Path) -> Path:
             raise PolicyRefused(f"{directory} must be a directory of the harness user that nobody else can "
                                 + ("open" if directory == path else "write to"))
     return path
+
+
+def sandbox_directory(checkout: Path) -> Path:
+    state = checkout / PROJECT_DIR / "state"
+    return _private_directory(state, state / "sandbox")
 
 
 def _check_relative_denies(options: dict, tree: Path) -> None:
@@ -612,13 +619,29 @@ def _remove_scratch(scratch: Path, *, seconds: float = _SCRATCH_SECONDS) -> str:
     """Walk by directory fd, keeping both path length and the number of open fds bounded. Bounded in time too: a test
     can leave any number of files that need a repair, and a run cannot be cancelled while it cleans."""
     deadline = time.monotonic() + seconds
+
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise OSError(f"not done after {seconds} seconds; ah clean goes on with it")
+
+    def names_in(directory: int) -> list[str]:
+        """Not all of them when there are many: the caller asks again once these are gone."""
+        names = []
+        with os.scandir(directory) as entries:
+            while len(names) < _SCRATCH_NAMES:
+                check_deadline()
+                batch = [entry.name for entry in islice(entries, 256)]
+                if not batch:
+                    break
+                names.extend(batch)
+        return names
+
     try:
         fd = os.open(scratch.parent, _DIR_FLAGS)
         try:
             stack = [(None, [scratch.name], os.fstat(fd))]
             while stack:
-                if time.monotonic() >= deadline:
-                    raise OSError(f"not done after {seconds} seconds; ah clean goes on with it")
+                check_deadline()
                 name, entries, _ = stack[-1]
                 if entries:
                     child = entries.pop()
@@ -631,13 +654,15 @@ def _remove_scratch(scratch: Path, *, seconds: float = _SCRATCH_SECONDS) -> str:
                         fd = next_fd
                         try:
                             os.fchmod(fd, 0o700)
-                            names = os.listdir(fd)
+                            names = names_in(fd)
                         except PermissionError:
                             _repair(fd, ".")
-                            names = os.listdir(fd)
+                            names = names_in(fd)
                         stack.append((child, names, os.fstat(fd)))
                     else:
                         _remove_entry(fd, child, directory=False, inside=True)
+                elif name is not None and (more := names_in(fd)):
+                    entries.extend(more)
                 else:
                     stack.pop()
                     if name is not None:
@@ -679,6 +704,8 @@ def clean_scratch(settings: Settings) -> list[str]:
         raise PolicyRefused("cannot locate the account's execution records") from exc
     failures = []
     for name in sorted(os.listdir(parent)):
+        if not re.fullmatch(r"run-[0-9a-f]{32}", name):
+            continue
         scratch = parent / name
         lock = None
         try:
@@ -735,16 +762,25 @@ def _check_contents(options: dict, tree: Path, bundle: Path | None, *, verifying
     _scan_dependencies(tree, bundle, process=process, log=log)
 
 
+def check_options(settings: Settings, command: Command) -> tuple[dict, tuple[str, ...], str, float]:
+    """What can be refused without a worktree, and so before any model call."""
+    options = settings.section("tests") | project_tests(settings)
+    if options.get("network", "deny") != "deny":
+        raise PolicyRefused("tests.network is not supported yet; set it to 'deny' or remove it")
+    argv, first = _argv(command)
+    timeout = tests_timeout(settings)
+    if timeout <= 0:
+        raise PolicyRefused("set a positive tests.timeout for isolated tests")
+    return options, argv, first, timeout
+
+
 def prepare(settings: Settings, worktree: Path, command: Command, *, execution_id: str | None = None,
             log: Callable[[str], None] | None = None) -> Prepared:
     """Verify the inputs and allocate private scratch for one run."""
     scratch = None
     lock = None
     try:
-        options = settings.section("tests") | project_tests(settings)
-        if options.get("network", "deny") != "deny":
-            raise PolicyRefused("tests.network is not supported yet; set it to 'deny' or remove it")
-        argv, first = _argv(command)
+        options, argv, first, timeout = check_options(settings, command)
         if settings.root is None:
             raise PolicyRefused("load settings for the main checkout before running tests")
         checkout = sandbox.real_path(settings.root)
@@ -762,20 +798,23 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         scope = _Scope(home, checkout, (state, records.parent, pin.common, tree, *peers, *credentials))
         bundle, venv, base, modules = _dependency(options, scope)
         managed = tree != state / "wt" and _inside(tree, state / "wt")
-        _check_contents(options, tree, bundle, log=log if managed else None)
+        cleanup_log = log if managed else None
+        if cleanup_log is None:
+            _check_contents(options, tree, bundle)
+        else:
+            with gitops.quarantine_operation(checkout, tree):
+                _check_contents(options, tree, bundle, log=cleanup_log)
         reads, tool_path, developer, uv_install, links = _toolchain(options, scope, first, bundle)
         if base is not None and _inside(base, _HOMEBREW):
             reads = (*reads, *_brew_roots(scope))  # its libraries live elsewhere in the prefix
         reads = (*_git_reads(pin), *reads, *(path for path in (bundle, base) if path is not None))
-        timeout = tests_timeout(settings)
-        if timeout <= 0:
-            raise PolicyRefused("set a positive tests.timeout for isolated tests")
 
-        with _scratch_parent(_private_directory(state, parent)) as fd:
+        with _scratch_parent(sandbox_directory(checkout)) as fd:
             new = parent / f"run-{uuid.uuid4().hex}"
             new.mkdir(mode=0o700)
             scratch = new
             lock = os.open(scratch.name, _DIR_FLAGS, dir_fd=fd)
+            # This lease is on a new directory. A sweeper can only try it without waiting.
             fcntl.flock(lock, fcntl.LOCK_EX)
         env = _environment(scratch, tool_path, developer, uv_install, bundle, venv, modules, links)
         denies = (*denies, *(pin.git_dir / name for name in ("hooks", "logs", "modules")))
@@ -786,7 +825,7 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
             rlimits=sandbox.RLimits(open_files=4096, file_size=1024**3, free_space=5 * 1024**3),
         )
         request = sandbox.ExecRequest(argv, tree, policy, uuid.uuid4().hex if execution_id is None else execution_id,
-                                      records, worktree=tree)
+                                      records, worktree=tree, project_directory=parent)
 
         def verify() -> None:
             try:

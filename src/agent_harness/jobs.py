@@ -8,19 +8,23 @@ started it. Its status is read from these files, so another session can check it
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import json
 import os
+import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import IO, Any
 
 from .config import Settings
-from .core import hostexec
+from .core import hostexec, quarantine
 from .gitops import path_occupied
 
 _START_JOB = b"1"
@@ -38,16 +42,17 @@ def jobs_dir(settings: Settings) -> Path:
     return path
 
 
-def check_name(settings: Settings, job_id: str) -> None:
+def check_name(settings: Settings, job_id: str) -> Path:
+    validate_id(job_id)
     directory = jobs_dir(settings)
     for suffix in (".json", ".log", ".exit"):
         if path_occupied(directory / f"{job_id}{suffix}"):
             raise JobCollision(f"job {job_id!r} already exists")
+    return directory
 
 
 def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: Path) -> dict[str, Any]:
-    directory = jobs_dir(settings)
-    check_name(settings, job_id)
+    directory = check_name(settings, job_id)
     meta_path = directory / f"{job_id}.json"
     log_path = directory / f"{job_id}.log"
     # -P: `-m` would otherwise put the current directory (the repository) first on sys.path, and a planted
@@ -74,7 +79,7 @@ def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: P
         assert process.stdin is not None
         with process.stdin as launch:
             meta = {"id": job_id, "kind": kind, "argv": argv, "pid": process.pid,
-                    "cwd": str(cwd), "started": time.time()}
+                    "cwd": str(cwd), "started": time.time(), "process_start": _process_start(process.pid)}
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stored:
                 pending = Path(stored.name)
                 owned.append(pending)
@@ -96,33 +101,62 @@ def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: P
 _children: dict[str, subprocess.Popen] = {}
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+def validate_id(job_id: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", job_id) or job_id in (".", ".."):
+        raise ValueError("invalid run id")
+
+
+def _process_start(pid: int) -> str | None:
+    with contextlib.suppress(OSError):
+        return quarantine.process_start(pid)
 
 
 def _job_alive(meta: dict[str, Any]) -> bool:
+    pid = meta.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return False
     child = _children.get(meta["id"])
-    if child is not None and child.pid == meta["pid"]:
-        return child.poll() is None  # reap our own child
-    return _alive(meta["pid"])
+    own_child = child is not None and child.pid == pid
+    if own_child and child.poll() is not None:  # reap our own child
+        return False
+    started = meta.get("process_start")
+    return _process_start(pid) == started if started else own_child
 
 
-def status(settings: Settings, job_id: str) -> dict[str, Any] | None:
-    directory = jobs_dir(settings)
-    path = directory / f"{job_id}.json"
+@contextlib.contextmanager
+def _open_metadata(path: Path) -> Iterator[IO[str] | None]:
     try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ELOOP):
+            raise
+        yield None
+        return
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            with open(fd, encoding="utf-8", closefd=False) as handle:
+                yield handle
+        else:
+            yield None
+    finally:
+        os.close(fd)
+
+
+def _read_metadata(path: Path, job_id: str) -> dict[str, Any] | None:
+    with _open_metadata(path) as handle:
+        raw = handle.read() if handle is not None else ""
     if not raw:  # reserved by a job that has not published its metadata yet
         return None
     meta = json.loads(raw)
+    return meta if isinstance(meta, dict) and meta.get("id") == job_id else None
+
+
+def status(settings: Settings, job_id: str) -> dict[str, Any] | None:
+    validate_id(job_id)
+    directory = jobs_dir(settings)
+    meta = _read_metadata(directory / f"{job_id}.json", job_id)
+    if meta is None:
+        return None
     exit_file = directory / f"{job_id}.exit"
     alive = _job_alive(meta)  # asked first: a job that ends in between has written its exit file
     ended = exit_file.exists()  # and then its process number may belong to somebody else
@@ -154,12 +188,11 @@ def running(settings: Settings, kinds: tuple[str, ...] = ()) -> list[dict[str, A
 
 
 def cancel(settings: Settings, job_id: str) -> bool:
+    validate_id(job_id)
     path = jobs_dir(settings) / f"{job_id}.json"
-    try:
-        stored = path.open(encoding="utf-8")
-    except FileNotFoundError:
-        return False
-    with stored:
+    with _open_metadata(path) as stored:
+        if stored is None:
+            return False
         # Read the current path after locking. A caller that opened the old inode before replacement
         # must still see the published request and avoid sending another signal.
         fcntl.flock(stored, fcntl.LOCK_EX)
@@ -168,7 +201,10 @@ def cancel(settings: Settings, job_id: str) -> bool:
             return False
         if meta["state"] == "cancelling":
             return True
-        record = json.loads(path.read_text(encoding="utf-8"))
+        record = _read_metadata(path, job_id)
+        if (record is None or record.get("pid") != meta["pid"]
+                or record.get("process_start") != meta.get("process_start")):
+            return False
         record["cancel_requested"] = time.time()
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as pending:
             temporary = Path(pending.name)
@@ -178,8 +214,9 @@ def cancel(settings: Settings, job_id: str) -> bool:
                 temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(meta["pid"], signal.SIGTERM)
+        if _job_alive(meta):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(meta["pid"], signal.SIGTERM)
 
     # The job's run may be waiting for a host-test approval: it is not waiting any more (the job id is the run id).
     hostexec.expire_run_approvals(settings, job_id)
