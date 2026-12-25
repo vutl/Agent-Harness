@@ -1,10 +1,11 @@
 """Failure names from real runner output: a new failure must never pass as one the base already had."""
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from agent_harness import failed_tests, pipeline
+from agent_harness import failed_tests, integrate, pipeline
 
 RULE = "=" * 70
 DASHES = "-" * 70
@@ -42,7 +43,8 @@ def test_unittest_names_every_kind_of_failure():
     output = output.replace(f"{DASHES}\nRan", f"UNEXPECTED SUCCESS: test_u (test_u.T.test_u)\n{DASHES}\nRan")
     found = failed_tests.parse(output)
     assert found.complete and found.names == {
-        "test_imp (unittest.loader._FailedTest.test_imp)", "setUpClass (test_u.S)", "test_a (test_u.T.test_a)",
+        "test_imp (unittest.loader._FailedTest.test_imp)", "setUpClass (test_u.S)",
+        "test_a (test_u.T.test_a)\\nDoc line.",
         "test_s (test_u.T.test_s) [m] (i=0)", "test_s (test_u.T.test_s) [m] (i=1)", "test_u (test_u.T.test_u)"}
 
 
@@ -80,6 +82,7 @@ def test_pytest_ids_are_not_cut_at_a_space():
     ("FAILED t.yml::first - case", "t.yml::first - case"),
     ("FAILED t.py::a[x] - y] - assert 0", "t.py::a[x] - y]"),
     ("FAILED my dir/t.py::C::a - assert 0", "my dir/t.py::C::a"),
+    ("FAILED t.py - one.py::a", "t.py - one.py::a"),
     ("ERROR t.py", "t.py"),
     ("ERROR t.py - ImportError: no", "t.py"),
     ("SUBFAILED[case] (i=0) t.py::a - assert 0 == 5", "[case] (i=0) t.py::a - assert 0 == 5"),
@@ -100,6 +103,7 @@ def test_pytest_ignores_captured_log_lines():
     "F [100%]\n1 failed, 3 passed in 0.02s\n",                                             # --no-summary
     pytest_output("FAILED t.py::a - assert 0", total="1 failed, 2 errors"),                 # -r f
     "=== 1 failed in 0.02s ===\n" + pytest_output("FAILED t.py::a - x", total="1 failed"),  # two runs, one unnamed
+    "=== FAILURES ===\nassert 0\n" + pytest_output("FAILED t.py::a - x", total="1 failed"),  # -qq -rN, then a full run
     pytest_output("FAILED t.py::a - x", "!!!!!!!!!! stopping after 1 failures !!!!!!!!!!", total="1 failed"),
     pytest_output("ERROR t.py", "!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!", total="1 error"),
     pytest_output("FAILED t.py::a - x", "!!!!!!!!!!!!!!! KeyboardInterrupt !!!!!!!!!!!!!!!", total="1 failed"),
@@ -145,6 +149,13 @@ def test_unittest_listing_must_close_with_its_total():
     assert not failed_tests.known(output[:output.index("FAILED (")])
 
 
+def test_unittest_subtest_message_of_two_lines_is_one_name():
+    one = unittest_output("FAIL: test_a (t.T.test_a) [case\none]", total="failures=1")
+    assert judge(one, one)[0] is True
+    assert judge(one, one.replace("\none]", "\ntwo]"))[2] == {"test_a (t.T.test_a) [case\\ntwo]"}
+    assert not failed_tests.known(one[:one.index(f"{DASHES}\nTraceback")])
+
+
 GO = "--- FAIL: TestA (0.00s)\n    --- FAIL: TestA/x (0.00s)\nFAIL\nFAIL\tex/p\t0.1s\nok  \tex/q\t0.1s\n"
 
 
@@ -160,6 +171,7 @@ def test_go_names_carry_package_and_subtest():
     GO.replace("FAIL\nFAIL\t", "panic: boom [recovered]\nFAIL\t"),
     "--- FAIL: TestA (0.00s)\npanic: boom\n\ngoroutine 7 [running]:\n",  # a compiled test binary has no package line
     GO + "--- FAIL: TestB (0.00s)\n",
+    "--- FAIL: TestA (0.00s)\nFAIL\n",
 ])
 def test_go_incomplete_listing_excuses_nothing(output):
     assert not failed_tests.known(output)
@@ -176,6 +188,12 @@ def test_jest_names_the_test_not_only_the_file():
     assert judge(JEST, JEST)[0] is True
     assert judge(JEST, JEST.replace("adds a", "adds b"))[2] == {"src/a one.test.js ● suite › adds b"}
     assert judge(JEST, JEST.replace("a one", "a two"))[2] == {"src/a two.test.js ● suite › adds a"}
+
+
+def test_jest_title_of_two_lines_is_one_name():
+    one = JEST.replace("adds a\n", "adds\n    one\n")
+    assert judge(one, one)[0] is True
+    assert not judge(one, one.replace("    one\n", "    two\n"))[0]
 
 
 @pytest.mark.parametrize("old, new", [
@@ -198,9 +216,15 @@ def test_vitest_names_the_test_not_only_the_file():
     assert judge(VITEST, VITEST.replace("adds a", "adds b"))[2] == {"src/a.test.js > suite > adds b"}
 
 
+def test_vitest_title_of_two_lines_is_one_name():
+    one = VITEST.replace("adds a\n", "adds\none\nAssertionError: expected 1 to be 2\n")
+    assert "src/a.test.js > suite > adds\\none" in failed_tests.known(one)
+    assert judge(one, one.replace("adds\none", "adds\ntwo"))[2] == {"src/a.test.js > suite > adds\\ntwo"}
+
+
 @pytest.mark.parametrize("old, new", [
     ("Tests  1 failed", "Tests  2 failed"), ("Failed Tests 1", "Failed Tests 2"),
-    ("Failed Suites 2", "Failed Suites 3"),
+    ("Failed Suites 2", "Failed Suites 3"), ("Test Files  3 failed", "Test Files  4 failed"),
     (" Test Files  3 failed | 1 passed (4)\n", ""), ("1 skipped (3)\n", "1 skipped (3)\n     Errors  1 error\n"),
     (" Test Files", "⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯\n Test Files"),
 ])
@@ -208,10 +232,43 @@ def test_vitest_totals_must_match(old, new):
     assert old in VITEST and not failed_tests.known(VITEST.replace(old, new))
 
 
+@pytest.mark.parametrize("unnamed", [
+    "⎯⎯⎯ Unhandled Errors ⎯⎯⎯\n\n Test Files  1 passed (1)\n      Tests  1 passed (1)\n     Errors  1 error\n",
+    "Test Suites: 1 failed, 1 total\nTests:       1 failed, 1 total\n",
+    "FAIL\tex/r [build failed]\n",
+])
+def test_one_runner_does_not_vouch_for_another(unnamed):
+    listed = pytest_output("FAILED t.py::a - x", total="1 failed")
+    assert judge(listed, listed)[0] is True
+    assert judge(listed, listed + unnamed)[0] is False
+
+
+def test_integration_excuses_nothing_when_the_run_did_not_end_normally(tmp_path, monkeypatch):
+    listed = pytest_output("FAILED t.py::a - x", total="1 failed")
+    settings = SimpleNamespace(section=lambda _name: {"command": "run-tests"})
+    monkeypatch.setattr(pipeline, "tests_command", lambda _settings: "run-tests")
+    monkeypatch.setattr(integrate, "clean_artifacts", lambda *_args: None)
+    known = {}
+    for complete in (True, False):
+        result = pipeline.TestOutcome("failed", "1 failed", complete=complete)
+
+        def run(_settings, _cwd, log, result=result):
+            log.write_text(listed, encoding="utf-8")
+            return result
+
+        monkeypatch.setattr(integrate, "run_tests_outcome", run)
+        baseline = integrate.goal_baseline(settings, tmp_path, "sha", tmp_path / "logs")
+        known[complete] = baseline["failing"], integrate._known({"baseline": {"failing": ["t.py::a"]}}, result)
+    assert known == {True: (["t.py::a"], {"t.py::a"}), False: ([], set())}
+
+
 def test_long_hostile_lines_are_read_in_linear_time():
     lines = ["=" * 400_000, "1 a, " * 80_000, "1" * 400_000 + " a in 1s", "FAILED " + "a::" * 130_000 + "[",
              "FAILED " + "a.py - " * 60_000, "FAILED a[" + "] - " * 100_000, "! " * 200_000, "\u23af" * 400_000,
              "FAIL x" + " (1 s" * 80_000, "Tests: " + "1" * 400_000, "FAILED (a=" + "1" * 400_000 + ")"]
+    lines += [start + " " * 400_000 + "x" for start in (
+        "", "1 ", "=", "!", "!!! x", "Tests:", "Test Suites: 1", "Tests: 1 of 2", " Tests", " Test Files  1", "FAIL",
+        "FAIL x", " FAIL  x", "  ●", "FAILED ", "FAILED a.py", "ERROR: ", "--- FAIL:", "⎯", "⎯ Unhandled")]
     start = time.monotonic()
     for line in lines:
         failed_tests.parse(line)
