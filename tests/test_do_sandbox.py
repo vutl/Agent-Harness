@@ -211,7 +211,7 @@ def test_cleanup_keeps_a_link_into_the_bundle(tmp_path):
     put(bundle / "node_modules/package")
     git(put(tree / "file").parent, "init", "-q")
     git(tree, "add", "file")
-    git(tree, "commit", "-qm", "base")
+    git(tree, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "base")
     (tree / "node_modules").symlink_to(bundle / "node_modules")
     (tree / "venv").symlink_to(tmp_path)
     testbox._scan_dependencies(tree.resolve(), bundle, log=removed.append)

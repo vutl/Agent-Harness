@@ -603,9 +603,9 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         home = _home()
         parent, records = state / "sandbox", home / _RECORDS
         pin, peers = _registered(checkout, state, tree, (parent, records))
-        gitops.check_quarantine(tree)
         # One for all projects of the user: a run must see the reservation and the quarantine of any other.
         records = _private_directory(home, records)
+        gitops.check_quarantine(tree)
         credentials = _credential_roots(home, checkout, settings.data)
         denies = _denies(options, checkout, tree, credentials, (records.parent, parent))
         scope = _Scope(home, checkout, (state, records.parent, pin.common, tree, *peers, *credentials))
