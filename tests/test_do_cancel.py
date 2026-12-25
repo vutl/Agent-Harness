@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import json
 import os
 import signal
@@ -294,6 +295,31 @@ def test_a_request_that_was_never_delivered_is_delivered_by_the_next_cancel(sett
     assert jobs.cancel(settings, "old") and signals == [(123, signal.SIGTERM)]
     alive = True  # it is still cleaning up
     assert jobs.cancel(settings, "old") and len(signals) == 1
+
+
+def test_nobody_else_can_block_a_cancel_and_it_never_waits_forever(settings, job_record, monkeypatch):
+    signals = []
+    monkeypatch.setattr(jobs, "_CANCEL_WAIT", 0)
+    monkeypatch.setattr(jobs.quarantine, "_LOCK_SECONDS", 0.2)
+    monkeypatch.setattr(jobs.quarantine, "process_start", lambda pid: "start")
+    monkeypatch.setattr(jobs.os, "killpg", lambda pid, signum: signals.append((pid, signum)))
+
+    @contextlib.contextmanager
+    def held(path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    with held(job_record.parent):  # another user can open a readable directory, and lock it
+        assert jobs.cancel(settings, "old") and signals == [(123, signal.SIGTERM)]
+    lock = job_record.parent / ".cancel.lock"
+    assert lock.stat().st_mode & 0o777 == 0o600
+    with held(lock), pytest.raises(TimeoutError, match="job cancellation lock"):
+        jobs.cancel(settings, "old")
+    assert len(signals) == 1
 
 
 def test_old_job_can_still_cancel_its_own_child(settings, job_record, monkeypatch):

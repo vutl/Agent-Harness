@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import json
 import os
 import re
@@ -198,22 +197,12 @@ def _store_metadata(path: Path, record: dict[str, Any]) -> None:
             temporary.unlink(missing_ok=True)
 
 
-@contextlib.contextmanager
-def _cancel_lock(directory: Path) -> Iterator[None]:
-    """On the directory, because the metadata file is replaced while the lock is held."""
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
-
-
 def cancel(settings: Settings, job_id: str) -> bool:
     validate_id(job_id)
     directory = jobs_dir(settings)
     path = directory / f"{job_id}.json"
-    with _cancel_lock(directory):
+    # A file of its own, because the metadata file is replaced while the lock is held. Only its owner can open it.
+    with quarantine._file_lock(directory / ".cancel.lock", quarantine._LOCK_SECONDS, "job cancellation", None):
         meta = status(settings, job_id)
         if not meta or meta["state"] not in ACTIVE_STATES:
             return False
