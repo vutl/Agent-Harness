@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import secrets
 import shlex
 import shutil
@@ -25,7 +24,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import gitops, redact, testbox
+from . import failed_tests, gitops, redact, testbox
 from .config import PACKAGE_DIR, Settings
 from .config import tests_timeout as tests_timeout
 from .core import hostexec, sandbox
@@ -209,22 +208,20 @@ def tests_command(settings: Settings, override: str | None = None) -> str:
     return template.format(root=shlex.quote(str(settings.root))) if template else ""
 
 
-# One failing test per line: pytest "FAILED path::name - msg", go "--- FAIL: Name", jest/vitest "FAIL path".
-FAILURE_LINE = re.compile(r"^(?:FAILED|ERROR) +(\S+)|^--- FAIL: (\S+)|^ *FAIL +(\S+)", re.M)
-
-
 def failing_tests(output: str) -> set[str]:
-    return {next(group for group in match.groups() if group) for match in FAILURE_LINE.finditer(output)}
+    return failed_tests.parse(output).names
 
 
 def judge_tests(passed: bool, summary: str, output: str, baseline: set[str]) -> tuple[bool, str, set[str]]:
     """Pass when every failure was already failing on the base; returns the new failures."""
     if passed or not baseline:
         return passed, summary, set()
-    failures = failing_tests(output)
-    new = (failures - baseline) | {failure for failure in failures if redact.MARKER in failure}
-    if failures and not new:
-        return True, f"{summary} (all {len(failures)} failures already fail on the base branch)", set()
+    found = failed_tests.parse(output)
+    new = (found.names - baseline) | {name for name in found.names if redact.MARKER in name}
+    if found.names and not new:
+        if found.complete:
+            return True, f"{summary} (all {len(found.names)} failures already fail on the base branch)", set()
+        summary += " (the output does not name every failure, so the ones known from the base are not excused)"
     return False, summary, new
 
 
