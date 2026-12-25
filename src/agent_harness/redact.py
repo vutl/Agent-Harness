@@ -25,6 +25,7 @@ _PARTIAL_TOKEN = re.compile(
 )
 _KEY_KIND = r"(?:(?:[A-Z0-9]+ ){0,4}PRIVATE KEY|PGP PRIVATE KEY BLOCK)"
 _KEY_END = re.compile(rf"\A(?:(?!-----BEGIN ).)*?-----END {_KEY_KIND}-----", re.S)
+_KEY_FOOT = re.compile(rf"-----END {_KEY_KIND}-----")
 _KEY = re.compile(rf"-----BEGIN {_KEY_KIND}-----.*?(?:-----END {_KEY_KIND}-----|\Z)", re.S)
 # Up to the last @ before the host ends: a password may itself hold an @.
 _USERINFO = _START + r"[A-Za-z][A-Za-z0-9+.-]{0,30}://[^:/@\s]*:([^/\s\"'<>]+)"
@@ -39,7 +40,9 @@ def _literal_spans(text: str, value: str) -> Iterator[tuple[int, int]]:
         yield start, end
 
 
-_FIRST_WORD = re.compile(r"\A\S+")
+# With the lines of base64 after it: they can belong to a key whose header is lost and whose footer never came.
+_FIRST_WORD = re.compile(
+    r"\A\S*(?:(?:\r?\n[A-Za-z0-9+/=]{48,}(?=\r?\n|\Z))+(?:\r?\n[A-Za-z0-9+/=]+(?=\r?\n|\Z))?)?")
 
 
 def _prefix_at_end(text: str, value: str) -> int:
@@ -66,6 +69,16 @@ class Redactor:
     def __init__(self) -> None:
         values = (os.environ.get(name, "") for name in os.environ if secret_env_name(name))
         self._values = {value for value in values if len(value) >= 8}
+
+    def cut(self, head: str, tail: str) -> tuple[str, str]:
+        """Both parts of an output that lacks its middle."""
+        opened = False
+        for match in _KEY.finditer(head):
+            opened = not _KEY_FOOT.search(match.group())
+        safe = self.text(head, truncated=True)
+        if opened and tail and not _KEY_END.match(tail):  # nothing tells where the key ends
+            return safe, MARKER
+        return safe, self.text(tail, truncated=True, continued=True)
 
     def text(self, text: str, *, truncated: bool = False, continued: bool = False) -> str:
         """``truncated``: something is missing after the text. ``continued``: something is missing before it."""

@@ -187,36 +187,51 @@ def running(settings: Settings, kinds: tuple[str, ...] = ()) -> list[dict[str, A
     return result
 
 
+def _store_metadata(path: Path, record: dict[str, Any]) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as pending:
+        temporary = Path(pending.name)
+        try:
+            json.dump(record, pending, indent=1)
+            pending.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _cancel_lock(directory: Path) -> Iterator[None]:
+    """On the directory, because the metadata file is replaced while the lock is held."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def cancel(settings: Settings, job_id: str) -> bool:
     validate_id(job_id)
-    path = jobs_dir(settings) / f"{job_id}.json"
-    with _open_metadata(path) as stored:
-        if stored is None:
-            return False
-        # Read the current path after locking. A caller that opened the old inode before replacement
-        # must still see the published request and avoid sending another signal.
-        fcntl.flock(stored, fcntl.LOCK_EX)
+    directory = jobs_dir(settings)
+    path = directory / f"{job_id}.json"
+    with _cancel_lock(directory):
         meta = status(settings, job_id)
         if not meta or meta["state"] not in ACTIVE_STATES:
             return False
-        if meta["state"] == "cancelling":
-            return True
         record = _read_metadata(path, job_id)
         if (record is None or record.get("pid") != meta["pid"]
                 or record.get("process_start") != meta.get("process_start")):
             return False
-        record["cancel_requested"] = time.time()
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as pending:
-            temporary = Path(pending.name)
-            try:
-                json.dump(record, pending, indent=1)
-                pending.close()
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        if record.get("cancel_signalled"):
+            return True
+        if not record.get("cancel_requested"):
+            record["cancel_requested"] = time.time()
+            _store_metadata(path, record)
+        # Stored after the signal: a request that was recorded and never delivered is delivered by the next cancel.
         if _job_alive(meta):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(meta["pid"], signal.SIGTERM)
+            record["cancel_signalled"] = time.time()
+            _store_metadata(path, record)
 
     # The job's run may be waiting for a host-test approval: it is not waiting any more (the job id is the run id).
     hostexec.expire_run_approvals(settings, job_id)

@@ -277,6 +277,25 @@ def test_job_identity_is_checked_again_before_signalling(settings, job_record, m
     assert jobs.cancel(settings, "old")
 
 
+def test_a_request_that_was_never_delivered_is_delivered_by_the_next_cancel(settings, job_record, monkeypatch):
+    """The server stopped after it had stored the request, or the process could not be looked up for a moment."""
+    meta = json.loads(job_record.read_text())
+    job_record.write_text(json.dumps({**meta, "cancel_requested": 2}))
+    alive, signals = True, []
+
+    def killpg(pid, signum):
+        nonlocal alive
+        alive = False
+        signals.append((pid, signum))
+
+    monkeypatch.setattr(jobs.quarantine, "process_start", lambda pid: "start" if alive else None)
+    monkeypatch.setattr(jobs.os, "killpg", killpg)
+    assert jobs.status(settings, "old")["state"] == "cancelling"
+    assert jobs.cancel(settings, "old") and signals == [(123, signal.SIGTERM)]
+    alive = True  # it is still cleaning up
+    assert jobs.cancel(settings, "old") and len(signals) == 1
+
+
 def test_old_job_can_still_cancel_its_own_child(settings, job_record, monkeypatch):
     meta = json.loads(job_record.read_text())
     del meta["process_start"]

@@ -778,6 +778,10 @@ def check_options(settings: Settings, command: Command) -> tuple[dict, tuple[str
     options = settings.section("tests") | project_tests(settings)
     if options.get("network", "deny") != "deny":
         raise PolicyRefused("tests.network is not supported yet; set it to 'deny' or remove it")
+    if "dependency_dir" in options:
+        _configured("dependency_dir", options["dependency_dir"])
+    for entry in options.get("toolchain_roots", []):
+        _configured("path", entry)
     argv, first = _argv(command)
     timeout = tests_timeout(settings)
     if timeout <= 0:

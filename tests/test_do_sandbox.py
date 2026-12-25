@@ -161,14 +161,16 @@ def test_policy_refusal_before_executor(settings, isolated, monkeypatch, baselin
     assert "dependency_dir" in out and "host tests" not in out
 
 
-@pytest.mark.parametrize("options", [{"network": "allow"}, {"timeout": 0}])
+@pytest.mark.parametrize("options", [{"network": "allow"}, {"timeout": 0}, {"dependency_dir": "relative"},
+                                     {"toolchain_roots": ["relative"]}])
 def test_settings_that_need_no_worktree_are_refused_before_any_model_call(settings, isolated, monkeypatch, options):
     settings.data["tests"].update(options)
     seen = fake_roles(monkeypatch, executor_writes=lambda tree: pytest.fail("executor"))
     run, status = pipeline.pipeline(settings, "task", sandbox_tests=True)
     meta = pipeline.load_run(settings, run.id)
     assert status == meta["tests_status"] == "blocked" and seen == []
-    assert f"tests.{next(iter(options))}" in meta["reason"]
+    expected = f"tests.{next(iter(options))}" if "relative" not in str(options) else "'relative' must be absolute"
+    assert expected in meta["reason"]
 
 
 @pytest.mark.parametrize(("status", "code", "reason", "expected", "summary"), [
@@ -246,6 +248,17 @@ def test_an_incomplete_baseline_excuses_nothing_also_on_resume(settings, isolate
     assert outcome.status == "changes"
     assert pipeline.execute(settings, resume_worktree=outcome.worktree, **options).status == "changes"
     assert next(results, None) is None  # the baseline was reused, not sampled again
+
+
+@pytest.mark.parametrize(("code", "complete"), [(1, True), (125, True), (126, False), (137, False), (-9, False)])
+def test_a_host_run_that_was_interrupted_is_not_complete(settings, monkeypatch, tmp_path, code, complete):
+    settings.data["tests"] = {"command": "true"}
+    monkeypatch.setattr(hostexec, "permission", lambda *args: SimpleNamespace(allowed=True, mode="test"))
+    monkeypatch.setattr(pipeline, "subprocess", SimpleNamespace(
+        run=lambda *a, **kw: SimpleNamespace(stdout=_KNOWN.decode(), stderr="", returncode=code),
+        TimeoutExpired=TimeoutError))
+    result = pipeline.run_tests(settings, settings.root, tmp_path / "log")
+    assert not result[0] and result.complete is complete
 
 
 def test_an_undecodable_failure_id_is_not_compared(settings, tmp_path):

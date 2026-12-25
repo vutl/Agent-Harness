@@ -338,10 +338,15 @@ def _command_hash(command: str) -> str:
     return hashlib.sha256(command.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
-def _redact_test_output(redactor: redact.Redactor, output: str, *, truncated: bool = False) -> tuple[str, bool]:
-    safe = redactor.text(output, truncated=truncated)
+def _ran_to_its_end(code: int | None) -> bool:
+    """Codes from 126, and negative ones, say that the command did not run or that a signal ended it."""
+    return code is not None and 0 <= code < 126
+
+
+def _redact_test_output(redactor: redact.Redactor, output: str) -> tuple[str, bool]:
+    safe = redactor.text(output)
     # Replacing a secret can hide a whole failure line, including the runner's prefix.
-    complete = (not truncated and len(output) <= redact.LIMIT
+    complete = (len(output) <= redact.LIMIT
                 and (safe == output or failing_tests(output) == failing_tests(safe)))
     if complete and "\ufffd" in safe:  # two names can look the same once their invalid bytes are replaced
         complete = not any("\ufffd" in failure for failure in failing_tests(safe))
@@ -356,10 +361,13 @@ def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float, *,
     if reason is None:
         reason = _test_diagnostic(redactor, result.reason)
     head, tail = result.output[:result.cut], b"" if result.cut is None else result.output[result.cut:]
-    output, complete = _redact_test_output(redactor, head.decode("utf-8", errors="replace"), truncated=result.truncated)
+    text = head.decode("utf-8", errors="replace")
     if result.truncated:
-        output += f"\n[output truncated, {result.bytes_seen} bytes seen]\n"
-        output += redactor.text(tail.decode("utf-8", errors="replace"), truncated=True, continued=True)
+        output, rest = redactor.cut(text, tail.decode("utf-8", errors="replace"))
+        output += f"\n[output truncated, {result.bytes_seen} bytes seen]\n{rest}"
+        complete = False
+    else:
+        output, complete = _redact_test_output(redactor, text)
     stopped = result.reason.startswith("stopped:")
     if result.quarantined or result.status in ("blocked", "cancelled") or stopped:
         cancelled = result.status == "cancelled" and not result.quarantined and not stopped
@@ -386,9 +394,7 @@ def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float, *,
     if audit_failed:
         output += "\ncould not append sandbox audit record\n"
     log.write_text(output, encoding="utf-8")
-    # Codes from 126 say that the command did not run, or that a signal ended it.
-    ended = result.exit_code is not None and 0 <= result.exit_code < 126
-    outcome.complete = result.status == "completed" and ended and complete
+    outcome.complete = result.status == "completed" and _ran_to_its_end(result.exit_code) and complete
     return outcome
 
 
@@ -458,7 +464,8 @@ def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | 
     output, complete = _redact_test_output(redactor, output)
     log.write_text(output, encoding="utf-8")
     outcome = "blocked" if blocked else "passed" if code == 0 else "failed"
-    return TestOutcome(outcome, hostexec.reason_text(_test_summary(output, code)), complete=complete)
+    return TestOutcome(outcome, hostexec.reason_text(_test_summary(output, code)),
+                       complete=complete and _ran_to_its_end(code))
 
 
 def _test_summary(output: str, code: int) -> str:

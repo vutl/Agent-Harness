@@ -62,6 +62,16 @@ def test_secret_across_the_cut_in_the_middle_of_the_output(tmp_path, monkeypatch
             assert part.strip() not in text, text
 
 
+def test_a_private_key_without_a_footer_in_a_cut_output():
+    header = "-----BE" + "GIN PRIVATE KEY-----"
+    line, last = "QUJD" * 16, "QUJDRA=="
+    redactor = redact.Redactor()
+    assert redactor.cut(f"x\n{header}\n{line}\n", f"{line}\n{line}\nmore") == (f"x\n{redact.MARKER}", redact.MARKER)
+    # The header is in the part that was dropped.
+    assert redactor.cut("x\n", f"{line[:9]}\n{line}\n{line}\n{last}\n2 failed")[1] == f"{redact.MARKER}\n2 failed"
+    assert redactor.cut("x\n", "word\nFAILED a.py::b\n2 failed")[1] == f"{redact.MARKER}\nFAILED a.py::b\n2 failed"
+
+
 def test_configured_command_is_shown_redacted(settings, monkeypatch, capsys):
     secret = "planted-" + "command-credential"
     monkeypatch.setenv("AH_TEST_PASSWORD", secret)

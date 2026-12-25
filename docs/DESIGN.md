@@ -451,7 +451,8 @@ under a lock with a five-second acquisition deadline. `running` becomes `clean` 
 leaves the running record in place. A stale owner blocks its scope. An unreadable or older active record with unknown
 scope blocks all queries. The harness checks quarantine before staging and committing, merging, resuming, cleaning,
 and removing worktrees. It also checks before shipping. One lock per project, `state/sandbox/.admission.lock`, keeps
-admission apart from staging, committing, merging, pruning and removal, so no run starts between a check and its use. `ah quarantine` lists records. `ah quarantine stop <id>`
+admission apart from staging, committing, merging, pruning and removal, so no run starts between a check and its use. The lock
+trusts that no other local user can rename directories above the checkout. `ah quarantine` lists records. `ah quarantine stop <id>`
 stops processes using their markers. `ah quarantine release <id> --note "checked"` releases a record after inspection.
 Release warns when the record has no markers.
 
@@ -507,7 +508,8 @@ secrets, especially when a test transforms them.
 
 **Job states.** Cancellation moves a background job from `running` to `cancelling` while its runner cleans up.
 The slot stays occupied until the runner exits and the job becomes `cancelled`. A policy refusal or an
-uncertain cleanup blocks the pipeline run. The execution record can keep its worktree quarantined after exit.
+uncertain cleanup blocks the pipeline run. A job is signalled only while its process number still has the start time
+that was stored; a number reused in the instant between that check and the signal is not detected. The execution record can keep its worktree quarantined after exit.
 
 **What a run leaves behind.** Files a run leaves in the worktree stay there, ignored ones included. A bytecode file it
 planted under `__pycache__` runs in any Python that does not honour `PYTHONPYCACHEPREFIX`: in a later sandboxed run one
