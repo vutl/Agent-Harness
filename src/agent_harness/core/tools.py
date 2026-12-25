@@ -260,8 +260,17 @@ def tool_grep(ctx: Context, pattern: str, path: str = ".", glob: str = "") -> st
     return "\n".join(lines[:300]) + (f"\n[{len(lines) - 300} more matches]" if len(lines) > 300 else "")
 
 
-def tool_edit(ctx: Context, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+def _write_target(ctx: Context, path: str) -> Path:
     target = ctx.path(path)
+    try:
+        gitops.guard_worktree(target)
+    except gitops.GitError as exc:
+        raise ToolError(str(exc)) from exc
+    return target
+
+
+def tool_edit(ctx: Context, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+    target = _write_target(ctx, path)
     if not target.is_file():
         raise ToolError(f"{path}: not a file")
     text = target.read_text(encoding="utf-8")
@@ -276,7 +285,7 @@ def tool_edit(ctx: Context, path: str, old_string: str, new_string: str, replace
 
 
 def tool_write(ctx: Context, path: str, content: str) -> str:
-    target = ctx.path(path)
+    target = _write_target(ctx, path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return f"wrote {ctx.relative(target)} ({len(content.splitlines())} lines)"

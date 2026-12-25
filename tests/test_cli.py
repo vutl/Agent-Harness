@@ -217,7 +217,7 @@ def test_ah_do_toy_smoke(repo, tty, monkeypatch, capsys):
         return engines.CallResult(ok=True, text=text, role=role, model="fake", account="t", seconds=0, log_path=None)
 
     monkeypatch.setattr(pipeline, "run_role", fake_run_role)
-    code = cli.main(["do", "--run-id", "toy-smoke", "Add feature.py"])
+    code = cli.main(["do", "--host-tests", "--run-id", "toy-smoke", "Add feature.py"])
     out = capsys.readouterr().out
     assert code == 0
     assert "run toy-smoke: ready" in out

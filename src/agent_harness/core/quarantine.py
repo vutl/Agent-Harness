@@ -328,6 +328,11 @@ def check(directory: Path, worktree: Path, *, write_roots: tuple[Path, ...] = ()
     return _overlapping(_records(Path(directory)), worktree, write_roots)
 
 
+def blocking_records(directory: Path) -> list[Record]:
+    """All reservations and quarantines, including running records whose owner has disappeared."""
+    return [_blocking(record) for record in _records(directory) if record.state in ("running", "quarantined")]
+
+
 def _inode(root: Path) -> int:
     """Of a directory that the policy grants. The record must name that path and not what a link leads to."""
     info = root.lstat()

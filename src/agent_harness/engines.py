@@ -1203,6 +1203,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
     if fallback in _seen:
         fallback = None
     cwd = Path(cwd or settings.root or Path.cwd())
+    gitops.guard_worktree(cwd)
     log_dir = Path(log_dir or settings.state_dir / "logs")
     try:
         engine = config.get("engine", "codex")

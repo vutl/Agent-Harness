@@ -104,6 +104,32 @@ class GitTamperError(GitError):
     blocked_by = "worktree_git_dir"
 
 
+class SandboxQuarantineError(GitTamperError):
+    blocked_by = "sandbox_quarantine"
+
+
+def check_quarantine(worktree: Path | None, *, verifying: str | None = None) -> bool:
+    """Refuse a run's worktree before touching it. With no path, report whether a registry lookup is needed.
+
+    Only the bounded policy recheck may read its own reservation.
+    """
+    from .testbox import blocking_records
+
+    try:
+        records = blocking_records(worktree)
+    except (OSError, ValueError) as exc:
+        raise SandboxQuarantineError(f"cannot check sandbox records for {worktree}: {exc}") from exc
+    if worktree is None:
+        return bool(records)  # A repository-wide operation only needs a registry lookup when records exist.
+    for record in records:
+        if (verifying and record.state == "running" and record.owner_pid == os.getpid()
+                and record.path.stem == verifying and record.worktree == worktree):
+            continue
+        raise SandboxQuarantineError(f"sandbox record {record.path.stem} ({record.state}) blocks {worktree}: "
+                                     f"{record.reason or 'execution still active'}")
+    return False
+
+
 class NestedRepositoryError(GitTamperError):
     """A gitlink the run's base does not have reached the index (``drop_staged_gitlinks`` removed it again).
 
@@ -380,12 +406,20 @@ def git_environment(cwd: Path) -> dict[str, str]:
     return gitsafe.git_config_env(_environment(cwd, pin))
 
 
-def _checked_pin(cwd: Path) -> WorktreePin | None:
+def guard_worktree(cwd: Path, *, verifying: str | None = None) -> WorktreePin | None:
+    """Check the registered tree containing cwd, leaving the main checkout out of the scope query."""
+    pin = pin_for(cwd)
+    if pin is not None:
+        check_quarantine(pin.worktree, verifying=verifying)
+    return pin
+
+
+def _checked_pin(cwd: Path, *, verifying: str | None = None) -> WorktreePin | None:
     """``pin_for(cwd)``, checked (``_check_pin``). Fails closed: a path in a harness worktree directory
     (``<checkout>/.agent-harness/state/wt/<name>``) that no trusted repository covers has no pin, and git there would
     follow the worktree's own ``.git`` (the ``trust_repository`` call that should have made one failed or never ran:
     ``config.load`` ignores an ``OSError``, ``trust_repository`` returns when ``rev-parse`` fails)."""
-    pin = pin_for(cwd)
+    pin = guard_worktree(cwd, verifying=verifying)
     if pin is not None:
         _check_pin(pin)
         return pin
@@ -396,8 +430,8 @@ def _checked_pin(cwd: Path) -> WorktreePin | None:
     return None
 
 
-def _git_call(args: tuple[str, ...], cwd: Path) -> tuple[list[str], dict[str, str]]:
-    pin = _checked_pin(cwd)
+def _git_call(args: tuple[str, ...], cwd: Path, *, verifying: str | None = None) -> tuple[list[str], dict[str, str]]:
+    pin = _checked_pin(cwd, verifying=verifying)
     return (["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=", *_SUBMODULE_CONFIG, *args],
             _environment(cwd, pin))
 
@@ -415,12 +449,14 @@ def git_process(*args: str, cwd: Path, check: bool = False,
     return subprocess.run(argv, cwd=cwd, capture_output=True, check=check, **decoding, env=env)
 
 
-def bounded_process(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+def bounded_process(*args: str, cwd: Path, verifying: str | None = None) -> subprocess.CompletedProcess[str]:
     """``git_process`` for a worktree whose code runs unattended: the system's git, limited in time and output, that
     fetches nothing. Unlike text mode it keeps a carriage return in a file name."""
     if not os.access(_HOST_GIT, os.X_OK):
         raise GitError(f"no git at {_HOST_GIT}")
-    argv, env = _git_call(args, cwd)
+    if verifying and args[0] not in ("ls-files", "ls-tree", "rev-parse", "symbolic-ref"):
+        raise GitError("sandbox verification only permits read-only git inventory")
+    argv, env = _git_call(args, cwd, verifying=verifying)
     # Nothing else of the environment: a loader path, for one, could name a directory that a worker writes to.
     env = {name: env[name] for name in _BOUNDED_ENV if name in env} | _BOUNDED_SETTINGS
     deadline = time.monotonic() + _BOUNDED_SECONDS
@@ -535,6 +571,7 @@ def branch_exists(root: Path, branch: str) -> bool:
 
 def check_worktree_names(settings: Settings, run: str, *, branch: str | None = None) -> None:
     worktree, target_branch = worktree_names(settings, run, branch=branch)
+    check_quarantine(worktree)
     if path_occupied(worktree):
         raise WorktreeCollision(f"worktree path already occupied: {worktree}")
     if f"refs/heads/{target_branch}" in _head_refs(_root(settings), target_branch, "%(refname)"):
@@ -553,8 +590,8 @@ def create_worktree(settings: Settings, run: str, base_ref: str = "HEAD", *,
     worktree, target_branch = worktree_names(settings, run, branch=branch)
     if not target_branch:
         raise GitError("branch name must not be empty")
-    worktree.parent.mkdir(parents=True, exist_ok=True)
     check_worktree_names(settings, run, branch=target_branch)
+    worktree.parent.mkdir(parents=True, exist_ok=True)
     try:
         git("worktree", "add", "-q", "-b", target_branch, str(worktree), base, cwd=root)
     except GitError as error:
@@ -609,6 +646,15 @@ def _worktree_entries(root: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def prune_worktrees(root: Path) -> None:
+    """Git prunes repository-wide. Leave the registry intact if a missing tree is still reserved."""
+    if check_quarantine(None):
+        for entry in _worktree_entries(root):
+            if entry.get("prunable"):
+                check_quarantine(Path(entry["path"]))
+    git("worktree", "prune", cwd=root, check=False)
+
+
 def validate_resume_worktree(settings: Settings, worktree: Path, expected_branch: str) -> Path:
     """Verify ``worktree`` is a live linked worktree of this repo with HEAD on ``expected_branch``."""
     root = _root(settings)
@@ -621,6 +667,7 @@ def validate_resume_worktree(settings: Settings, worktree: Path, expected_branch
         raise GitError(f"resume worktree is not a directory: {resolved_wt}")
     if resolved_wt == resolved_root:
         raise GitError(f"cannot resume in main checkout: {resolved_wt}")
+    check_quarantine(worktree)
     if not _under(resolved_wt, resolved_root):
         _EXTERNAL.add(resolved_root)  # git calls there are pinned too (``pin_for`` looks at every path)
 
@@ -676,6 +723,7 @@ def unsaved_work(settings: Settings, worktree: Path, branch: str | None = None) 
 
 def remove_worktree(settings: Settings, worktree: Path, branch: str | None = None, *,
                     delete_branch: bool = True, force: bool = False) -> None:
+    check_quarantine(worktree)
     root = _root(settings)
     if not force:
         reasons = unsaved_work(settings, worktree, branch)
@@ -808,6 +856,7 @@ def _remove_planted_git(cwd: Path, link: str) -> tuple[bool, str | None]:
     ``.git`` was renamed to and that could not be deleted afterwards (it stays there: delete it by hand), else None."""
     if _unsafe_gitlink_path(link):
         return False, None
+    guard_worktree(cwd)
     moved_to: str | None = None
     fds: list[int] = []
     try:
@@ -1277,11 +1326,22 @@ def local_paths_at_risk(settings: Settings, branch: str, base: str) -> list[str]
     return sorted(set(risky))
 
 
+def check_branch_worktree(root: Path, branch: str) -> None:
+    """A branch can be merged from the main checkout. Check the linked tree that owns it."""
+    if not check_quarantine(None):
+        return
+    ref = f"refs/heads/{branch.removeprefix('refs/heads/')}"
+    for entry in _worktree_entries(root):
+        if entry.get("branch") == ref and _real(entry["path"]) != _real(root):
+            check_quarantine(Path(entry["path"]))
+
+
 def merge_locally(settings: Settings, branch: str, base_branch: str | None = None) -> str:
     """Guarded ``git merge --no-ff`` of ``branch`` into the base branch of the main checkout."""
     root = _root(settings)
     target = check_ref(base_branch, "base branch") if base_branch else configured_base(settings)
     check_ref(branch, "branch")
+    check_branch_worktree(root, branch)
     current = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root)
     if current != target:
         raise GitError(f"main checkout is on {current!r}, not {target!r}")

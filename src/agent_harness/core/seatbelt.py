@@ -228,17 +228,25 @@ def _signal_generation(pid: int, version: int, sig: int) -> bool:
     return error == 0
 
 
-def available() -> bool:
-    global _SELF_TEST_FAILURE, _SELF_TESTS
-    if sys.platform != "darwin" or not os.access(SANDBOX_EXEC, os.X_OK):
-        return False
+def _prerequisite_failure() -> str:
+    if sys.platform != "darwin":
+        return "Seatbelt requires macOS 15.4 or later"
+    if not os.access(SANDBOX_EXEC, os.X_OK):
+        return f"cannot execute {SANDBOX_EXEC}"
     try:
         check, _ = _sandbox_api()
         if check(os.getpid(), None, 0) != 0:
-            return False
+            return "already inside a sandbox"
         _audit_signal()
-    except (OSError, AttributeError, ValueError):
-        return False
+    except (OSError, AttributeError, ValueError) as exc:
+        return f"Seatbelt private API unavailable: {exc}"
+    return ""
+
+
+def unavailable_reason() -> str:
+    global _SELF_TEST_FAILURE, _SELF_TESTS
+    if reason := _prerequisite_failure():
+        return reason
     before = _SELF_TESTS
     with _SELF_TEST_LOCK:
         # Only success lasts, because a busy or full host can recover. Who waited here shares the result.
@@ -248,7 +256,11 @@ def available() -> bool:
             except Exception as exc:
                 _SELF_TEST_FAILURE = f"{type(exc).__name__}: {exc}"
             _SELF_TESTS += 1
-        return not _SELF_TEST_FAILURE
+        return f"Seatbelt self-test failed: {_SELF_TEST_FAILURE}" if _SELF_TEST_FAILURE else ""
+
+
+def available() -> bool:
+    return not unavailable_reason()
 
 
 def _runtime() -> tuple[Path, ...]:
@@ -822,7 +834,8 @@ def run(request: ExecRequest, *, cancel: Cancellation | None = None,
         blocking = quarantine.check(request.record_directory, request.worktree, write_roots=request.policy.write_roots)
         if blocking:
             quarantined = any(record.state == "quarantined" for record in blocking)
-            reason = "write scope has an active or quarantined execution record"
+            ids = ", ".join(record.path.stem for record in blocking)
+            reason = f"write scope has an active or quarantined execution record ({ids})"
         elif cancel is not None and cancel.is_set():
             return ExecResult("cancelled", backend="seatbelt", policy_hash=digest, duration=time.monotonic() - start)
         elif available():

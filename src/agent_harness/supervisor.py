@@ -128,6 +128,8 @@ class Supervisor:
                 gitops.remove_worktree(self.settings, worktree, None, delete_branch=False, force=True)
         if branch is not None and gitops.branch_exists(root, branch):
             with contextlib.suppress(Exception):
+                if worktree is not None:
+                    gitops.check_quarantine(worktree)
                 gitops.git("branch", "-D", branch, cwd=root)
         with contextlib.suppress(Exception), self.store.transaction(fence) as tx:
             tx.discard_goal()

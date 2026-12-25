@@ -251,6 +251,8 @@ def merge_node(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> M
 
 def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> MergeResult:
     settings, store, fence = ctx.settings, ctx.store, ctx.fence
+    if attempt.get("branch"):
+        gitops.check_branch_worktree(gitops._root(settings), attempt["branch"])
     goal = store.goal(ctx.goal)
     verified = goal["verified_head"]
     child = attempt["head_sha"]

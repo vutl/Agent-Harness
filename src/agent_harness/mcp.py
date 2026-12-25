@@ -60,7 +60,7 @@ TOOLS: list[dict[str, Any]] = [
          "plan": {"type": "string", "description": "an approved plan; skips planning"},
          "executor": {"type": "string", "description": "role that writes the code (default executor)"},
          "research": {"type": "boolean", "description": "research the web before planning"}},
-         "required": ["task"]}},
+         "required": ["task"], "additionalProperties": False}},
     {"name": "harness_review", "description": "Start a code review of a PR or of the current branch against its "
                                               "base, in the background. Returns a run id.",
      "inputSchema": {"type": "object", "properties": {"repo": _REPO, "pr": {"type": "string"},
@@ -222,6 +222,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
     if name == "harness_cancel":
         return "cancelled" if jobs.cancel(settings, str(arguments["run_id"])) else "not running"
     if name == "harness_do":
+        schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)
+        if arguments.keys() - schema["properties"].keys():
+            raise ToolFailure("unsupported harness_do argument")
         argv = ["do"]
         if arguments.get("executor"):
             argv += ["--executor", str(arguments["executor"])]

@@ -92,6 +92,8 @@ class Cancellation(Protocol):
 class Backend(Protocol):
     def available(self) -> bool: ...
 
+    def unavailable_reason(self) -> str: ...
+
     def run(self, request: ExecRequest, *, cancel: Cancellation | None = None,
             verify: Callable[[], None] | None = None) -> ExecResult: ...
 
@@ -230,6 +232,17 @@ def _backend() -> Backend | None:
 
         return seatbelt
     return None
+
+
+def unavailable_reason() -> str:
+    """An empty reason means the backend passed its checks."""
+    try:
+        backend = _backend()
+    except ImportError as exc:
+        return f"cannot load Seatbelt: {exc}"
+    if backend is None:
+        return "no sandbox backend available (Seatbelt requires macOS 15.4 or later)"
+    return backend.unavailable_reason()
 
 
 def run(request: ExecRequest, *, cancel: Cancellation | None = None,
