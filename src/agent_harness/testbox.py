@@ -273,9 +273,10 @@ def _dependency(options: dict, scope: _Scope) -> tuple[Path | None, bool, Path |
     supplied = _configured("dependency_dir", options["dependency_dir"])
     if supplied.is_symlink():
         raise PolicyRefused(f"dependency_dir {supplied} is a symlink; configure the actual directory")
-    if not supplied.is_dir():
-        raise PolicyRefused(f"dependency_dir {supplied} must be a directory that exists")
-    bundle = sandbox.real_path(supplied)
+    try:
+        bundle = sandbox.real_path(supplied)
+    except OSError as exc:
+        raise PolicyRefused(f"dependency_dir: {exc}") from None
     if not bundle.is_dir() or sandbox.within(scope.home, bundle) or sandbox.within(scope.checkout, bundle):
         raise PolicyRefused(f"dependency_dir {bundle} must be a directory that does not contain the home or checkout")
     try:
