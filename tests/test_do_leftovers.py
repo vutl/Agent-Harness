@@ -135,6 +135,7 @@ def test_a_record_without_markers_can_be_released_by_a_person(settings, monkeypa
     tree.mkdir()
     quarantine.finish(quarantine.begin(records, tree, "early", "a" * 64), reason="uncertain")
     monkeypatch.setattr(testbox, "blocking_records", lambda: quarantine.blocking_records(records))
+    monkeypatch.setattr(quarantine, "process_start", lambda pid: None)  # the harness that wrote it is gone
     with pytest.raises(SystemExit, match="marker directory is missing"):
         command(settings, "quarantine", "stop", "early")
     assert command(settings, "quarantine", "release", "early", "--note", "checked") == 0
