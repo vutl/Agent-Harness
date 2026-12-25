@@ -8,12 +8,14 @@ started it. Its status is read from these files, so another session can check it
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import IO, Any
@@ -23,6 +25,8 @@ from .core import hostexec
 from .gitops import path_occupied
 
 _START_JOB = b"1"
+_CANCEL_WAIT = 3.0
+ACTIVE_STATES = ("running", "cancelling")
 
 
 class JobCollision(ValueError):
@@ -87,6 +91,8 @@ def start(settings: Settings, job_id: str, kind: str, argv: list[str], *, cwd: P
             path.unlink(missing_ok=True)
         raise
     _children[job_id] = process
+    # Reap the runner even if this session never polls again, so other sessions can see it has ended.
+    threading.Thread(target=process.wait, daemon=True).start()
     return meta
 
 
@@ -103,6 +109,13 @@ def _alive(pid: int) -> bool:
     return True
 
 
+def _job_alive(meta: dict[str, Any]) -> bool:
+    child = _children.get(meta["id"])
+    if child is not None and child.pid == meta["pid"]:
+        return child.poll() is None  # reap our own child
+    return _alive(meta["pid"])
+
+
 def status(settings: Settings, job_id: str) -> dict[str, Any] | None:
     directory = jobs_dir(settings)
     path = directory / f"{job_id}.json"
@@ -114,14 +127,16 @@ def status(settings: Settings, job_id: str) -> dict[str, Any] | None:
         return None
     meta = json.loads(raw)
     exit_file = directory / f"{job_id}.exit"
-    child = _children.get(job_id)
-    if child is not None:
-        child.poll()          # reap our own child so it does not linger as a zombie
-    if exit_file.exists():
-        meta["state"], meta["exit_code"] = "finished", int(exit_file.read_text().strip() or -1)
-    elif meta.get("cancelled"):
+    ended = exit_file.exists()  # asked first: later the process number may belong to somebody else
+    if ended:
+        meta["exit_code"] = int(exit_file.read_text().strip() or -1)
+    if meta.get("cancelled"):  # written by versions that did not wait for the job to end
         meta["state"] = "cancelled"
-    elif _alive(meta["pid"]) and not (child is not None and child.returncode is not None):
+    elif meta.get("cancel_requested"):
+        meta["state"] = "cancelled" if ended or not _job_alive(meta) else "cancelling"
+    elif ended:
+        meta["state"] = "finished"
+    elif _job_alive(meta):
         meta["state"] = "running"
     else:
         meta["state"] = "lost"   # killed without writing an exit code
@@ -135,39 +150,64 @@ def running(settings: Settings, kinds: tuple[str, ...] = ()) -> list[dict[str, A
     result = []
     for path in sorted(jobs_dir(settings).glob("*.json")):
         meta = status(settings, path.stem)
-        if meta and meta["state"] == "running" and (not kinds or meta["kind"] in kinds):
+        if meta and meta["state"] in ACTIVE_STATES and (not kinds or meta["kind"] in kinds):
             result.append(meta)
     return result
 
 
 def cancel(settings: Settings, job_id: str) -> bool:
-    meta = status(settings, job_id)
-    if not meta or meta["state"] != "running":
-        return False
-    try:
-        os.killpg(meta["pid"], signal.SIGTERM)
-    except ProcessLookupError:
-        return False
     path = jobs_dir(settings) / f"{job_id}.json"
-    stored = json.loads(path.read_text(encoding="utf-8"))
-    stored["cancelled"] = time.time()
-    path.write_text(json.dumps(stored, indent=1), encoding="utf-8")
+    try:
+        stored = path.open(encoding="utf-8")
+    except FileNotFoundError:
+        return False
+    with stored:
+        # Read the current path after locking. A caller that opened the old inode before replacement
+        # must still see the published request and avoid sending another signal.
+        fcntl.flock(stored, fcntl.LOCK_EX)
+        meta = status(settings, job_id)
+        if not meta or meta["state"] not in ACTIVE_STATES:
+            return False
+        if meta["state"] == "cancelling":
+            return True
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["cancel_requested"] = time.time()
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as pending:
+            temporary = Path(pending.name)
+            try:
+                json.dump(record, pending, indent=1)
+                pending.close()
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(meta["pid"], signal.SIGTERM)
+
     # The job's run may be waiting for a host-test approval: it is not waiting any more (the job id is the run id).
     hostexec.expire_run_approvals(settings, job_id)
+    deadline = time.monotonic() + _CANCEL_WAIT
+    while _job_alive(meta) and (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(0.05, remaining))
     return True
 
 
 def _run(exit_file: str, argv: list[str]) -> int:
     """Runner: run the command, then record its exit code (also on SIGTERM)."""
+    stopping = False
+
+    def stop(_signum: int, _frame: Any) -> None:
+        nonlocal stopping
+        stopping = True
+
+    # Cancellation signals the whole group. Keep the runner alive to reap the command and
+    # write its exit code. Forward only if the signal could have arrived before the child existed.
+    signal.signal(signal.SIGTERM, stop)
     # The parent sends this byte only after the job can be polled. EOF aborts the launch.
-    if sys.stdin.buffer.read(1) != _START_JOB:
+    if sys.stdin.buffer.read(1) != _START_JOB or stopping:
         return 1
     child = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
-
-    def forward(signum: int, _frame: Any) -> None:
-        child.send_signal(signum)
-
-    signal.signal(signal.SIGTERM, forward)
+    if stopping:
+        child.send_signal(signal.SIGTERM)
     code = child.wait()
     Path(exit_file).write_text(str(code), encoding="utf-8")
     return code

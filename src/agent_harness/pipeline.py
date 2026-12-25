@@ -11,12 +11,14 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Callable
-from contextlib import nullcontext
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -256,13 +258,43 @@ class TestRun(tuple):
         return self[0], self[1], self.outcome, self.policy, self.complete
 
 
+@dataclass
+class _TestCancellation:
+    signum: int | None = None
+
+    def is_set(self) -> bool:
+        return self.signum is not None
+
+
+class _SandboxInterrupted(KeyboardInterrupt):
+    pass
+
+
+@contextmanager
+def _sandbox_signals() -> Iterator[_TestCancellation]:
+    cancel = _TestCancellation()
+    if threading.current_thread() is not threading.main_thread():
+        yield cancel
+        return
+
+    def request(signum: int, _frame: Any) -> None:
+        if cancel.signum is None or signum == signal.SIGINT:
+            cancel.signum = signum
+
+    with ExitStack() as handlers:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(signum, request)
+            handlers.callback(signal.signal, signum, previous if previous is not None else signal.SIG_DFL)
+        yield cancel
+
+
 def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float) -> TestOutcome:
     output = result.output.decode("utf-8", errors="replace")
     if result.truncated:
         output += f"\n[output truncated, {result.bytes_seen} bytes seen]\n"
     reason = result.reason
     if result.quarantined or result.status in ("blocked", "cancelled") or reason.startswith("stopped:"):
-        summary = reason or result.status
+        summary = "cancelled" if result.status == "cancelled" and not result.quarantined else reason or result.status
         outcome = TestOutcome("blocked", summary, policy=True)
     elif result.status == "timeout":
         summary = f"tests timed out after {timeout}s"
@@ -278,6 +310,8 @@ def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float) -> T
         outcome = TestOutcome("blocked" if code in (126, 127) else "passed" if code == 0 else "failed", summary)
     if result.status != "completed" or outcome.policy:
         output += f"\n{outcome.summary}\n"
+        if result.status == "cancelled" and reason and reason != outcome.summary:
+            output += f"{reason}\n"
     elif reason:
         output += f"\n{reason}\n"
     log.write_text(output, encoding="utf-8")
@@ -292,7 +326,10 @@ def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | 
         log.write_text("no test command configured\n", encoding="utf-8")
         return TestOutcome("not_configured", "no test command configured ([tests] command)")
     if sandbox_tests:
-        result = testbox.run(settings, cwd, command, log=run.log if run else None)
+        with _sandbox_signals() as cancel:
+            result = testbox.run(settings, cwd, command, cancel=cancel, log=run.log if run else None)
+        if cancel.is_set() and not result.quarantined:
+            result = replace(result, status="cancelled")
         if run and result.backend and (result.status in ("completed", "timeout") or result.exit_code is not None):
             location = f"sandbox ({result.backend})"
             run.meta(tests_location=location)
@@ -302,6 +339,8 @@ def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | 
             if not result.admitted:
                 gitops.check_quarantine(cwd)
             raise gitops.SandboxQuarantineError(outcome.summary)
+        if cancel.signum == signal.SIGINT:
+            raise _SandboxInterrupted(outcome.summary)
         return outcome
     if settings.root is None or cwd.resolve() != settings.root.resolve():
         gitops.check_quarantine(cwd)
@@ -700,7 +739,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     def tests_blocked(summary: str, message: str, *, policy: bool) -> ExecOutcome:
         nonlocal tests_status, tests_summary
         tests_status, tests_summary = "blocked", summary
-        configure = sandbox_tests and policy and not summary.startswith("stopped:")
+        configure = sandbox_tests and policy and summary != "cancelled" and not summary.startswith("stopped:")
         run.meta(tests_summary=summary, reason=summary, sandbox_policy=configure)
         run.log(message)
         return conclude("blocked")
@@ -942,6 +981,11 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
             outcome = execute(settings, run=run, task=task, plan=plan, executor=executor, max_rounds=rounds,
                               tests_override=tests_override, base_ref=base, sandbox_tests=sandbox_tests)
         return run, outcome.status
+    except _SandboxInterrupted as exc:
+        run.meta(status="blocked", tests_status="blocked", tests_summary=str(exc), reason=str(exc))
+        run.log(f"stopped: {exc}")
+        run.finish()
+        raise
     except (BudgetExhausted, QuotaExhausted, WorkerBlocked, gitops.WorktreeCollision, gitops.GitTamperError) as exc:
         # A worktree whose ``.git`` a worker changed is ``blocked`` (never ``ready``): nothing more is staged,
         # committed or pushed from it. ``GitTamperError`` is a ``GitError``, but no other ``GitError`` ends here.

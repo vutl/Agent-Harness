@@ -655,6 +655,10 @@ def prepare(settings: Settings, worktree: Path, command: Command, *, execution_i
         cleanup = _remove_scratch(scratch) if scratch is not None else ""
         reason = str(exc) if isinstance(exc, PolicyRefused) else f"cannot prepare isolated tests: {exc}"
         raise PolicyRefused(f"{reason}; {cleanup}" if cleanup else reason) from exc
+    except BaseException:
+        if scratch is not None:
+            _remove_scratch(scratch)
+        raise
 
 
 def preflight(settings: Settings, worktree: Path, command: Command, *, log: Callable[[str], None]) -> None:
@@ -674,7 +678,21 @@ def run(settings: Settings, worktree: Path, command: Command, *,
         return sandbox.ExecResult("blocked", reason=str(exc), quarantined=True)
     except PolicyRefused as exc:
         return sandbox.ExecResult("blocked", reason=str(exc))
-    result = sandbox.run(prepared.request, cancel=cancel, verify=prepared.verify)
-    if not (result.quarantined and result.admitted) and (reason := _remove_scratch(prepared.scratch)):
+    request = prepared.request
+    result = None
+    try:
+        result = sandbox.run(request, cancel=cancel, verify=prepared.verify)
+    finally:
+        if result is None:
+            # The backend can leave a blocking record even if it raises before returning a result.
+            records = quarantine.check(request.record_directory, request.worktree or request.cwd,
+                                       write_roots=request.policy.write_roots)
+            keep_scratch = any(record.path.stem == request.execution_id for record in records)
+        else:
+            keep_scratch = result.quarantined and result.admitted
+        reason = ""
+        if not keep_scratch:
+            reason = _remove_scratch(prepared.scratch)
+    if reason:
         result = replace(result, reason=f"{result.reason}; {reason}" if result.reason else reason)
     return result

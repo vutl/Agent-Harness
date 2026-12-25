@@ -1,5 +1,6 @@
 """Real pipeline probes. Only the model calls and the account's home are substituted."""
 
+import contextlib
 import os
 import signal
 import socket
@@ -13,7 +14,7 @@ from test_pipeline import fake_roles
 from test_seatbelt import _alive, eventually, kill_left_over
 from test_testbox import _DENIED, put, use_account_home
 
-from agent_harness import pipeline, testbox
+from agent_harness import jobs, pipeline, testbox
 from agent_harness.core import quarantine, sandbox
 from agent_harness.core.events import EventStore
 from conftest import git
@@ -200,3 +201,71 @@ for operation in (lambda: gitops.commit_if_staged(tree, "commit", settings),
                 owner.kill()
             if marker.exists() and marker.stat().st_size and _alive(int(marker.read_text())):
                 kill_left_over(SimpleNamespace(records=home / testbox._RECORDS), int(marker.read_text()))
+
+
+def test_cancel_job_cleans_up_sandbox_and_detached_child(settings, home):
+    source = Path(__file__).resolve().parents[1] / "src"
+    probe = """
+import os
+import time
+from pathlib import Path
+parent = os.getpid()
+if os.fork() == 0:
+    os.setsid()
+    Path("started").write_text(f"{parent} {os.getpid()}")
+time.sleep(60)
+"""
+    start = """
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+from agent_harness import cli, config, pipeline, testbox
+testbox.pwd = SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(Path.home())))
+settings = config.load()
+settings.data["tests"].update(command="exec python3 probe.py", timeout=60, baseline=False)
+cli.load = lambda: settings
+
+def role(settings, role, prompt, *, cwd, **kwargs):
+    assert role == "executor"
+    (cwd / "probe.py").write_text(sys.argv[2])
+    return SimpleNamespace(ok=True, usage={}, text="done", capped=False, model="fake", account="fake")
+
+pipeline.run_role = role
+Path(sys.argv[3]).write_text(str(os.getpid()))
+raise SystemExit(cli.main(sys.argv[4:]))
+"""
+    run_id = "cancel-sandbox"
+    plan = put(home.parent / "plan.md", "plan")
+    owner_file = home.parent / "owner.pid"
+    tree = settings.state_dir / "wt" / run_id
+    marker = tree / "started"
+    command = [sys.executable, "-I", "-S", "-c", start, str(source), probe, str(owner_file),
+               "do", "--run-id", run_id, "--plan", str(plan), "task"]
+    jobs.start(settings, run_id, "do", command, cwd=settings.root)
+    runner = jobs._children[run_id]
+    try:
+        assert eventually(lambda: marker.exists() and marker.stat().st_size, seconds=12), jobs.status(settings, run_id)
+        owner = int(owner_file.read_text())
+        pids = [int(pid) for pid in marker.read_text().split()]
+        assert len(pids) == 2 and all(_alive(pid) for pid in pids)
+
+        assert jobs.cancel(settings, run_id)
+        assert jobs.status(settings, run_id)["state"] in ("cancelling", "cancelled")
+        assert eventually(lambda: jobs.status(settings, run_id)["state"] == "cancelled", seconds=35)
+        assert all(not _alive(pid) for pid in (owner, *pids))
+        assert eventually(lambda: not _alive(runner.pid), seconds=5)
+        meta = pipeline.load_run(settings, run_id)
+        assert meta["status"] == "blocked" and meta["reason"] == "cancelled"
+        assert tree.exists() and testbox.blocking_records(tree) == []
+        assert jobs.running(settings) == []
+    finally:
+        if runner.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(runner.pid, signal.SIGKILL)
+            runner.wait(timeout=5)
+        if marker.exists():
+            for pid in map(int, marker.read_text().split()):
+                if _alive(pid):
+                    kill_left_over(SimpleNamespace(records=home / testbox._RECORDS), pid)

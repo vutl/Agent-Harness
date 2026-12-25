@@ -189,7 +189,7 @@ def _run_report(settings: Settings, run_id: str) -> str:
     reviews = sorted(run_dir.glob("review*.json"), key=lambda path: path.stat().st_mtime)
     if reviews:
         parts.append(f"--- latest review ({reviews[-1].name})\n" + reviews[-1].read_text(encoding="utf-8")[-4000:])
-    if job and job["log_tail"] and job["state"] != "running":
+    if job and job["log_tail"] and job["state"] not in jobs.ACTIVE_STATES:
         parts.append("--- log tail\n" + job["log_tail"][-2500:])
     elif job:
         lines = [line for line in job["log_tail"].splitlines() if line.strip()]
@@ -209,7 +209,8 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
     if name == "harness_runs":
         listing = _cli(settings, "runs", "--limit", str(int(arguments.get("limit") or 20)))
         busy = jobs.running(settings)
-        return listing + ("\n\nrunning jobs: " + ", ".join(f"{j['id']} ({j['kind']})" for j in busy) if busy else "")
+        details = [f"{j['id']} ({j['kind']})" + (" [cancelling]" if j["state"] == "cancelling" else "") for j in busy]
+        return listing + ("\n\nrunning jobs: " + ", ".join(details) if details else "")
     if name == "harness_run":
         return _run_report(settings, str(arguments["run_id"]))
     if name == "harness_notifications":
@@ -220,7 +221,11 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
         session, event = serve.send(settings, str(arguments["text"]), arguments.get("session"))
         return f"queued in session {session}" + ("" if event else " (duplicate)") + "; ah serve must be running"
     if name == "harness_cancel":
-        return "cancelled" if jobs.cancel(settings, str(arguments["run_id"])) else "not running"
+        run_id = str(arguments["run_id"])
+        if not jobs.cancel(settings, run_id):
+            return "not running"
+        job = jobs.status(settings, run_id)
+        return "cancelling" if job and job["state"] == "cancelling" else "cancelled"
     if name == "harness_do":
         schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)
         if arguments.keys() - schema["properties"].keys():
