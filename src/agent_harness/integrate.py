@@ -36,10 +36,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import budget, gitops
+from . import budget, failed_tests, gitops
 from .config import Settings
 from .core import graph as g
-from .pipeline import TestOutcome, failing_tests, judge_outcome, run_tests_outcome
+from .pipeline import TestOutcome, judge_outcome, run_tests_outcome
 
 
 class NeedsHuman(RuntimeError):
@@ -326,8 +326,7 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
         return _integration_failed(ctx, node, attempt, f"index changed during tests: {drift}")
     _clean(ctx)
     output = log.read_text(encoding="utf-8") if log.exists() else ""
-    baseline = set(goal["baseline"].get("failing") or [])
-    outcome, summary, new_failures = judge_outcome(result.outcome, result.summary, output, baseline)
+    outcome, summary, new_failures = judge_outcome(result.outcome, result.summary, output, _known(goal, result))
     if outcome == "blocked":
         _restore(ctx, verified)
         return _halt_blocked(ctx, node, summary)
@@ -349,6 +348,11 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
             tx.emit("limitation", node_id, {"tests": outcome})
     gitops.git_process("merge", "--quit", cwd=ctx.worktree)
     return MergeResult("merged", sha=new)
+
+
+def _known(goal: dict[str, Any], result: TestOutcome) -> set[str]:
+    """The failures that ``result`` may repeat: none when its log may miss a new one."""
+    return set(goal["baseline"].get("failing") or []) if result.complete else set()
 
 
 def _drift(ctx: Context, tree: str, head: str) -> str:
@@ -378,8 +382,7 @@ def final_verify(ctx: Context) -> tuple[str, str]:
     result = run_tests_outcome(ctx.settings, ctx.worktree, log)
     _clean(ctx)
     output = log.read_text(encoding="utf-8") if log.exists() else ""
-    outcome, summary, _new = judge_outcome(result.outcome, result.summary, output,
-                                           set(goal["baseline"].get("failing") or []))
+    outcome, summary, _new = judge_outcome(result.outcome, result.summary, output, _known(goal, result))
     return outcome, summary
 
 
@@ -395,5 +398,6 @@ def goal_baseline(settings: Settings, worktree: Path, base_sha: str, log_dir: Pa
     log = log_dir / "baseline.tests.log"
     result = run_tests_outcome(settings, worktree, log)
     clean_artifacts(settings, worktree)
-    failing = sorted(failing_tests(log.read_text(encoding="utf-8"))) if result.outcome == "failed" else []
+    judged = result.outcome == "failed" and result.complete
+    failing = sorted(failed_tests.known(log.read_text(encoding="utf-8"))) if judged else []
     return {"base_sha": base_sha, "outcome": result.outcome, "failing": failing}

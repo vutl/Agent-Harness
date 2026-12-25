@@ -544,6 +544,11 @@ Agent sessions re-send their context every turn, so the harness keeps it small:
 - Fix rounds are reviewed on the new diff and the open findings only, not the whole branch.
 - Tests run once on the base branch first; failures already there do not block the run, so agents
   don't spend rounds rewriting unrelated tests (`[tests] baseline = false` turns this off).
+  pytest, unittest, go, jest and vitest are read. A failure is excused only under its full name, and only when the names
+  add up to the runner's own totals: pytest with `--no-summary`, `-qq` or `-x`, or any other runner, excuses nothing.
+  Join several tools with `&&`, not `;`: the harness sees one output and one exit code, so after a known failure it cannot
+  tell that a later tool failed without naming a test. A script that prints its own `FAILED file::test` lines must print
+  all of them.
 - Point `[project] rules` at short files; long history documents cost tokens in every session.
 - Every call goes to a usage ledger (`usage.db` in the user state directory). Each row has
   tokens, cache reads and writes, cost and outcome, from every engine and project.
