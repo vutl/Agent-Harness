@@ -504,7 +504,9 @@ commands and diagnostics before recording or showing them. This applies to the h
 It takes the values of secret-named environment variables of the harness and ignores values shorter than
 eight characters. It recognises common token shapes, private key blocks and URL passwords. A redacted test
 id is treated as a new failure. Redaction is a safety net, not a security boundary. It cannot recognise all
-secrets, especially when a test transforms them.
+secrets, especially when a test transforms them. One known gap: a long output loses its middle, and when the header of
+a private key was in that part, the key has no footer and the rest starts in its last full line, the short line after
+it stays readable.
 
 **Job states.** Cancellation moves a background job from `running` to `cancelling` while its runner cleans up.
 The slot stays occupied until the runner exits and the job becomes `cancelled`. A policy refusal or an

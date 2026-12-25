@@ -6,7 +6,7 @@ building blocks (inbox, timers, outbox, approvals and a worker). It has no depen
 Python standard library (3.11+).
 
 ```bash
-pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.5.0"
+pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.6.0"
 ```
 
 Import from `agent_harness.core` only. The names listed on this page are the stable API (see
@@ -207,10 +207,18 @@ print(result.stop, result.text)
   - a minor release may add names or keyword arguments;
   - removing or renaming a name, or changing what it does, needs a minor release and an entry
     below.
-- Pin a tag (`@v0.5.0`) in applications.
+- Pin a tag (`@v0.6.0`) in applications.
 
 ### Changes
 
+- **0.6.0.** `ah do` and the MCP tool `harness_do` run the repository's test command in the macOS sandbox by default
+  (macOS 15.4 or later, no network, no approval needed); the core API is unchanged. What to change when you upgrade:
+  - `ah do --host-tests` runs the tests on the host as 0.5.0 did, with an approval for the run or your opt-in.
+    `unsandboxed = true` alone no longer selects the host; it applies together with that flag.
+  - On Linux, `ah do` with a test command ends `blocked` without `--host-tests`.
+  - Test dependencies that the sandbox cannot read go in a bundle outside the checkout, named by `dependency_dir`.
+  - `ah quarantine` lists, stops and releases runs whose processes could not be cleaned up; their worktrees stay
+    locked until then.
 - **0.5.0.** Security release; the core API is unchanged. One host-execution policy for every entry point
   (the repository's test command needs a per-run approval and an opt-in in your own config; Claude workers
   run without native Bash or other code-executing tools), an approval display that shows exactly what runs,
