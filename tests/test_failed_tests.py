@@ -1,5 +1,7 @@
 """Failure names from real runner output: a new failure must never pass as one the base already had."""
 
+import time
+
 import pytest
 
 from agent_harness import failed_tests, pipeline
@@ -21,7 +23,7 @@ def pytest_output(*failures, total, captured=""):
 
 
 def judge(base, output):
-    return pipeline.judge_tests(False, "failed", output, failed_tests.parse(base).names)
+    return pipeline.judge_tests(False, "failed", output, failed_tests.known(base))
 
 
 def test_unittest_swapped_failure_is_new():
@@ -71,12 +73,16 @@ def test_pytest_ids_are_not_cut_at_a_space():
     ("FAILED t.py::a - assert [1] == [2]", "t.py::a"),
     ("FAILED t.py::a - x::y[0] - z", "t.py::a"),
     ("FAILED t.py::a[x y]", "t.py::a[x y]"),
-    ("FAILED t.py::a[x] - assert 1 in [2]", "t.py::a[x]"),
+    ("FAILED t.py::a[x] - assert 0", "t.py::a[x]"),
+    # The line ends in "]": perhaps an id that is too long for a message. The whole text stays the name.
+    ("FAILED t.py::a[x] - assert 1 in [2]", "t.py::a[x] - assert 1 in [2]"),
+    ("FAILED t.py::a[x] - left]", "t.py::a[x] - left]"),
+    ("FAILED t.yml::first - case", "t.yml::first - case"),
     ("FAILED t.py::a[x] - y] - assert 0", "t.py::a[x] - y]"),
     ("FAILED my dir/t.py::C::a - assert 0", "my dir/t.py::C::a"),
     ("ERROR t.py", "t.py"),
     ("ERROR t.py - ImportError: no", "t.py"),
-    ("SUBFAILED[case] (i=0) t.py::a - assert 0 == 5", "[case] (i=0) t.py::a"),
+    ("SUBFAILED[case] (i=0) t.py::a - assert 0 == 5", "[case] (i=0) t.py::a - assert 0 == 5"),
 ])
 def test_pytest_names(line, name):
     assert failed_tests.parse(pytest_output(line, total="1 failed")).names == {name}
@@ -96,6 +102,7 @@ def test_pytest_ignores_captured_log_lines():
     "=== 1 failed in 0.02s ===\n" + pytest_output("FAILED t.py::a - x", total="1 failed"),  # two runs, one unnamed
     pytest_output("FAILED t.py::a - x", "!!!!!!!!!! stopping after 1 failures !!!!!!!!!!", total="1 failed"),
     pytest_output("ERROR t.py", "!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!", total="1 error"),
+    pytest_output("FAILED t.py::a - x", "!!!!!!!!!!!!!!! KeyboardInterrupt !!!!!!!!!!!!!!!", total="1 failed"),
 ])
 def test_pytest_incomplete_listing_excuses_nothing(output):
     assert not failed_tests.parse(output).complete
@@ -109,22 +116,104 @@ def test_pytest_reads_every_run_of_a_command():
     assert found.complete and found.names == {"a.py::a", "b.py::b"}
 
 
-def test_go_subtests_and_unnamed_package_failures():
-    base = "--- FAIL: TestA (0.00s)\n    --- FAIL: TestA/x (0.00s)\nFAIL\nFAIL\tex/p\t0.1s\nok  \tex/q\t0.1s\n"
-    subtest = base.replace("ok  \t", "").replace("TestA/x", "TestA/y")
-    assert judge(base, base)[0] is True
-    assert judge(base, subtest)[2] == {"TestA/y"}
-    assert judge(base, base + "FAIL\tex/r [build failed]\n")[0] is False
-    assert judge(base, base.replace("FAIL\nFAIL\t", "panic: boom\n\nFAIL\tex/p\t0.1s\nFAIL\t"))[0] is False
+def test_pytest_listing_must_close_with_its_total():
+    listed = pytest_output("FAILED t.py::a - x", total="1 failed")
+    quiet = listed.replace("1 failed in 0.02s\n", "")  # -qq prints no total
+    assert judge(listed, listed)[0] is True
+    assert judge(listed, quiet)[0] is False
+    assert judge(quiet, listed)[0] is False
 
 
-def test_jest_and_vitest_name_the_test_not_only_the_file():
-    jest = ("FAIL src/b.test.js\n  ● Test suite failed to run\n\nPASS src/c.test.js\n  ● Console\n\n"
-            "FAIL src/a.test.js (5.2 s)\n  ● Console\n\n  ● suite › adds a\n\nTests:       1 failed, 1 total\n")
-    assert failed_tests.parse(jest).names == {"src/b.test.js ● Test suite failed to run",
-                                              "src/a.test.js ● suite › adds a"}
-    assert judge(jest, jest)[0] is True
-    assert judge(jest, jest.replace("adds a", "adds b"))[2] == {"src/a.test.js ● suite › adds b"}
-    vitest = " FAIL  src/b.test.js [ src/b.test.js ]\n FAIL  src/a.test.js > suite > adds a\n"
-    assert failed_tests.parse(vitest).names == {"src/b.test.js", "src/a.test.js > suite > adds a"}
-    assert judge(vitest, vitest.replace("adds a", "adds b"))[2] == {"src/a.test.js > suite > adds b"}
+def test_pytest_application_output_is_never_a_name():
+    output = "ERROR service unavailable\nERROR a::b\nF [100%]\n1 failed in 0.02s\n"
+    found = failed_tests.parse(output)
+    assert not found.names and not found.complete
+    passed, summary, new = pipeline.judge_tests(False, "1 failed", output, {"service unavailable", "a::b"})
+    assert not passed and not new and "does not name every failure" in summary
+
+
+def test_a_new_failure_under_a_repeated_name_is_not_excused():
+    one = unittest_output("FAIL: test_s (t.T.test_s) (i=1)", total="failures=1")
+    two = unittest_output("FAIL: test_s (t.T.test_s) (i=1)", "FAIL: test_s (t.T.test_s) (i=1)", total="failures=2")
+    assert judge(one, one)[0] is True
+    assert judge(one, two)[0] is False
+
+
+def test_unittest_listing_must_close_with_its_total():
+    output = unittest_output("FAIL: test_a (t.T.test_a)", total="failures=1")
+    assert failed_tests.known(output) == {"test_a (t.T.test_a)"}
+    assert not failed_tests.known(output[:output.index("FAILED (")])
+
+
+GO = "--- FAIL: TestA (0.00s)\n    --- FAIL: TestA/x (0.00s)\nFAIL\nFAIL\tex/p\t0.1s\nok  \tex/q\t0.1s\n"
+
+
+def test_go_names_carry_package_and_subtest():
+    assert failed_tests.known(GO) == {"ex/p.TestA", "ex/p.TestA/x"}
+    assert judge(GO, GO)[0] is True
+    assert judge(GO, GO.replace("TestA/x", "TestA/y"))[2] == {"ex/p.TestA/y"}
+    assert judge(GO, GO.replace("ex/p", "ex/r"))[2] == {"ex/r.TestA", "ex/r.TestA/x"}
+
+
+@pytest.mark.parametrize("output", [
+    GO + "FAIL\tex/r [build failed]\n",
+    GO.replace("FAIL\nFAIL\t", "panic: boom [recovered]\nFAIL\t"),
+    "--- FAIL: TestA (0.00s)\npanic: boom\n\ngoroutine 7 [running]:\n",  # a compiled test binary has no package line
+    GO + "--- FAIL: TestB (0.00s)\n",
+])
+def test_go_incomplete_listing_excuses_nothing(output):
+    assert not failed_tests.known(output)
+
+
+JEST = ("FAIL src/b.test.js\n  ● Test suite failed to run\n\nPASS src/c.test.js\n  ● Console\n\n"
+        "FAIL src/a one.test.js (5.2 s, 90 MB heap size)\n  ● Console\n\n  ● suite › adds a\n\n"
+        "Test Suites: 2 failed, 1 passed, 3 total\nTests:       1 failed, 4 passed, 5 total\n")
+
+
+def test_jest_names_the_test_not_only_the_file():
+    assert failed_tests.known(JEST) == {"src/b.test.js ● Test suite failed to run",
+                                        "src/a one.test.js ● suite › adds a"}
+    assert judge(JEST, JEST)[0] is True
+    assert judge(JEST, JEST.replace("adds a", "adds b"))[2] == {"src/a one.test.js ● suite › adds b"}
+    assert judge(JEST, JEST.replace("a one", "a two"))[2] == {"src/a two.test.js ● suite › adds a"}
+
+
+@pytest.mark.parametrize("old, new", [
+    ("Tests:       1 failed", "Tests:       2 failed"), ("Test Suites: 2 failed", "Test Suites: 3 failed"),
+    ("3 total", "3 of 9 total"), ("  ● suite › adds a\n", ""), ("Tests:       1 failed, 4 passed, 5 total\n", ""),
+])
+def test_jest_totals_must_match(old, new):
+    assert old in JEST and not failed_tests.known(JEST.replace(old, new))
+
+
+VITEST = ("⎯⎯⎯⎯⎯⎯ Failed Suites 2 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  src/b.test.js [ src/b.test.js ]\n FAIL  src/h.test.js > s\n\n"
+          "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  src/a.test.js > suite > adds a\n\n"
+          " Test Files  3 failed | 1 passed (4)\n      Tests  1 failed | 1 passed | 1 skipped (3)\n")
+
+
+def test_vitest_names_the_test_not_only_the_file():
+    assert failed_tests.known(VITEST) == {"src/b.test.js [ src/b.test.js ]", "src/h.test.js > s",
+                                          "src/a.test.js > suite > adds a"}
+    assert judge(VITEST, VITEST)[0] is True
+    assert judge(VITEST, VITEST.replace("adds a", "adds b"))[2] == {"src/a.test.js > suite > adds b"}
+
+
+@pytest.mark.parametrize("old, new", [
+    ("Tests  1 failed", "Tests  2 failed"), ("Failed Tests 1", "Failed Tests 2"),
+    ("Failed Suites 2", "Failed Suites 3"),
+    (" Test Files  3 failed | 1 passed (4)\n", ""), ("1 skipped (3)\n", "1 skipped (3)\n     Errors  1 error\n"),
+    (" Test Files", "⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯\n Test Files"),
+])
+def test_vitest_totals_must_match(old, new):
+    assert old in VITEST and not failed_tests.known(VITEST.replace(old, new))
+
+
+def test_long_hostile_lines_are_read_in_linear_time():
+    lines = ["=" * 400_000, "1 a, " * 80_000, "1" * 400_000 + " a in 1s", "FAILED " + "a::" * 130_000 + "[",
+             "FAILED " + "a.py - " * 60_000, "FAILED a[" + "] - " * 100_000, "! " * 200_000, "\u23af" * 400_000,
+             "FAIL x" + " (1 s" * 80_000, "Tests: " + "1" * 400_000, "FAILED (a=" + "1" * 400_000 + ")"]
+    start = time.monotonic()
+    for line in lines:
+        failed_tests.parse(line)
+        failed_tests.parse(f"=== short test summary info ===\n{line}\n1 failed in 0.1s\n")
+    assert time.monotonic() - start < 5

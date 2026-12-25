@@ -1,116 +1,202 @@
 """Which tests failed, read from a test runner's output.
 
-A run may excuse failures that its base already had, so the rule is: a failure counts as known only under its full
-name, and only when the output names every failure it reports. Anything else must block.
+A run may excuse failures that its base already had. The rule: a failure is known only under its full name, and only
+in output that is shown to name every failure, which means that the names add up to the runner's own totals. Where a
+name is ambiguous it keeps more text, never less: too long a name blocks a run, too short a name lets a failure pass.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-# pytest: one line per failure under this header, then "2 failed, 1 error in 0.10s". Log lines that start with
-# "ERROR" can come before it (captured output), never as names.
+_PYTEST_BANNER = re.compile(r"=+ (?:FAILURES|ERRORS) =+")
 _PYTEST_HEADER = re.compile(r"=+ short test summary info =+")
-_PYTEST_FAILURE = re.compile(r"(?:FAILED|ERROR) (?=[^\s(])|SUBFAILED(?=[\[( ])")
-_PYTEST_TOTAL = re.compile(r"(?:=+ )?((?:\d+ [a-z ]+, )*\d+ [a-z ]+) in \d+(?:\.\d+)?s\b")
-_PYTEST_FAILED = re.compile(r"(\d+) (?:failed|errors?)\b")
-_PYTEST_STOPPED = re.compile(r"!+ (?:stopping after |Interrupted: )")
-# unittest: a line of 70 "=", then the name; the totals come last.
+_PYTEST_FAILURE = re.compile(r"(FAILED|ERROR|SUBFAILED(?=[\[( ])) ?(\S.*)")
+_PYTEST_BARE = re.compile(r"(?:FAILED|ERROR) (\S.*::.*)")
+_PYTEST_TOTAL = re.compile(r"(?:=+ )?((?:\d{1,9} [a-z ]+, )*\d{1,9} [a-z ]+) in \d+(?:\.\d+)?s\b")
+_PYTEST_FAILED = re.compile(r"\b(\d{1,9}) (?:failed|errors?)\b")
+_PYTEST_STOPPED = re.compile(r"!+ .+ !+")  # -x, --maxfail, an interrupted collection, Ctrl-C, pytest.exit
+_PYTEST_PLAIN_ID = re.compile(r".*\.py(?:::\w+)*|[^\s.:]+(?:::\w+)+")
+
 _UNITTEST_RULE = "=" * 70
-_UNITTEST_FAILURE = re.compile(r"(?:ERROR|FAIL|UNEXPECTED SUCCESS): (.+)")
-_UNITTEST_TOTAL = re.compile(r"FAILED \(([a-z ]+=\d+(?:, [a-z ]+=\d+)*)\)")
-_UNITTEST_FAILED = re.compile(r"(?:^|, )(?:failures|errors|unexpected successes)=(\d+)")
-# go: subtests are indented; a package that failed without naming a test did not build, or a panic ended it.
+_UNITTEST_FAILURE = re.compile(r"(ERROR|FAIL|UNEXPECTED SUCCESS): (.+)")
+_UNITTEST_TOTAL = re.compile(r"FAILED \(([a-z ]+=\d{1,9}(?:, [a-z ]+=\d{1,9})*)\)")
+_UNITTEST_FAILED = re.compile(r"(?:^|, )(?:failures|errors|unexpected successes)=(\d{1,9})")
+
 _GO_FAILURE = re.compile(r" *--- FAIL: (\S+)")
-_GO_PACKAGE = re.compile(r"(FAIL|ok  |\?   )\t\S")
-_GO_PANIC = re.compile(r"panic: ")
-# jest: "FAIL file", then "  ● suite › test" for each failure. vitest: " FAIL  file > suite > test".
-_JS_FAILURE = re.compile(r" *FAIL +((?:\|[^|]+\| )?(\S+).*)")
-_JEST_TEST = re.compile(r"  ● (?!Console$)(.+)")
+_GO_PACKAGE = re.compile(r"(FAIL|ok  |\?   )\t(\S+)")
+
+_VITEST_SECTION = re.compile(r"⎯+ (?:Failed (Suites|Tests) (\d{1,9})|Unhandled .+) ⎯+")
+_VITEST_FAILURE = re.compile(r" FAIL  (\S.*)")
+_VITEST_TOTAL = re.compile(r" +(Test Files|Tests|Errors)  +(?:(\d{1,9}) (?:failed|errors?))?.*")
+_JEST_FILE = re.compile(r" ?FAIL (\S.*)")
+_JEST_TIME = re.compile(r" \(\d[\d.]* m?s(?:, [^()]*)?\)$")
+_JEST_TEST = re.compile(r"  ● (.+)")
+_JEST_TOTAL = re.compile(r"(Test Suites|Tests): +(?:(\d{1,9}) failed, )?.*?(\bof )?\d{1,9} total")
+_JEST_SUITE_FAILED = "Test suite failed to run"
 
 
 @dataclass
 class Failures:
     names: set[str] = field(default_factory=set)
-    complete: bool = True  # every failure the output reports is in ``names``
+    complete: bool = False  # ``names`` is shown to hold every failure of the run
 
 
-def _pytest_name(text: str) -> str:
-    """The node id without its " - message". A parameter may hold spaces and dashes, so look behind its bracket."""
-    start = max(text.find("::"), 0)
-    dash, bracket = text.find(" - ", start), text.find("[", start)
-    if bracket >= 0 and (dash < 0 or bracket < dash):
-        end = text.rfind("] - ")
-        return text[:end + 1] if end >= bracket else text
-    return text if dash < 0 else text[:dash]
+def _total(counts: Iterable[str]) -> int:
+    return sum(int(count) for count in counts)
 
 
-def _pytest(lines: list[str], found: Failures) -> None:
-    headers = any(_PYTEST_HEADER.fullmatch(line) for line in lines)
-    listing, named = not headers, 0
+def _pytest_name(kind: str, text: str) -> str:
+    """The node id without its " - message" where the line shows clearly where the id ends."""
+    if kind == "SUBFAILED":
+        return text
+    plain, dash, _message = text.partition("[")[0].partition(" - ")
+    if dash and _PYTEST_PLAIN_ID.fullmatch(plain):
+        return plain
+    # The last "] - " is at or after the end of a parametrised id. A line that ends in "]" may be an id without a
+    # message (pytest drops it when the id is long), so it stays whole.
+    end = -1 if text.endswith("]") else text.rfind("] - ")
+    return text[:end + 1] if end >= 0 else text
+
+
+def _pytest(lines: list[str]) -> Failures | None:
+    if not any(pattern.match(line) for line in lines for pattern in (_PYTEST_BANNER, _PYTEST_HEADER, _PYTEST_TOTAL)):
+        # Not pytest itself but a script that reports in its format, without totals.
+        names = {_pytest_name("", failure[1].strip()) for line in lines if (failure := _PYTEST_BARE.match(line))}
+        return Failures(names, complete=True) if names else None
+    found = Failures(complete=True)
+    named: set[tuple[str, str]] = set()
+    listing = unfinished = False
     for line in lines:
-        if _PYTEST_HEADER.fullmatch(line):
-            listing = True
+        if _PYTEST_BANNER.fullmatch(line):
+            unfinished = True
+        elif _PYTEST_HEADER.fullmatch(line):
+            listing = unfinished = True
         elif total := _PYTEST_TOTAL.match(line):
-            if named < sum(int(count) for count in _PYTEST_FAILED.findall(total[1])):
+            if len(named) != _total(_PYTEST_FAILED.findall(total[1])):
                 found.complete = False
-            listing, named = not headers, 0
-        elif _PYTEST_STOPPED.match(line):
-            found.complete = False  # the tests after this point never ran
-        elif listing and (failure := _PYTEST_FAILURE.match(line)):
-            found.names.add(_pytest_name(line[failure.end():].strip()))
-            named += 1
+            listing = unfinished = False
+            named = set()
+        elif _PYTEST_STOPPED.fullmatch(line):
+            found.complete = False
+        elif listing and (failure := _PYTEST_FAILURE.match(line)):  # log lines come before the listing
+            name = _pytest_name(failure[1], failure[2].strip())
+            named.add((failure[1], name))
+            found.names.add(name)
+    found.complete = found.complete and not unfinished
+    return found
 
 
-def _unittest(lines: list[str], found: Failures) -> None:
-    named, before = 0, ""
+def _unittest(lines: list[str]) -> Failures | None:
+    found = Failures(complete=True)
+    named: set[tuple[str, str]] = set()
+    seen, before = False, ""
     for line in lines:
         if total := _UNITTEST_TOTAL.fullmatch(line):
-            if named < sum(int(count) for count in _UNITTEST_FAILED.findall(total[1])):
+            seen = True
+            if len(named) != _total(_UNITTEST_FAILED.findall(total[1])):
                 found.complete = False
-            named = 0
-        elif (failure := _UNITTEST_FAILURE.fullmatch(line)) and (before == _UNITTEST_RULE or line.startswith("UNEXP")):
-            found.names.add(failure[1])
-            named += 1
+            named = set()
+        elif (failure := _UNITTEST_FAILURE.fullmatch(line)) and (before == _UNITTEST_RULE or failure[1][0] == "U"):
+            seen = True
+            named.add((failure[1], failure[2]))
+            found.names.add(failure[2])
         before = line
+    found.complete = found.complete and not named
+    return found if seen else None
 
 
-def _go(lines: list[str], found: Failures) -> None:
-    named, panicked = 0, False
+def _go(lines: list[str]) -> Failures | None:
+    found = Failures(complete=True)
+    tests: set[str] = set()
+    failed = packages = panicked = False
     for line in lines:
         if failure := _GO_FAILURE.match(line):
-            found.names.add(failure[1])
-            named += 1
-        elif package := _GO_PACKAGE.match(line):
-            if package[1] == "FAIL" and (panicked or not named):
+            failed = True
+            tests.add(failure[1])
+        elif package := _GO_PACKAGE.match(line):  # it follows the tests of the package
+            packages = True
+            if package[1] == "FAIL":
+                failed = True
+                found.names.update(f"{package[2]}.{test}" for test in tests)
+            if bool(tests) != (package[1] == "FAIL"):  # a failed build names no test
                 found.complete = False
-            named, panicked = 0, False
-        elif _GO_PANIC.match(line):
+            tests = set()
+        elif line.startswith("panic: "):  # the tests after it never ran
             panicked = True
+    found.names |= tests
+    found.complete = found.complete and not panicked and not (packages and tests)
+    return found if failed else None
 
 
-def _javascript(lines: list[str], found: Failures) -> None:
-    file, tests = "", {}
+def _vitest(lines: list[str]) -> Failures | None:
+    names: dict[str, set[str]] = {"Suites": set(), "Tests": set(), "": set()}
+    listed, totals = {"Suites": 0, "Tests": 0}, {"Test Files": 0, "Tests": 0, "Errors": 0}
+    section, finished, unhandled = "", False, False
     for line in lines:
-        if failure := _JS_FAILURE.fullmatch(line):
-            if " > " in failure[1]:
-                found.names.add(failure[1])
-                file = ""
+        if header := _VITEST_SECTION.fullmatch(line):
+            section = header[1] or ""
+            if section:
+                listed[section] += int(header[2])
             else:
-                file = failure[2]
-                tests.setdefault(file, set())
-        elif file and (test := _JEST_TEST.fullmatch(line)):
-            tests[file].add(f"{file} ● {test[1]}")
+                unhandled = True
+        elif failure := _VITEST_FAILURE.fullmatch(line):
+            names[section].add(failure[1])
+        elif total := _VITEST_TOTAL.fullmatch(line):
+            finished = finished or total[1] == "Test Files"
+            totals[total[1]] += int(total[2] or 0)
+    found = set().union(*names.values())
+    if not found:
+        return None
+    return Failures(found, complete=finished and not unhandled and not totals["Errors"] and not names[""]
+                    and len(names["Suites"]) == listed["Suites"]
+                    and len(names["Tests"]) == listed["Tests"] == totals["Tests"])
+
+
+def _jest(lines: list[str]) -> Failures | None:
+    found = Failures(complete=True)
+    files: dict[str, set[str]] = {}
+    seen, file, suites = False, "", 0
+    for line in lines:
+        if failure := _JEST_FILE.fullmatch(line):
+            seen, file = True, _JEST_TIME.sub("", failure[1])
+            files.setdefault(file, set())
         elif line.startswith("PASS "):
             file = ""
-    for name, failed in tests.items():
-        found.names.update(failed or {name})
+        elif file and (test := _JEST_TEST.fullmatch(line)):
+            if test[1] != "Console":
+                files[file].add(test[1])
+        elif total := _JEST_TOTAL.fullmatch(line):
+            failed = int(total[2] or 0)
+            if total[3]:  # "1 of 5 total": --bail left the others out
+                found.complete = False
+            if total[1] == "Test Suites":
+                suites, file = failed, ""
+                continue
+            tests = sum(len(names - {_JEST_SUITE_FAILED}) for names in files.values())
+            if tests != failed or len(files) != suites or not all(files.values()):
+                found.complete = False
+            found.names |= _jest_names(files)
+            files = {}
+    found.names |= _jest_names(files)
+    found.complete = found.complete and not files
+    return found if seen else None
+
+
+def _jest_names(files: dict[str, set[str]]) -> set[str]:
+    return {f"{file} ● {test}" if test else file for file, tests in files.items() for test in tests or {""}}
 
 
 def parse(output: str) -> Failures:
     lines = [line.rstrip("\r") for line in output.split("\n")]
-    found = Failures()
-    for reader in (_pytest, _unittest, _go, _javascript):
-        reader(lines, found)
-    return found
+    found = [result for reader in (_pytest, _unittest, _go, _vitest, _jest) if (result := reader(lines)) is not None]
+    return Failures(set().union(*(result.names for result in found)),
+                    complete=bool(found) and all(result.complete for result in found))
+
+
+def known(output: str) -> set[str]:
+    """The failures of a base run that a later run may repeat: none when the listing is not complete."""
+    found = parse(output)
+    return found.names if found.complete else set()

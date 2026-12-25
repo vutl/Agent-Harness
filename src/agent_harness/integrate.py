@@ -36,10 +36,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import budget, gitops
+from . import budget, failed_tests, gitops
 from .config import Settings
 from .core import graph as g
-from .pipeline import TestOutcome, failing_tests, judge_outcome, run_tests_outcome
+from .pipeline import TestOutcome, judge_outcome, run_tests_outcome
 
 
 class NeedsHuman(RuntimeError):
@@ -395,5 +395,5 @@ def goal_baseline(settings: Settings, worktree: Path, base_sha: str, log_dir: Pa
     log = log_dir / "baseline.tests.log"
     result = run_tests_outcome(settings, worktree, log)
     clean_artifacts(settings, worktree)
-    failing = sorted(failing_tests(log.read_text(encoding="utf-8"))) if result.outcome == "failed" else []
+    failing = sorted(failed_tests.known(log.read_text(encoding="utf-8"))) if result.outcome == "failed" else []
     return {"base_sha": base_sha, "outcome": result.outcome, "failing": failing}

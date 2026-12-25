@@ -218,8 +218,8 @@ def judge_tests(passed: bool, summary: str, output: str, baseline: set[str]) -> 
         return passed, summary, set()
     found = failed_tests.parse(output)
     new = (found.names - baseline) | {name for name in found.names if redact.MARKER in name}
-    if found.names and not new:
-        if found.complete:
+    if not new:
+        if found.names and found.complete:
             return True, f"{summary} (all {len(found.names)} failures already fail on the base branch)", set()
         summary += " (the output does not name every failure, so the ones known from the base are not excused)"
     return False, summary, new
@@ -344,7 +344,7 @@ def _redact_test_output(redactor: redact.Redactor, output: str) -> tuple[str, bo
     safe = redactor.text(output)
     # Replacing a secret can hide a whole failure line, including the runner's prefix.
     complete = (len(output) <= redact.LIMIT
-                and (safe == output or failing_tests(output) == failing_tests(safe)))
+                and (safe == output or failed_tests.parse(output) == failed_tests.parse(safe)))
     if complete and "\ufffd" in safe:  # two names can look the same once their invalid bytes are replaced
         complete = not any("\ufffd" in failure for failure in failing_tests(safe))
     return safe, complete
@@ -922,7 +922,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if can_reuse:
             base_passed = bool(existing_meta.get("baseline_passed"))
             if not base_passed and existing_meta.get("baseline_complete"):
-                baseline = failing_tests(base_log.read_text(encoding="utf-8"))
+                baseline = failed_tests.known(base_log.read_text(encoding="utf-8"))
         else:
             if baseline_sha is not None or resume_worktree is not None:
                 base_result = _sample_baseline_on_base(settings, baseline_base, base_log, tests_override, **test_kwargs)
@@ -942,9 +942,11 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                 return tests_blocked(base_summary, message, policy=getattr(base_result, "policy", False))
             if not base_passed:
                 if base_complete:
-                    baseline = failing_tests(base_log.read_text(encoding="utf-8"))
-                run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block"
-                        + ("" if base_complete else " (the run did not end normally, so it excuses no failure)"))
+                    baseline = failed_tests.known(base_log.read_text(encoding="utf-8"))
+                reason = ("" if baseline else " (the run did not end normally, so it excuses no failure)"
+                          if not base_complete else
+                          " (its output does not name every failure, so it excuses none)")
+                run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block{reason}")
 
     def check_policy() -> ExecOutcome | None:
         if not sandbox_tests or not command:
