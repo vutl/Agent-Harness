@@ -240,15 +240,16 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
         return _start(settings, "do", argv, task=str(arguments["task"]),
                       plan=str(arguments["plan"]) if arguments.get("plan") else None)
     if name == "harness_review":
-        argv = ["review"]
+        argv, cwd = ["review"], None
         if arguments.get("pr"):
             argv += ["--pr", str(arguments["pr"])]
+        elif settings.root is not None:
+            try:
+                cwd = gitops.checkout_of(settings.root, _repo_path(arguments))
+            except gitops.GitError as exc:
+                raise ToolFailure(str(exc)) from exc
         if arguments.get("base"):
             argv += ["--base", str(arguments["base"])]
-        try:
-            cwd = settings.root and gitops.checkout_of(settings.root, _repo_path(arguments))
-        except gitops.GitError as exc:
-            raise ToolFailure(str(exc)) from exc
         return _start(settings, "review", argv, cwd=cwd)
     if name == "harness_research":
         return _start(settings, "research", ["research", str(arguments["question"])])

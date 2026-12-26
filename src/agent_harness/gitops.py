@@ -665,7 +665,8 @@ def checkout_of(root: Path, start: Path) -> Path:
     """The checkout of the repository ``root`` that contains ``start``: one of its linked worktrees, else ``root``.
 
     ``Settings.root`` is always the main checkout. A command about the code in front of the user asks here instead.
-    The answer comes from the main repository's registry, never from a ``.git`` in ``start``."""
+    The answer comes from the main repository's registry, never from a ``.git`` in ``start``. A quarantined worktree is
+    refused before anything in it is read."""
     place, main = _real(start), _real(root)
     trees = [_real(entry["path"]) for entry in _worktree_entries(root)
              if not entry.get("bare") and not entry.get("prunable")]
@@ -673,7 +674,12 @@ def checkout_of(root: Path, start: Path) -> Path:
     owner = harness_checkout(place)
     if found == main and owner is not None and _real(owner) == main:
         raise GitError(f"{start} is in a harness worktree directory, but not in a worktree git registered")
-    return root if found == main else found
+    if found == main:
+        return root
+    if not _under(found, main):
+        _EXTERNAL.add(main)  # git calls there are pinned too, as in ``validate_resume_worktree``
+    check_quarantine(found)
+    return found
 
 
 def prune_worktrees(root: Path) -> None:
@@ -1195,6 +1201,8 @@ def agent_config_fingerprint(cwd: Path) -> dict[str, str]:
                 elif path.is_dir():
                     found[relative + "/"] = "dir"
                     stack.extend(sorted(path.iterdir()))
+                elif not path.is_file():  # reading a FIFO would wait for a writer
+                    found[relative] = "special"
                 else:
                     found[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
             except OSError as error:
@@ -1209,12 +1217,16 @@ def agent_config_changes(cwd: Path, before: dict[str, str]) -> list[str]:
 
 
 def untrusted_agent_config(root: Path, checkout: Path) -> list[str]:
-    """Agent-config paths of a harness worktree that are not the same in the main checkout. A worker may have written
-    them, so no agent may start there. Only the user writes to another checkout: nothing is reported for it."""
-    if harness_checkout(checkout) is None:
+    """Agent-config paths of a linked worktree that are not the same in the main checkout. A worker may have written
+    them (a run can be resumed in any linked worktree), so no agent may start there.
+
+    A symlink is always reported: the same relative target can hold other contents there. A path that only the main
+    checkout has is not: files that are not in git, such as ``.envrc``, are never in a new worktree."""
+    if _real(checkout) == _real(root):
         return []
     trusted = agent_config_fingerprint(root)
-    return sorted(path for path, digest in agent_config_fingerprint(checkout).items() if trusted.get(path) != digest)
+    return sorted(path for path, digest in agent_config_fingerprint(checkout).items()
+                  if trusted.get(path) != digest or digest.startswith(("link:", "special", "unreadable:")))
 
 
 def unsafe_changes(settings: Settings, cwd: Path, base: str, head: str = "HEAD") -> list[str]:

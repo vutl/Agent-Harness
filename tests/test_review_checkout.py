@@ -1,6 +1,7 @@
 """``ah review`` without ``--pr`` reviews the checkout it is started in, not always the main one."""
 
 import json
+import os
 import shutil
 from argparse import Namespace
 
@@ -56,8 +57,12 @@ def test_review_in_the_main_checkout_leaves_worktrees_out(repo, settings, review
 
 
 @pytest.mark.parametrize("path", [".claude/settings.json", ".Codex/config.toml", ".envrc"])
-def test_no_reviewer_starts_beside_agent_config_of_a_worker(repo, settings, reviewer, monkeypatch, capsys, path):
-    worktree, _branch = make_run(settings, "one")
+@pytest.mark.parametrize("external", [False, True])
+def test_no_reviewer_starts_beside_agent_config_of_a_worker(repo, settings, reviewer, monkeypatch, capsys, tmp_path,
+                                                            path, external):
+    worktree = tmp_path / "outside" if external else make_run(settings, "one")[0]
+    if external:  # ``ah do --resume`` can run a worker there too
+        git(repo, "worktree", "add", "-q", "-b", "topic", str(worktree))
     (worktree / path).parent.mkdir(exist_ok=True)
     (worktree / path).write_text("{}")
     monkeypatch.chdir(worktree)
@@ -67,6 +72,32 @@ def test_no_reviewer_starts_beside_agent_config_of_a_worker(repo, settings, revi
     (repo / path).parent.mkdir(exist_ok=True)
     (repo / path).write_text("{}")  # the same file in the user's own checkout: nothing new would run
     assert review("r2") == 0
+
+
+def test_agent_config_that_cannot_be_compared_is_not_trusted(repo, settings):
+    worktree, _branch = make_run(settings, "one")
+    for checkout in (repo, worktree):
+        (checkout / ".claude").mkdir()
+        (checkout / ".claude" / "settings.json").symlink_to("../app.py")
+        os.mkfifo(checkout / ".envrc")
+        (checkout / ".mcp.json").write_text("{}")
+    assert gitops.untrusted_agent_config(repo, worktree) == [".claude/settings.json", ".envrc"]
+    assert gitops.untrusted_agent_config(repo, repo) == []
+
+
+def test_a_quarantined_worktree_is_refused_before_it_is_read(repo, settings, reviewer, monkeypatch, capsys):
+    worktree, _branch = make_run(settings, "one")
+
+    def refuse(path, **_kwargs):
+        if path is not None and path.resolve() == worktree.resolve():
+            raise gitops.SandboxQuarantineError("quarantined")
+        return False
+
+    monkeypatch.setattr(gitops, "check_quarantine", refuse)
+    monkeypatch.setattr(gitops, "agent_config_fingerprint", lambda _path: pytest.fail("read a quarantined worktree"))
+    monkeypatch.chdir(worktree)
+    assert review() == 1
+    assert reviewer == [] and "quarantined" in capsys.readouterr().err
 
 
 def test_review_refuses_a_directory_that_only_looks_like_a_worktree(repo, settings, reviewer, monkeypatch, capsys):
@@ -86,6 +117,12 @@ def test_mcp_review_starts_in_the_worktree_and_other_jobs_in_the_main_checkout(r
     mcp.call_tool("harness_review", {"repo": str(repo)})
     mcp.call_tool("harness_do", {"repo": str(worktree), "task": "x"})
     assert started == [("review", worktree.resolve()), ("review", settings.root), ("do", settings.root)]
+    leftover = worktree.parent / "leftover"
+    leftover.mkdir()
+    with pytest.raises(mcp.ToolFailure, match="not in a worktree git registered"):
+        mcp.call_tool("harness_review", {"repo": str(leftover)})
+    mcp.call_tool("harness_review", {"repo": str(leftover), "pr": "7"})  # a PR needs no checkout
+    assert started[-1] == ("review", settings.root)
 
 
 def test_checkout_of_ignores_places_outside_the_repository(repo, settings, tmp_path):
