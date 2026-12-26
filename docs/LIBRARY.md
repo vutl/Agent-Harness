@@ -6,7 +6,7 @@ building blocks (inbox, timers, outbox, approvals and a worker). It has no depen
 Python standard library (3.11+).
 
 ```bash
-pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.6.0"
+pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.6.1"
 ```
 
 Import from `agent_harness.core` only. The names listed on this page are the stable API (see
@@ -207,10 +207,16 @@ print(result.stop, result.text)
   - a minor release may add names or keyword arguments;
   - removing or renaming a name, or changing what it does, needs a minor release and an entry
     below.
-- Pin a tag (`@v0.6.0`) in applications.
+- Pin a tag (`@v0.6.1`) in applications.
 
 ### Changes
 
+- **0.6.1.** Fixes; the core API is unchanged.
+  - A new test failure could pass as one the base branch already had. Failures are now compared by their full name, and
+    only when the names add up to the test runner's totals. A run whose output does not name every failure (pytest with
+    `-x`, `-qq` or `--no-summary`, for example) excuses none, so it can fail where 0.6.0 passed it.
+  - `ah review` without `--pr`, and `harness_review`, review the worktree they are started in. Before, they reviewed the
+    main checkout.
 - **0.6.0.** `ah do` and the MCP tool `harness_do` run the repository's test command in the macOS sandbox by default
   (macOS 15.4 or later, no network, no approval needed); the core API is unchanged. What to change when you upgrade:
   - `ah do --host-tests` runs the tests on the host as 0.5.0 did, with an approval for the run or your opt-in.

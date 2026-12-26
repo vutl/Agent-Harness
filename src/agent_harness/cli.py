@@ -668,15 +668,22 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
         from .pipeline import VERDICT_SCHEMA, prompt, review_with_retry
 
         try:
+            checkout = gitops.checkout_of(root, Path.cwd())
+            if changed := gitops.untrusted_agent_config(root, checkout):
+                raise gitops.GitError(f"agent configuration in {checkout} differs from the main checkout "
+                                      f"({', '.join(changed[:10])}); not running a reviewer there. "
+                                      "Push the branch and use --pr")
             base = gitops.check_ref(args.base, "--base") if args.base else gitops.configured_base(settings)
-            diff = (gitops.diff_text(root, base, "HEAD", three_dot=True) + "\n"
+            diff = (gitops.diff_text(checkout, base, "HEAD", three_dot=True) + "\n"
                     + gitops.git_process("diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                                         gitops.SUBMODULES_SKIP, "HEAD", cwd=root, errors="replace").stdout)
+                                         gitops.SUBMODULES_SKIP, "HEAD", cwd=checkout, errors="replace").stdout)
         except gitops.GitError as exc:
             print(f"ah review: {exc}", file=sys.stderr)
             return 1
+        run.meta(checkout=str(checkout), base=base)
+        print(f"ah review: {checkout} against {base}", file=sys.stderr)
         call, verdict = review_with_retry(
-            lambda text: run_role(settings, "reviewer", text, cwd=root, schema=VERDICT_SCHEMA, log_dir=run.dir,
+            lambda text: run_role(settings, "reviewer", text, cwd=checkout, schema=VERDICT_SCHEMA, log_dir=run.dir,
                                   wait_for_quota=False),
             prompt("pr_review", settings, title=f"working tree vs {base}", body="", diff=clip_diff(diff)),
             on_invalid=lambda text: run.save("review.invalid.txt", text))

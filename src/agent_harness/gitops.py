@@ -661,6 +661,21 @@ def _worktree_entries(root: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def checkout_of(root: Path, start: Path) -> Path:
+    """The checkout of the repository ``root`` that contains ``start``: one of its linked worktrees, else ``root``.
+
+    ``Settings.root`` is always the main checkout. A command about the code in front of the user asks here instead.
+    The answer comes from the main repository's registry, never from a ``.git`` in ``start``."""
+    place, main = _real(start), _real(root)
+    trees = [_real(entry["path"]) for entry in _worktree_entries(root)
+             if not entry.get("bare") and not entry.get("prunable")]
+    found = max((tree for tree in trees if _under(place, tree)), key=lambda tree: len(tree.parts), default=main)
+    owner = harness_checkout(place)
+    if found == main and owner is not None and _real(owner) == main:
+        raise GitError(f"{start} is in a harness worktree directory, but not in a worktree git registered")
+    return root if found == main else found
+
+
 def prune_worktrees(root: Path) -> None:
     """Git prunes repository-wide. Leave the registry intact if a missing tree is still reserved."""
     with quarantine_operation(root):
@@ -1191,6 +1206,15 @@ def agent_config_changes(cwd: Path, before: dict[str, str]) -> list[str]:
     """Paths under the agent-config paths that appeared, changed or vanished since ``before``."""
     now = agent_config_fingerprint(cwd)
     return sorted(path for path in now.keys() | before.keys() if now.get(path) != before.get(path))
+
+
+def untrusted_agent_config(root: Path, checkout: Path) -> list[str]:
+    """Agent-config paths of a harness worktree that are not the same in the main checkout. A worker may have written
+    them, so no agent may start there. Only the user writes to another checkout: nothing is reported for it."""
+    if harness_checkout(checkout) is None:
+        return []
+    trusted = agent_config_fingerprint(root)
+    return sorted(path for path, digest in agent_config_fingerprint(checkout).items() if trusted.get(path) != digest)
 
 
 def unsafe_changes(settings: Settings, cwd: Path, base: str, head: str = "HEAD") -> list[str]:
