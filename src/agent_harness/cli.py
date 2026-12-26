@@ -674,9 +674,11 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
                                       f"({', '.join(changed[:10])}); not running a reviewer there. "
                                       "Push the branch and use --pr")
             base = gitops.check_ref(args.base, "--base") if args.base else gitops.configured_base(settings)
-            diff = (gitops.diff_text(checkout, base, "HEAD", three_dot=True) + "\n"
-                    + gitops.git_process("diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                                         gitops.SUBMODULES_SKIP, "HEAD", cwd=checkout, errors="replace").stdout)
+            edits = gitops.git_process("diff", "--no-ext-diff", "--no-textconv", "--no-color", gitops.SUBMODULES_SKIP,
+                                       "HEAD", "--", cwd=checkout, errors="replace")
+            if edits.returncode != 0:  # the reviewer would not know that the edits are missing
+                raise gitops.GitError(f"git diff HEAD: {edits.stderr.strip()}")
+            diff = gitops.diff_text(checkout, base, "HEAD", three_dot=True) + "\n" + edits.stdout
         except gitops.GitError as exc:
             print(f"ah review: {exc}", file=sys.stderr)
             return 1

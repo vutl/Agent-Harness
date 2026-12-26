@@ -43,7 +43,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1176,11 +1176,11 @@ def diff_text(cwd: Path, base: str, head: str = "HEAD", *, stat: bool = False, t
 AGENT_CONFIG_PATHS = (".claude", ".codex", ".mcp.json", ".envrc")
 
 
-def agent_config_fingerprint(cwd: Path) -> dict[str, str]:
+def agent_config_fingerprint(cwd: Path, only: Collection[str] | None = None) -> dict[str, str]:
     """``path -> digest`` of every file under the agent-config paths of ``cwd`` (symlinks are not followed: a link is
     recorded by its target). Names match in any case (``.Claude``, ``.ENVRC``, ``.MCP.json``: a case-insensitive file
     system reads them as the real ones). An absent path has no entry, so a path that appears shows up as a
-    difference."""
+    difference. ``only``: read just these keys of another fingerprint (``.claude`` may hold whole worktrees)."""
     found: dict[str, str] = {}
     wanted = {name.casefold() for name in AGENT_CONFIG_PATHS}
     try:
@@ -1195,6 +1195,8 @@ def agent_config_fingerprint(cwd: Path) -> dict[str, str]:
         while stack:
             path = stack.pop()
             relative = path.relative_to(cwd).as_posix()
+            if only is not None and relative not in only and f"{relative}/" not in only:
+                continue
             try:
                 if path.is_symlink():
                     found[relative] = "link:" + os.readlink(path)
@@ -1224,8 +1226,13 @@ def untrusted_agent_config(root: Path, checkout: Path) -> list[str]:
     checkout has is not: files that are not in git, such as ``.envrc``, are never in a new worktree."""
     if _real(checkout) == _real(root):
         return []
-    trusted = agent_config_fingerprint(root)
-    return sorted(path for path, digest in agent_config_fingerprint(checkout).items()
+    try:
+        os.listdir(checkout)
+    except OSError as error:  # an agent could still open a file there by its name
+        raise GitError(f"cannot list {checkout}: {error.strerror}") from error
+    present = agent_config_fingerprint(checkout)
+    trusted = agent_config_fingerprint(root, only=present)
+    return sorted(path for path, digest in present.items()
                   if trusted.get(path) != digest or digest.startswith(("link:", "special", "unreadable:")))
 
 

@@ -3,7 +3,9 @@
 import json
 import os
 import shutil
+import subprocess
 from argparse import Namespace
+from pathlib import Path
 
 import pytest
 
@@ -83,6 +85,51 @@ def test_agent_config_that_cannot_be_compared_is_not_trusted(repo, settings):
         (checkout / ".mcp.json").write_text("{}")
     assert gitops.untrusted_agent_config(repo, worktree) == [".claude/settings.json", ".envrc"]
     assert gitops.untrusted_agent_config(repo, repo) == []
+
+
+def test_the_comparison_does_not_read_what_only_the_main_checkout_has(repo, settings, monkeypatch):
+    worktree, _branch = make_run(settings, "one")
+    for checkout in (repo, worktree):
+        (checkout / ".claude").mkdir()
+        (checkout / ".claude" / "settings.json").write_text("{}")
+    other = repo / ".claude" / "worktrees" / "other"
+    other.mkdir(parents=True)
+    (other / "big.bin").write_text("x")
+    read = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda path: read.append(path.name) or real(path))
+    assert gitops.untrusted_agent_config(repo, worktree) == []
+    assert read == ["settings.json", "settings.json"]
+
+
+def test_a_worktree_that_cannot_be_listed_is_refused(repo, settings, reviewer, monkeypatch, capsys):
+    worktree, _branch = make_run(settings, "one")
+    monkeypatch.chdir(worktree)
+    real = os.listdir
+
+    def listdir(path="."):
+        if str(path) == str(worktree.resolve()):
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+
+    monkeypatch.setattr(gitops.os, "listdir", listdir)
+    assert review() == 1
+    assert reviewer == [] and "cannot list" in capsys.readouterr().err
+
+
+def test_edits_reach_the_reviewer_or_the_review_fails(repo, settings, reviewer, monkeypatch, capsys):
+    (repo / "HEAD").write_text("a file with the name of a revision\n")
+    (repo / "app.py").write_text("print('main edit')\n")
+    assert review("r1") == 0 and "main edit" in reviewer[0][1]
+    real = gitops.git_process
+
+    def broken(*args, **kwargs):
+        done = real(*args, **kwargs)
+        return subprocess.CompletedProcess(done.args, 128, "", "fatal: broken") if args[-2:] == ("HEAD", "--") else done
+
+    monkeypatch.setattr(gitops, "git_process", broken)
+    assert review("r2") == 1
+    assert len(reviewer) == 1 and "fatal: broken" in capsys.readouterr().err
 
 
 def test_a_quarantined_worktree_is_refused_before_it_is_read(repo, settings, reviewer, monkeypatch, capsys):

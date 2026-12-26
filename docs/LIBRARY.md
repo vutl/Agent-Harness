@@ -214,7 +214,8 @@ print(result.stop, result.text)
 - **0.6.1.** Fixes; the core API is unchanged.
   - A new test failure could pass as one the base branch already had. Failures are now compared by their full name, and
     only when the names add up to the test runner's totals. A run whose output does not name every failure (pytest with
-    `-x`, `-qq` or `--no-summary`, for example) excuses none, so it can fail where 0.6.0 passed it.
+    `-x`, `-qq` or `--no-summary`, for example) excuses none, so it can fail where 0.6.0 passed it. The exception is a
+    script that prints its own `FAILED file::test` lines without totals: it is trusted to print all of them.
   - `ah review` without `--pr`, and `harness_review`, review the worktree they are started in. Before, they reviewed the
     main checkout.
 - **0.6.0.** `ah do` and the MCP tool `harness_do` run the repository's test command in the macOS sandbox by default
