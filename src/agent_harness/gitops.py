@@ -43,7 +43,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -661,6 +661,27 @@ def _worktree_entries(root: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def checkout_of(root: Path, start: Path) -> Path:
+    """The checkout of the repository ``root`` that contains ``start``: one of its linked worktrees, else ``root``.
+
+    ``Settings.root`` is always the main checkout. A command about the code in front of the user asks here instead.
+    The answer comes from the main repository's registry, never from a ``.git`` in ``start``. A quarantined worktree is
+    refused before anything in it is read."""
+    place, main = _real(start), _real(root)
+    trees = [_real(entry["path"]) for entry in _worktree_entries(root)
+             if not entry.get("bare") and not entry.get("prunable")]
+    found = max((tree for tree in trees if _under(place, tree)), key=lambda tree: len(tree.parts), default=main)
+    owner = harness_checkout(place)
+    if found == main and owner is not None and _real(owner) == main:
+        raise GitError(f"{start} is in a harness worktree directory, but not in a worktree git registered")
+    if found == main:
+        return root
+    if not _under(found, main):
+        _EXTERNAL.add(main)  # git calls there are pinned too, as in ``validate_resume_worktree``
+    check_quarantine(found)
+    return found
+
+
 def prune_worktrees(root: Path) -> None:
     """Git prunes repository-wide. Leave the registry intact if a missing tree is still reserved."""
     with quarantine_operation(root):
@@ -1155,11 +1176,11 @@ def diff_text(cwd: Path, base: str, head: str = "HEAD", *, stat: bool = False, t
 AGENT_CONFIG_PATHS = (".claude", ".codex", ".mcp.json", ".envrc")
 
 
-def agent_config_fingerprint(cwd: Path) -> dict[str, str]:
+def agent_config_fingerprint(cwd: Path, only: Collection[str] | None = None) -> dict[str, str]:
     """``path -> digest`` of every file under the agent-config paths of ``cwd`` (symlinks are not followed: a link is
     recorded by its target). Names match in any case (``.Claude``, ``.ENVRC``, ``.MCP.json``: a case-insensitive file
     system reads them as the real ones). An absent path has no entry, so a path that appears shows up as a
-    difference."""
+    difference. ``only``: read just these keys of another fingerprint (``.claude`` may hold whole worktrees)."""
     found: dict[str, str] = {}
     wanted = {name.casefold() for name in AGENT_CONFIG_PATHS}
     try:
@@ -1174,12 +1195,16 @@ def agent_config_fingerprint(cwd: Path) -> dict[str, str]:
         while stack:
             path = stack.pop()
             relative = path.relative_to(cwd).as_posix()
+            if only is not None and relative not in only and f"{relative}/" not in only:
+                continue
             try:
                 if path.is_symlink():
                     found[relative] = "link:" + os.readlink(path)
                 elif path.is_dir():
                     found[relative + "/"] = "dir"
                     stack.extend(sorted(path.iterdir()))
+                elif not path.is_file():  # reading a FIFO would wait for a writer
+                    found[relative] = "special"
                 else:
                     found[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
             except OSError as error:
@@ -1191,6 +1216,24 @@ def agent_config_changes(cwd: Path, before: dict[str, str]) -> list[str]:
     """Paths under the agent-config paths that appeared, changed or vanished since ``before``."""
     now = agent_config_fingerprint(cwd)
     return sorted(path for path in now.keys() | before.keys() if now.get(path) != before.get(path))
+
+
+def untrusted_agent_config(root: Path, checkout: Path) -> list[str]:
+    """Agent-config paths of a linked worktree that are not the same in the main checkout. A worker may have written
+    them (a run can be resumed in any linked worktree), so no agent may start there.
+
+    A symlink is always reported: the same relative target can hold other contents there. A path that only the main
+    checkout has is not: files that are not in git, such as ``.envrc``, are never in a new worktree."""
+    if _real(checkout) == _real(root):
+        return []
+    try:
+        os.listdir(checkout)
+    except OSError as error:  # an agent could still open a file there by its name
+        raise GitError(f"cannot list {checkout}: {error.strerror}") from error
+    present = agent_config_fingerprint(checkout)
+    trusted = agent_config_fingerprint(root, only=present)
+    return sorted(path for path, digest in present.items()
+                  if trusted.get(path) != digest or digest.startswith(("link:", "special", "unreadable:")))
 
 
 def unsafe_changes(settings: Settings, cwd: Path, base: str, head: str = "HEAD") -> list[str]:

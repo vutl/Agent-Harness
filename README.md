@@ -78,6 +78,7 @@ ah do --task task.md --research    # plan → … → reviewed branch in a workt
 ah runs
 ah ship <run>                      # push, PR, CI with auto-fix rounds, agent review
 ah review --pr 42 --post           # review any PR and comment on it
+ah review                          # review the checkout or worktree you are in against the base branch
 ```
 
 Inside Claude Code or Codex you can simply ask: *"use the harness to add rate

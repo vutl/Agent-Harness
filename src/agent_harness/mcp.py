@@ -59,8 +59,9 @@ TOOLS: list[dict[str, Any]] = [
          "executor": {"type": "string", "description": "role that writes the code (default executor)"},
          "research": {"type": "boolean", "description": "research the web before planning"}},
          "required": ["task"], "additionalProperties": False}},
-    {"name": "harness_review", "description": "Start a code review of a PR or of the current branch against its "
-                                              "base, in the background. Returns a run id.",
+    {"name": "harness_review", "description": "Start a code review of a PR, or of the branch checked out in repo "
+                                              "(also a linked worktree) against its base, in the background. "
+                                              "Returns a run id.",
      "inputSchema": {"type": "object", "properties": {"repo": _REPO, "pr": {"type": "string"},
                                                       "base": {"type": "string"}}}},
     {"name": "harness_research", "description": "Start a web research brief with sources, in the background. "
@@ -86,12 +87,16 @@ class ToolFailure(Exception):
     pass
 
 
-def _settings(arguments: dict[str, Any]) -> Settings:
+def _repo_path(arguments: dict[str, Any]) -> Path:
     repo = arguments.get("repo") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     path = Path(repo).expanduser()
     if not path.is_dir():
         raise ToolFailure(f"no such directory: {repo}")
-    return load(path)
+    return path
+
+
+def _settings(arguments: dict[str, Any]) -> Settings:
+    return load(_repo_path(arguments))
 
 
 def _cli(settings: Settings, *argv: str) -> str:
@@ -110,7 +115,8 @@ def _cli(settings: Settings, *argv: str) -> str:
 
 
 def _start(settings: Settings, kind: str, argv: list[str], *, task: str | None = None,
-           plan: str | None = None) -> str:
+           plan: str | None = None, cwd: Path | None = None) -> str:
+    """``cwd``: where the job runs, when that is not the main checkout."""
     if settings.root is None:
         raise ToolFailure("not inside a git repository; pass repo")
     limit = int(settings.section("mcp").get("max_jobs", 1))
@@ -154,14 +160,14 @@ def _start(settings: Settings, kind: str, argv: list[str], *, task: str | None =
                 continue
             raise
         try:
-            jobs.start(settings, run_id, kind, command, cwd=settings.root)
+            jobs.start(settings, run_id, kind, command, cwd=cwd or settings.root)
         except jobs.JobCollision:
             for path in created:
                 path.unlink()
             directory.rmdir()
             continue
         break
-    return (f"started {kind} run {run_id} in {settings.root}.\n"
+    return (f"started {kind} run {run_id} in {cwd or settings.root}.\n"
             f"Check it with harness_run(run_id={run_id!r}) every few minutes; it can take a long time.")
 
 
@@ -234,12 +240,17 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
         return _start(settings, "do", argv, task=str(arguments["task"]),
                       plan=str(arguments["plan"]) if arguments.get("plan") else None)
     if name == "harness_review":
-        argv = ["review"]
+        argv, cwd = ["review"], None
         if arguments.get("pr"):
             argv += ["--pr", str(arguments["pr"])]
+        elif settings.root is not None:
+            try:
+                cwd = gitops.checkout_of(settings.root, _repo_path(arguments))
+            except gitops.GitError as exc:
+                raise ToolFailure(str(exc)) from exc
         if arguments.get("base"):
             argv += ["--base", str(arguments["base"])]
-        return _start(settings, "review", argv)
+        return _start(settings, "review", argv, cwd=cwd)
     if name == "harness_research":
         return _start(settings, "research", ["research", str(arguments["question"])])
     raise ToolFailure(f"unknown tool {name!r}")
