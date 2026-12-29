@@ -9,6 +9,7 @@ from typing import Any
 from .. import gitops, integrate, pipeline
 from ..config import PACKAGE_DIR, Settings
 from ..core.graph import attempt_name
+from ..core.sandbox import Cancellation
 from ..core.wrap import wrap_untrusted
 
 PARAMS_SCHEMA = PACKAGE_DIR / "backends" / "coding.params.json"
@@ -39,12 +40,12 @@ class CodingBackend:
 
     def run(self, settings: Settings, node: dict[str, Any], *, run: pipeline.Run, plan: str, max_rounds: int,
             base_ref: str, on_child: Callable[[int], None] | None = None, token_cap: int | None = None,
-            baseline_ref: str | None = None) -> pipeline.ExecOutcome:
+            baseline_ref: str | None = None, cancel: Cancellation | None = None) -> pipeline.ExecOutcome:
         # Called as a module attribute so tests can patch ``pipeline.run_role``.
         return pipeline.execute(
             settings, run=run, task=node["spec"].get("task", ""), plan=plan, executor=node["role"],
             max_rounds=max_rounds, base_ref=base_ref, write_git=False, on_child=on_child, token_cap=token_cap,
-            baseline_ref=baseline_ref, stop_on_blocked=True)
+            baseline_ref=baseline_ref, stop_on_blocked=True, sandbox_tests=True, cancel=cancel)
 
     def integrate(self, ctx: integrate.Context, node: dict[str, Any], attempt: dict[str, Any]) -> integrate.MergeResult:
         return integrate.merge_node(ctx, node, attempt)

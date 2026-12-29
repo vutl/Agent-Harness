@@ -3,16 +3,14 @@
 ``Supervisor.start`` validates the graph, requires ``--approve <graph_hash>``, creates the integration
 worktree/branch ``<branch_prefix><goal>`` and runs the nodes one at a time in dependency order. Each
 node runs ``pipeline.execute`` on an attempt branch based on ``verified_head`` (a fix node on a
-commit that already contains the failing child), then ``integrate.merge_node`` tests the merged tree
-before anything reaches the integration branch. The base branch is never written and nothing here
-calls ``merge_locally``.
+commit that already contains the failing child). The goal baseline, attempt tests, merged tree
+and final verification run in the sandbox. The base branch is never written.
 
-Ownership is a goal lease with a fencing token (``core.graph``); a heartbeat thread renews it. If a
-renewal fails the runner stops before its next write. ``resume`` reclaims an expired lease, repairs
-the integration worktree and continues: a node whose attempt had finished and was being merged is
-merged again (no new model call), only attempts that were still running are discarded and re-run
-(a documented S1a limit; reconciliation is S1b). An unexpected error parks the goal in the resumable
-phase ``halted``.
+The heartbeat renews the fenced lease from claim through baseline, recovery and final verification.
+A failed renewal cancels active tests and stops the runner before its next write. ``resume``
+checks for quarantined worktrees before reclaiming the lease, then repairs the integration worktree.
+It repeats an interrupted merge with the finished attempt and discards attempts still running.
+Quarantine and unexpected errors during the run park the goal in the resumable phase ``halted``.
 """
 
 from __future__ import annotations
@@ -24,7 +22,7 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -97,28 +95,41 @@ class Supervisor:
                                base_sha=base_sha, budget=validated.limits)
         self.last_goal = goal
         fence = self.store.claim(goal, self.owner, self._ttl())
-        prefix = str(settings.section("git").get("branch_prefix", "harness/"))
-        branch = f"{prefix}{goal}"
-        # What this start may remove on failure: only names that were free before ``create_worktree`` ran, so a
-        # foreign branch or directory behind a name collision is never touched, and whatever ``git worktree add``
-        # made before a later step failed (the links) is.
-        wt_path, _ = gitops.worktree_names(settings, goal, branch=branch)
+        with self._lease(fence):
+            self._initialize(fence, validated, base_sha)
+            self._run(fence)
+        return goal
+
+    def _initialize(self, fence: g.Fence, validated: ValidatedGraph, base_sha: str) -> None:
+        settings = self.settings
+        root = gitops._root(settings)
+        wt_path, branch = integrate.integration_names(settings, fence.goal)
+        # Only names free before creation belong to this start, even if creation failed partway.
         owned_path = None if gitops.path_occupied(wt_path) else wt_path
         owned_branch = None if gitops.branch_exists(root, branch) else branch
         try:
-            worktree, _base, branch = gitops.create_worktree(settings, goal, base_sha, branch=branch)
+            worktree, _base, branch = gitops.create_worktree(settings, fence.goal, base_sha, branch=branch)
             ctx = self._context(fence, worktree, branch)
-            baseline = integrate.goal_baseline(settings, worktree, base_sha, ctx.log_dir)
+            self._alive(fence)
             with self.store.transaction(fence) as tx:
                 self._add_nodes(tx, validated, base_sha)
-                tx.set_goal(baseline=baseline)
                 tx.set_phase(g.RUN)
-        except BaseException:
-            # Nothing has run yet: drop what was created instead of leaving a goal that cannot resume.
-            self._abandon(fence, owned_path, owned_branch)
+            self._baseline(ctx, base_sha)
+        except g.FenceLost:
             raise
-        self._run(fence)
-        return goal
+        except BaseException as exc:
+            self._alive(fence)
+            self.store.check(fence)
+            self._abandon(fence, owned_path, owned_branch)
+            if isinstance(exc, gitops.SandboxQuarantineError):
+                raise gitops.SandboxQuarantineError(f"{wt_path}: {exc}") from exc
+            raise
+
+    def _baseline(self, ctx: integrate.Context, base_sha: str) -> None:
+        baseline = integrate.goal_baseline(self.settings, ctx.worktree, base_sha, ctx.log_dir, ctx=ctx)
+        self._alive(ctx.fence)
+        with self.store.transaction(ctx.fence) as tx:
+            tx.set_goal(baseline=baseline)
 
     def _abandon(self, fence: g.Fence, worktree: Path | None, branch: str | None) -> None:
         """Best effort: remove the worktree and branch this start created (when it did) and the goal row."""
@@ -161,13 +172,38 @@ class Supervisor:
         discarded and re-run as attempt N+1. ``announce`` is called once the lease is held.
         """
         row = self.check_resumable(goal)
+        self._check_quarantine(goal)
         self._check_options()
         try:
             fence = self.store.claim(goal, self.owner, self._ttl())
         except g.LeaseHeld as exc:
             raise StartRefused(str(exc)) from exc
-        if announce is not None:
-            announce()
+        with self._lease(fence):
+            if announce is not None:
+                announce()
+            try:
+                self._discard_interrupted(fence)
+            except gitops.SandboxQuarantineError as exc:
+                self._park_quarantine(fence, exc)
+                return goal
+            if row["phase"] == g.HALTED:
+                self._alive(fence)
+                with self.store.transaction(fence) as tx:
+                    tx.set_phase(g.RUN)
+            self._run(fence)
+        return goal
+
+    def _check_quarantine(self, goal: str) -> None:
+        gitops.check_quarantine(integrate.integration_names(self.settings, goal)[0])
+        for attempt in self.store.attempts(goal):
+            name = g.attempt_name(goal, attempt["node"], attempt["n"])
+            worktree, _branch = gitops.worktree_names(self.settings, name)
+            gitops.check_quarantine(worktree)
+            for sample in worktree.parent.glob(f"base-{name}-*"):
+                gitops.check_quarantine(sample / "wt")
+
+    def _discard_interrupted(self, fence: g.Fence) -> None:
+        goal = fence.goal
         backend = get_backend("coding")
         for node in self.store.nodes(goal):
             if node["status"] not in (g.RUNNING, g.VERIFYING, g.MERGING):
@@ -176,20 +212,17 @@ class Supervisor:
             if (node["status"] == g.MERGING and attempt is not None and attempt["status"] == "ready"
                     and attempt["head_sha"]):
                 continue  # the attempt is complete: only the merge has to run again
+            self._alive(fence)
             if attempt is not None:
                 backend.cleanup(self.settings, node, attempt)
             name = g.attempt_name(goal, node["id"], node["attempt"])
+            self._alive(fence)
             with self.store.transaction(fence) as tx:
                 tx.record_effect(f"discard:{name}", "done", node=node["id"], kind="discard")
                 if attempt is not None and attempt["status"] == "running":
                     tx.finish_attempt(node["id"], node["attempt"], status="discarded", head_sha=None,
                                       outcome={}, usage={})
                 tx.set_node(node["id"], g.PENDING)
-        if row["phase"] == g.HALTED:
-            with self.store.transaction(fence) as tx:
-                tx.set_phase(g.RUN)
-        self._run(fence)
-        return goal
 
     def _ttl(self) -> float:
         return float(budget.option(self.settings, "lease_seconds"))
@@ -209,7 +242,8 @@ class Supervisor:
         names = integrate.integration_names(self.settings, fence.goal)
         return integrate.Context(
             settings=self.settings, store=self.store, fence=fence, goal=fence.goal, worktree=worktree or names[0],
-            branch=branch or names[1], log_dir=self.settings.state_dir / "runs" / f"{fence.goal}.supervisor")
+            branch=branch or names[1], run=integrate.GoalRun.new(self.settings, f"{fence.goal}.supervisor"),
+            cancel=self._lost)
 
     def _add_nodes(self, tx: g.Tx, validated: ValidatedGraph, base_sha: str) -> None:
         contract = validated.graph.get("contract", "")
@@ -227,17 +261,33 @@ class Supervisor:
 
     # --- the run ------------------------------------------------------------------------
 
-    def _run(self, fence: g.Fence) -> None:
+    @contextlib.contextmanager
+    def _lease(self, fence: g.Fence) -> Iterator[None]:
         self._lost.clear()
         stop = threading.Event()
         beat = threading.Thread(target=self._heartbeat, args=(fence, stop), daemon=True)
         beat.start()
         try:
+            yield
+        finally:
+            stop.set()
+            beat.join()
+
+    def _run(self, fence: g.Fence) -> None:
+        try:
+            row = self.store.goal(fence.goal)
+            if not row["baseline"]:
+                self._alive(fence)
+                ctx = self._context(fence)
+                integrate.recover(ctx)
+                self._baseline(ctx, row["base_sha"])
             self._drive(fence)
         except g.FenceLost:
             raise  # no longer the owner: write nothing
         except integrate.NeedsHuman as exc:
             self._halt(fence, f"needs_human:{exc}"[:200])
+        except gitops.SandboxQuarantineError as exc:
+            self._park_quarantine(fence, exc)
         except gitops.GitTamperError as exc:
             # The integration worktree (or an attempt's) has a ``.git`` that git did not write: nothing more is
             # merged from it. The goal stops for a person with the reason; it is not ``ready``.
@@ -248,9 +298,6 @@ class Supervisor:
             with contextlib.suppress(g.FenceLost, g.IllegalTransition):
                 self._halt(fence, f"error:{type(exc).__name__}: {exc}"[:200], phase=g.HALTED)
             raise
-        finally:
-            stop.set()
-            beat.join(timeout=5)
 
     def _heartbeat(self, fence: g.Fence, stop: threading.Event) -> None:
         try:
@@ -274,8 +321,12 @@ class Supervisor:
             raise g.LeaseLost(f"goal {fence.goal}: lease lost")
 
     def _halt(self, fence: g.Fence, status: str, phase: str = g.GOAL_NEEDS_HUMAN) -> None:
+        self._alive(fence)
         with self.store.transaction(fence) as tx:
             tx.set_phase(phase, status)
+
+    def _park_quarantine(self, fence: g.Fence, exc: gitops.SandboxQuarantineError) -> None:
+        self._halt(fence, f"blocked:sandbox_quarantine: {exc}", phase=g.HALTED)
 
     def _ready(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> dict[str, Any] | None:
         by_id = {node["id"]: node for node in nodes}
@@ -306,6 +357,7 @@ class Supervisor:
                 return
 
     def _drive(self, fence: g.Fence) -> None:
+        self._alive(fence)
         ctx = self._context(fence)
         while True:
             self._alive(fence)
@@ -397,7 +449,7 @@ class Supervisor:
                     max_rounds=budget.round_cap(limit, usage, node_rounds), base_ref=base_sha,
                     on_child=lambda pid, node_id=node_id: self._record_pid(fence, node_id, pid),
                     token_cap=budget.token_cap(limit, usage),
-                    baseline_ref=goal["verified_head"] if node["kind"] == "fix" else None)
+                    baseline_ref=goal["verified_head"] if node["kind"] == "fix" else None, cancel=ctx.cancel)
             except g.FenceLost:
                 raise  # no longer the owner: write nothing
             except QuotaExhausted as exc:
@@ -408,6 +460,10 @@ class Supervisor:
                 self._end_attempt(fence, node_id, n, exc, run, "budget_stopped", g.BUDGET_STOPPED,
                                   f"role budget: {exc}")
                 return "budget:role"
+            except gitops.SandboxQuarantineError as exc:
+                self._end_attempt(fence, node_id, n, exc, run, "blocked",
+                                  g.PENDING if n < max_attempts else g.FAILED, str(exc))
+                raise
             except gitops.GitTamperError as exc:
                 # The attempt's worktree no longer has the ``.git`` git wrote: blocked, never retried on its own and
                 # never merged. The goal halts for a person (``resume`` runs the node again in a new worktree).
@@ -420,6 +476,7 @@ class Supervisor:
                 self._end_attempt(fence, node_id, n, exc, run, "failed", g.PENDING if n < max_attempts else g.FAILED,
                                   f"attempt {n} raised {type(exc).__name__}: {exc}")
                 raise
+            self._alive(fence)
             with store.transaction(fence) as tx:
                 tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], outcome.executor_calls,
                                                    outcome.reviewer_calls, outcome.tokens_used,
@@ -458,6 +515,7 @@ class Supervisor:
             tx.set_phase(g.INTEGRATE)
         attempt = store.attempt(fence.goal, node["id"], node["attempt"])
         result = get_backend(node["backend"]).integrate(ctx, node, attempt)
+        self._alive(fence)
         if result.status == "halt":
             return result.goal_status
         with store.transaction(fence) as tx:
@@ -477,6 +535,7 @@ class Supervisor:
         measured = quota_tokens(usage) if usage else None
         tokens = recorded["tokens_used"] + (measured or 0)
         unmeasured = recorded["unmeasured_calls"] + int(bool(usage) and measured is None)
+        self._alive(fence)
         with self.store.transaction(fence) as tx:
             tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], recorded["executor_calls"],
                                                recorded["reviewer_calls"], tokens, unmeasured))
@@ -505,6 +564,7 @@ class Supervisor:
             self._end(fence, g.GOAL_FAILED, "no node was merged")
             return
         outcome, _summary = integrate.final_verify(ctx)
+        self._alive(fence)
         reasons = [f"{node['id']}:{node['status']}" for node in unresolved]
         if outcome != "passed":
             reasons.append(f"final_tests:{outcome}")

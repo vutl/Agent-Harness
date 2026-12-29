@@ -20,7 +20,8 @@ Whatever the tests leave behind in the integration worktree, untracked or ignore
 output), is removed with ``git clean -fdx`` after every test run, abort, restore and recovery, so an artifact
 cannot survive into a later merge. Kept: the ``[worktree] link`` entries and ``[supervisor] keep_ignored``
 (default ``.venv``, ``node_modules``); ``clean`` never follows symlinks, so a link target is never touched.
-Residual risk: a kept directory can still be poisoned by the tests until they run sandboxed (S3).
+Sandboxed tests remove local copies of ``.venv`` and ``node_modules`` from managed worktrees before running.
+Other kept directories can retain changes from one test to the next.
 
 Failure aborts the merge, never rewrites history, and creates at most one ``fix`` node per node.
 Recovery resets the worktree to ``verified_head`` and lets the merge run again: it never adopts an
@@ -39,11 +40,17 @@ from typing import Any
 from . import budget, failed_tests, gitops
 from .config import Settings
 from .core import graph as g
-from .pipeline import TestOutcome, judge_outcome, run_tests_outcome
+from .core.sandbox import Cancellation
+from .pipeline import Run, TestOutcome, judge_outcome, run_tests_outcome
 
 
 class NeedsHuman(RuntimeError):
     """The integration state cannot be repaired automatically."""
+
+
+class GoalRun(Run):
+    def meta(self, **values: Any) -> None:
+        pass  # The graph store owns the goal's metadata.
 
 
 @dataclass
@@ -54,11 +61,27 @@ class Context:
     goal: str
     worktree: Path
     branch: str       # the integration branch, e.g. harness/<goal>
-    log_dir: Path
+    run: Run
+    cancel: Cancellation
+
+    @property
+    def log_dir(self) -> Path:
+        return self.run.dir
 
     @property
     def ref(self) -> str:
         return f"refs/heads/{self.branch}"
+
+    def test(self, log: Path, phase: str) -> TestOutcome:
+        result = run_tests_outcome(self.settings, self.worktree, log, sandbox_tests=True, run=self.run,
+                                   phase=phase, cancel=self.cancel)
+        self.check_lease()
+        return result
+
+    def check_lease(self) -> None:
+        if self.cancel.is_set():
+            raise g.LeaseLost(f"goal {self.goal}: lease lost")
+        self.store.check(self.fence)
 
 
 @dataclass
@@ -239,10 +262,13 @@ def merge_node(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> M
     with integrator_lock(ctx.settings, ctx.goal):
         try:
             return _merge_locked(ctx, node, attempt)
+        except gitops.SandboxQuarantineError:
+            raise
         except gitops.GitTamperError as exc:
             # The integration worktree's ``.git`` is not what git wrote. Nothing is restored or committed through
             # it (``_restore`` would run git there): the node is blocked and the goal halts for a person.
             reason = f"integration worktree git directory changed: {exc}"
+            ctx.check_lease()
             with ctx.store.transaction(ctx.fence) as tx:
                 tx.set_node(node["id"], g.ENV_BLOCKED, expect=g.MERGING, result={"reason": reason[:500]},
                             ended=tx.now)
@@ -316,9 +342,8 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     # committed: tests run arbitrary code in this worktree and could stage or move things.
     tree = gitops.write_tree(ctx.worktree)
     head = _git(ctx, "rev-parse", "HEAD")
-    ctx.log_dir.mkdir(parents=True, exist_ok=True)
     log = ctx.log_dir / f"integrate.{node_id}.a{attempt['n']}.log"
-    result: TestOutcome = run_tests_outcome(settings, ctx.worktree, log)
+    result = ctx.test(log, "integrate")
     gitops.block_populated_gitlinks(ctx.worktree)  # the tests ran code: no ``.git`` under a gitlink may be left
     drift = _drift(ctx, tree, head)
     if drift:
@@ -377,16 +402,16 @@ def _halt_blocked(ctx: Context, node: dict[str, Any], summary: str) -> MergeResu
 def final_verify(ctx: Context) -> tuple[str, str]:
     """Full tests on the integration branch, judged against the goal baseline: (outcome, summary)."""
     goal = ctx.store.goal(ctx.goal)
-    ctx.log_dir.mkdir(parents=True, exist_ok=True)
     log = ctx.log_dir / "final.tests.log"
-    result = run_tests_outcome(ctx.settings, ctx.worktree, log)
+    result = ctx.test(log, "final")
     _clean(ctx)
     output = log.read_text(encoding="utf-8") if log.exists() else ""
     outcome, summary, _new = judge_outcome(result.outcome, result.summary, output, _known(goal, result))
     return outcome, summary
 
 
-def goal_baseline(settings: Settings, worktree: Path, base_sha: str, log_dir: Path) -> dict[str, Any]:
+def goal_baseline(settings: Settings, worktree: Path, base_sha: str, log_dir: Path, *,
+                  ctx: Context | None = None) -> dict[str, Any]:
     """Run the suite once on the goal's base: the failing-test set that integration judges against."""
     from .pipeline import tests_command
 
@@ -396,7 +421,8 @@ def goal_baseline(settings: Settings, worktree: Path, base_sha: str, log_dir: Pa
         return {"base_sha": base_sha, "outcome": "skipped", "failing": []}
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / "baseline.tests.log"
-    result = run_tests_outcome(settings, worktree, log)
+    result = (ctx.test(log, "goal_baseline") if ctx else
+              run_tests_outcome(settings, worktree, log, sandbox_tests=True, phase="goal_baseline"))
     clean_artifacts(settings, worktree)
     judged = result.outcome == "failed" and result.complete
     failing = sorted(failed_tests.known(log.read_text(encoding="utf-8"))) if judged else []

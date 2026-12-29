@@ -7,8 +7,27 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_harness import config, gitops
-from agent_harness.core import hostexec
+from agent_harness import config, gitops, testbox
+from agent_harness.core import hostexec, sandbox
+
+# Where tests/own_suite.py reads what became of each test. Absolute now, because tests change the directory.
+RESULTS = os.path.abspath(os.environ["AH_TEST_RESULTS"]) if os.environ.get("AH_TEST_RESULTS") else None
+
+
+def record_result(*line):
+    if RESULTS:
+        with open(RESULTS, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line) + "\n")
+
+
+def pytest_collection_finish(session):
+    for item in session.items:
+        record_result(item.nodeid, "collected", item.get_closest_marker("outside_sandbox") is not None)
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" or report.outcome != "passed":
+        record_result(report.nodeid, report.outcome)
 
 
 def git(cwd, *args):
@@ -59,11 +78,28 @@ def tty(monkeypatch):
 @pytest.fixture
 def foreground(tty):
     """The calling test runs as a foreground ``ah do`` would (``foreground_run`` on this thread, a terminal present),
-    so the opt-in is honoured and a test command runs. A stand-in for the real thing in tests of mechanics that
-    production runs only in a foreground ``ah do`` (or, for orchestrate, once the S3 sandbox exists); what is
-    blocked elsewhere is asserted in ``test_host_gate.py`` and wherever a test checks ``blocked`` itself."""
+    so the opt-in is honoured and a test command runs. Tests of the gate itself live in ``test_host_gate.py``."""
     with hostexec.foreground_run():
         yield
+
+
+@pytest.fixture
+def stand_in_sandbox(monkeypatch):
+    def run(settings, worktree, command, *, execution_id=None, cancel=None, log=None):
+        if cancel is not None and cancel.is_set():
+            return sandbox.ExecResult("cancelled", backend="stand-in")
+        try:
+            result = subprocess.run(command, shell=True, cwd=worktree, capture_output=True,
+                                    env=hostexec.scrubbed_env(), timeout=config.tests_timeout(settings))
+        except subprocess.TimeoutExpired:
+            return sandbox.ExecResult("timeout", backend="stand-in", admitted=True)
+        output = result.stdout + result.stderr
+        return sandbox.ExecResult("completed", result.returncode, output, backend="stand-in", admitted=True,
+                                  bytes_seen=len(output))
+
+    monkeypatch.setattr(testbox, "run", run)
+    monkeypatch.setattr(testbox, "preflight", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sandbox, "unavailable_reason", lambda: "")
 
 
 @pytest.fixture

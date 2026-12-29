@@ -39,9 +39,13 @@ def scratch(settings, tmp_path, monkeypatch):
 @pytest.mark.parametrize("end", ["success", "error", "cancel"])
 def test_sandbox_handlers_restored(settings, scratch, tmp_path, monkeypatch, end):
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    forwarded = []
 
     def outside(signum, frame):
-        pytest.fail(f"signal {signum} escaped the sandbox call")
+        if end != "cancel":
+            pytest.fail(f"signal {signum} escaped the sandbox call")
+        assert len(scratch) == 1 and not scratch[0].exists()
+        forwarded.append(signum)
 
     def backend(request, *, cancel, verify):
         assert all(signal.getsignal(sig) is not outside for sig in previous)
@@ -63,6 +67,8 @@ def test_sandbox_handlers_restored(settings, scratch, tmp_path, monkeypatch, end
         else:
             result = pipeline.run_tests(*args, sandbox_tests=True)
             assert result.outcome == ("blocked" if end == "cancel" else "passed")
+            if end == "cancel":
+                assert forwarded == [signal.SIGTERM]
         assert all(signal.getsignal(sig) is outside for sig in previous)
     finally:
         for sig, handler in previous.items():

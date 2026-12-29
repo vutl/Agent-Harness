@@ -70,7 +70,7 @@ jobs:
 
           raise SystemExit(pytest.main(
               ["-vv", "-rf", "-m", "seatbelt", "tests/test_seatbelt.py", "tests/test_testbox.py",
-               "tests/test_do_seatbelt.py"],
+               "tests/test_do_seatbelt.py", "tests/test_orchestrate_seatbelt.py"],
               plugins=[RequireProbes()],
           ))
           PY
@@ -78,8 +78,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
-            uv run --with pytest python -m pytest -q -m 'not seatbelt'
+            AH_TEST_RESULTS="$RUNNER_TEMP/unit.jsonl" uv run --with pytest python -m pytest -q -m 'not seatbelt'
           else
             uv run --with pytest python -m pytest -q -rs
           fi
+      - name: This suite inside the sandbox
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        continue-on-error: true
+        run: uv run python tests/own_suite.py "$RUNNER_TEMP/unit.jsonl"
       - run: uv run --with ruff ruff check src tests examples
