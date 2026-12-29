@@ -33,12 +33,12 @@ command = ""
 timeout = 1800
 # Run the tests on the base first; failures already there do not block a run.
 baseline = true
-# The test command runs unsandboxed on this machine, so `ah do` asks for approval first
+# Tests use the macOS sandbox by default. A foreground `ah do --host-tests` asks for approval first
 # (`ah approve <id>` from a terminal) unless the user config opts in with
 # [projects."<absolute repo path>".tests] unsandboxed = true, which only a foreground `ah do` honours
 # (orchestrate, serve and MCP jobs ignore it). The opt-in is bound to one command: add `command = "..."` to that
 # user-layer table to pin it (the effective [tests] command must equal it); without one, the command used the
-# first time is recorded in the state directory and a different command asks for approval instead.
+# first time is recorded in the user config directory and a different command asks for approval instead.
 # Seconds to wait for the answer (at most 86400), and how
 # often to look (user/package layers only; a repository cannot set these).
 approval_timeout = 1800

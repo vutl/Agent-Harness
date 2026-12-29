@@ -84,6 +84,11 @@ def foreground(tty):
 
 
 @pytest.fixture
+def no_sandbox(monkeypatch):
+    monkeypatch.setattr(sandbox, "_backend", lambda: None)
+
+
+@pytest.fixture
 def stand_in_sandbox(monkeypatch):
     def run(settings, worktree, command, *, execution_id=None, cancel=None, log=None):
         if cancel is not None and cancel.is_set():

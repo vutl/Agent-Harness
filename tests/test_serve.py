@@ -69,7 +69,7 @@ class NoModel:
 
 
 @pytest.fixture
-def service(settings, remote, monkeypatch):
+def service(settings, remote, monkeypatch, no_sandbox):
     fake = FakeGh(remote)
     monkeypatch.setattr(ship, "gh", fake)
     settings.data["tests"] = {"command": "python -c \"import app; assert app.VALUE == 2\""}
@@ -97,7 +97,7 @@ def test_failed_ci_is_fixed_and_pushed_after_one_approval(service, remote):
     assert remote_sha(remote) == before                   # nothing pushed without approval
     [approval] = service.store.approvals()
     assert approval["action"] == "push" and "PR #7" in approval["title"]
-    # The service never runs host tests (only a foreground `ah do` does): the real outcome is `blocked`.
+    # With no sandbox available the service reports blocked instead of running tests on the host.
     assert "tests: blocked" in approval["detail"]["summary"] and "app.py" in approval["detail"]["summary"]
     assert approval["detail"]["tests_status"] == "blocked" and approval["detail"]["tests_passed"] is False
     assert service.store.decide(approval["id"], True)     # the one approval (ah approve)
@@ -1377,7 +1377,7 @@ class Editor:
 
 
 @pytest.fixture
-def chat_service(settings, remote, monkeypatch):
+def chat_service(settings, remote, monkeypatch, no_sandbox):
     fake = FakeGh(remote)
     created = []
 

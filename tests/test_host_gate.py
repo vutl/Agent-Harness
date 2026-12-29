@@ -20,19 +20,14 @@ from test_serve import chat_service, drain, remote, service  # noqa: F401  (fixt
 from test_ship import shipping  # noqa: F401  (fixture used by name)
 
 from agent_harness import cli, config, engines, gitops, integrate, jobs, mcp, pipeline, serve, ship, web
-from agent_harness.core import hostexec, sandbox
+from agent_harness.core import hostexec
 from agent_harness.core.events import EventStore
 from conftest import git
 
-pytestmark = pytest.mark.host_gate  # no user-layer opt-in is assumed here
+pytestmark = [pytest.mark.host_gate, pytest.mark.usefixtures("no_sandbox")]
 
 APPROVE = json.dumps({"verdict": "approve", "issues": []})
 SRC = Path(__file__).resolve().parents[1] / "src" / "agent_harness"
-
-
-@pytest.fixture(autouse=True)
-def no_sandbox(monkeypatch):
-    monkeypatch.setattr(sandbox, "_backend", lambda: None)
 
 
 @pytest.fixture

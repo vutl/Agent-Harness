@@ -32,9 +32,11 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -165,15 +167,18 @@ class Service:
         return {kind: self._blocked_on_tamper(handler) for kind, handler in table.items()}
 
     def _blocked_on_tamper(self, handler: Callable[[list[Event]], str]) -> Callable[[list[Event]], str]:
-        """A handler that reaches a worktree whose ``.git`` is not what git wrote ends ``blocked``: the person is told,
-        nothing more is committed or pushed from it, and the event is finished (a retry would find the same thing)."""
+        """Finish the event and notify the user when the worktree is unsafe to use."""
         def run(events: list[Event]) -> str:
             try:
                 return handler(events)
             except gitops.GitTamperError as exc:
-                reason = f"a worktree's git directory was changed: {exc}"
-                self.tell("outcome", "Blocked: worktree git directory changed", reason[:1500],
-                          session=events[-1].session)
+                if isinstance(exc, gitops.SandboxQuarantineError):
+                    title = "Blocked: test processes may still run"
+                    reason = f"Inspect the quarantined worktree with ah quarantine. {exc}"
+                else:
+                    title = "Blocked: worktree git directory changed"
+                    reason = f"a worktree's git directory was changed: {exc}"
+                self.tell("outcome", title, reason[:1500], session=events[-1].session)
                 self.log(f"{events[0].kind} blocked: {reason}")
                 return f"blocked: {reason}"[:300]
         return run
@@ -197,24 +202,49 @@ class Service:
                 self.desktop(note["title"], note["body"])
         self.store.mark_delivered([note["id"] for note in pending])
 
+    @contextmanager
+    def _stop_on_sigterm(self) -> Iterator[threading.Event]:
+        stop = threading.Event()
+        if threading.current_thread() is not threading.main_thread():
+            yield stop
+            return
+
+        def request_stop(*_: Any) -> None:
+            stop.set()
+            self.wake.set()
+
+        previous = signal.signal(signal.SIGTERM, request_stop)
+        try:
+            yield stop
+        finally:
+            signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
+
+    def run_once(self, *, github: bool = True) -> tuple[int, int]:
+        with self._stop_on_sigterm() as stop:
+            found = self.poll_github() if github else 0
+            handled = 0
+            while not stop.is_set() and self.tick():
+                handled += 1
+            return found, handled
+
     def run_forever(self, *, poll_seconds: float | None = None, github: bool = True) -> None:
         poll = float(poll_seconds or self.config.get("poll_seconds", 180))
-        stop = {"now": False}
-        signal.signal(signal.SIGTERM, lambda *_: (stop.update(now=True), self.wake.set()))
         next_poll = 0.0
         self.log(f"ah serve: {self.root} (poll GitHub every {poll:.0f}s; idle makes no model calls)")
-        while not stop["now"]:
-            if github and time.time() >= next_poll:
-                self.poll_github()
-                next_poll = time.time() + poll
-            if self.tick():
-                continue
-            wake = self.store.next_wake()
-            deadline = min(next_poll if github else time.time() + 60, wake if wake else time.time() + 60)
-            # Short naps so `ah send`/`ah approve` (written to the inbox by other processes) are picked up quickly;
-            # the web chat in this process wakes the loop at once.
-            self.wake.wait(max(0.5, min(5.0, deadline - time.time())))
-            self.wake.clear()
+        with self._stop_on_sigterm() as stop:
+            while not stop.is_set():
+                if github and time.time() >= next_poll:
+                    self.poll_github()
+                    next_poll = time.time() + poll
+                if stop.is_set():
+                    break
+                if self.tick():
+                    continue
+                wake = self.store.next_wake()
+                deadline = min(next_poll if github else time.time() + 60, wake if wake else time.time() + 60)
+                # Short naps pick up external inbox writes. The web chat wakes the loop at once.
+                self.wake.wait(max(0.5, min(5.0, deadline - time.time())))
+                self.wake.clear()
 
     # --- handlers ----------------------------------------------------------------------
 
@@ -259,9 +289,7 @@ class Service:
                       "\n".join(changed[:20]), session=session)
             return "unsafe"
         gitops.block_populated_gitlinks(worktree)  # a ``.git`` the fixer planted under a gitlink: blocked, not run
-        # The service never holds a host-test grant (only `ah do` does): without the user-layer opt-in the
-        # tests are blocked and this reports `tests: blocked`.
-        result = run_tests(self.settings, worktree, run.dir / "tests.log")
+        result = run_tests(self.settings, worktree, run.dir / "tests.log", sandbox_tests=True, run=run, phase="ci_fix")
         passed, tests = result
         tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
@@ -507,7 +535,7 @@ class Service:
         if problems:
             self.tell("outcome", f"{session}: not offered for shipping", "\n".join(problems), session=session)
             return "unsafe"
-        result = run_tests(self.settings, worktree, run.dir / "tests.log")  # blocked here without the opt-in
+        result = run_tests(self.settings, worktree, run.dir / "tests.log", sandbox_tests=True, run=run, phase="ship")
         passed, tests = result
         tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)

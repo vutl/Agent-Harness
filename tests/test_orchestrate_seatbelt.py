@@ -1,4 +1,4 @@
-"""Real Seatbelt probes for approved goals."""
+"""Real Seatbelt probes for approved goals and service tests."""
 
 import json
 import signal
@@ -13,10 +13,11 @@ import pytest
 from test_do_seatbelt import home as home
 from test_orchestrate_sandbox import GRAPH, audit, forbidden, snapshot
 from test_seatbelt import _alive, eventually, kill_left_over
+from test_serve import FakeGh, remote  # noqa: F401
 from test_supervisor import TWO, Roles, approve_hash, commit_ignore_rules, reload, run_goal, write_node_file
 from test_testbox import _DENIED, put
 
-from agent_harness import cli, pipeline, testbox
+from agent_harness import cli, pipeline, serve, ship, testbox
 from agent_harness.core import graph as g
 from agent_harness.core import hostexec
 from agent_harness.supervisor import Supervisor
@@ -100,6 +101,51 @@ print("child", detach())
         assert "denials and positive control passed" in output
         child, = [int(line.split()[1]) for line in output.splitlines() if line.startswith("child ")]
         assert not _alive(child)
+    assert not testbox.blocking_records()
+
+
+def test_service_ci_fix_seatbelt_policy_and_cleanup(repo, home, remote, monkeypatch):  # noqa: F811
+    credential = put(home / ".aws/credentials", "planted")
+    settings = reload(repo, tests="exec python3 probe.py", baseline=True)
+    gh = FakeGh(remote)
+    monkeypatch.setattr(ship, "gh", gh)
+
+    def fix(tree, task):
+        put(tree / "app.py", "VALUE = 2\n")
+        return "fix"
+
+    svc = serve.Service(settings, gh=gh, fixer=fix, desktop=None)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        address = listener.getsockname()
+        with socket.create_connection(address, timeout=2), listener.accept()[0]:
+            pass
+        git(repo, "checkout", "-q", "feature")
+        commit_probe(repo, _DENIED + DETACH + f"""
+import socket
+Path("inside").write_text("positive")
+assert Path("inside").read_text() == "positive"
+denied(Path({str(credential)!r}).read_bytes, "credential")
+denied(lambda: socket.create_connection({address!r}, timeout=2), "listener")
+print("child", detach())
+""")
+        git(repo, "push", "-q", "origin", "feature")
+        git(repo, "checkout", "-q", "main")
+        assert svc.poll_github() == 1 and svc.tick()
+        listener.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+
+    [approval] = svc.store.approvals()
+    assert approval["action"] == "push" and approval["detail"]["tests_status"] == "passed"
+    assert "tests: passed" in approval["detail"]["summary"]
+    run = settings.state_dir / "runs" / approval["detail"]["run"]
+    [record] = audit(run)
+    assert record["phase"] == "ci_fix" and record["backend"] == "seatbelt"
+    output = (run / "tests.log").read_text()
+    child, = [int(line.split()[1]) for line in output.splitlines() if line.startswith("child ")]
+    assert not _alive(child)
     assert not testbox.blocking_records()
 
 

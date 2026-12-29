@@ -891,10 +891,7 @@ def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
 
             webbrowser.open(url)
     if args.once:
-        found = service.poll_github() if not args.no_github else 0
-        handled = 0
-        while service.tick():
-            handled += 1
+        found, handled = service.run_once(github=not args.no_github)
         print(f"{found} new GitHub event(s); {handled} batch(es) handled")
         return 0
     service.run_forever(poll_seconds=args.poll, github=not args.no_github)
