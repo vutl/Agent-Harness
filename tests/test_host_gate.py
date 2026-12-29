@@ -945,6 +945,7 @@ def test_mcp_do_job_is_blocked_at_once_and_the_slot_frees(gated, monkeypatch, ca
     assert store_of(gated.settings).approvals(None) == []
 
 
+@pytest.mark.outside_sandbox("the start time of another process")
 def test_cancelling_an_mcp_job_expires_its_approval_and_frees_the_slot(gated, monkeypatch):
     settings, job = gated.settings, "do-cancel-wait"
     jobs.start(settings, job, "do", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=gated.repo)

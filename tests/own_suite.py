@@ -15,7 +15,7 @@ from agent_harness import config, gitops, testbox
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = "own-suite.jsonl"
-COMMAND = (f"AH_TEST_RESULTS={RESULTS} python -m pytest -q -rfE -p no:cacheprovider "
+COMMAND = (f"AH_TEST_IN_SANDBOX=1 AH_TEST_RESULTS={RESULTS} python -m pytest -q -rfE -p no:cacheprovider "
            "-m 'not seatbelt and not outside_sandbox'")
 
 

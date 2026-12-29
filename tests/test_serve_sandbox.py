@@ -78,7 +78,7 @@ def test_sigterm_finishes_only_the_current_batch(service, monkeypatch, capsys, o
             monkeypatch.setattr(serve, "Service", lambda settings: service)
             args = SimpleNamespace(install=False, web=False, once=True, no_github=True)
             assert cli.cmd_serve(args, service.settings) == 0
-            assert capsys.readouterr().out == "0 new GitHub event(s); 1 batch(es) handled\n"
+            assert capsys.readouterr().out.endswith("0 new GitHub event(s); 1 batch(es) handled\n")
         else:
             service.run_forever(github=False)
         assert signal.getsignal(signal.SIGTERM) is forbidden

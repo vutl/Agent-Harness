@@ -1,6 +1,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,10 @@ from agent_harness.core import hostexec, sandbox
 
 # Where tests/own_suite.py reads what became of each test. Absolute now, because tests change the directory.
 RESULTS = os.path.abspath(os.environ["AH_TEST_RESULTS"]) if os.environ.get("AH_TEST_RESULTS") else None
+
+if os.environ.get("AH_TEST_IN_SANDBOX"):
+    # Apple's /usr/bin/git only starts Xcode's, which it does not find there with the bare environment it is given.
+    gitops._HOST_GIT = shutil.which("git")
 
 
 def record_result(*line):

@@ -333,6 +333,7 @@ def test_a_run_whose_executor_adds_a_gitlink_ends_blocked_and_commits_nothing(
 # --- the chat tool ------------------------------------------------------------------------------------------
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_the_chat_tools_git_is_given_the_same_settings_through_the_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")  # the caller's own, which must not survive
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "diff.ignoreSubmodules")

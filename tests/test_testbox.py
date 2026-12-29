@@ -608,6 +608,7 @@ def test_credential_locations_become_deny_roots(box, tmp_path, monkeypatch):
             testbox.prepare(box.settings, box.tree, ("true",))
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_toolchain_derivation_from_synthetic_layouts(box, tmp_path, monkeypatch):
     area = tmp_path.resolve() / "tools"
     brew = area / "brew"
@@ -663,6 +664,7 @@ def test_toolchain_derivation_from_synthetic_layouts(box, tmp_path, monkeypatch)
             testbox._toolchain({"toolchain_roots": [str(path)]}, scope, "", None)
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_exact_environment_and_pinned_git_grants(box, tmp_path, monkeypatch):
     pin = gitops.pin_for(box.tree)
     assert pin is not None

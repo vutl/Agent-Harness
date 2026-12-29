@@ -198,6 +198,7 @@ def test_jobs_kill_and_reap_the_worker_if_metadata_publication_fails(settings, m
     assert list(directory.iterdir()) == []
 
 
+@pytest.mark.outside_sandbox("the start time of another process")
 def test_jobs_publication_failure_prevents_real_runner_from_launching(settings, monkeypatch):
     directory = jobs.jobs_dir(settings)
     marker = settings.root / "command-started"
@@ -370,6 +371,7 @@ def test_plugin_launcher_ref_is_never_a_moving_name():
     assert refs[0] != "1eee6fdf5ee4aef218fa4a40a93e3ecd1116f94f"  # v0.4.0, which predates the hotfix
 
 
+@pytest.mark.outside_sandbox("the start time of another process")
 def test_jobs_start_runs_the_runner_with_dash_P(repo, monkeypatch):
     settings = config.load(repo)
     seen = []
@@ -389,6 +391,7 @@ def test_jobs_start_runs_the_runner_with_dash_P(repo, monkeypatch):
         jobs.cancel(settings, "dash-p")
 
 
+@pytest.mark.outside_sandbox("the start time of another process")
 def test_jobs_run_record_exit_codes_and_cancel(repo):
     settings = config.load(repo)
     jobs.start(settings, "j1", "test", [sys.executable, "-c", "print('hello'); raise SystemExit(3)"], cwd=repo)
