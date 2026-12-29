@@ -198,7 +198,6 @@ def test_jobs_kill_and_reap_the_worker_if_metadata_publication_fails(settings, m
     assert list(directory.iterdir()) == []
 
 
-@pytest.mark.outside_sandbox("the start time of another process")
 def test_jobs_publication_failure_prevents_real_runner_from_launching(settings, monkeypatch):
     directory = jobs.jobs_dir(settings)
     marker = settings.root / "command-started"

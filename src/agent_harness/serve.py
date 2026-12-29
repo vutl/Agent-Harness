@@ -203,27 +203,24 @@ class Service:
         self.store.mark_delivered([note["id"] for note in pending])
 
     @contextmanager
-    def _stop_on_sigterm(self) -> Iterator[threading.Event]:
-        stop = threading.Event()
+    def _stop_on_sigterm(self) -> Iterator[Callable[[], bool]]:
+        """Yield a check whether SIGTERM came. The handler sets no event: the code it interrupts may hold its lock."""
+        received: list[int] = []
         if threading.current_thread() is not threading.main_thread():
-            yield stop
+            yield lambda: False
             return
 
-        def request_stop(*_: Any) -> None:
-            stop.set()
-            self.wake.set()
-
-        previous = signal.signal(signal.SIGTERM, request_stop)
+        previous = signal.signal(signal.SIGTERM, lambda signum, _frame: received.append(signum))
         try:
-            yield stop
+            yield lambda: bool(received)
         finally:
             signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
 
     def run_once(self, *, github: bool = True) -> tuple[int, int]:
-        with self._stop_on_sigterm() as stop:
+        with self._stop_on_sigterm() as stopped:
             found = self.poll_github() if github else 0
             handled = 0
-            while not stop.is_set() and self.tick():
+            while not stopped() and self.tick():
                 handled += 1
             return found, handled
 
@@ -231,18 +228,18 @@ class Service:
         poll = float(poll_seconds or self.config.get("poll_seconds", 180))
         next_poll = 0.0
         self.log(f"ah serve: {self.root} (poll GitHub every {poll:.0f}s; idle makes no model calls)")
-        with self._stop_on_sigterm() as stop:
-            while not stop.is_set():
+        with self._stop_on_sigterm() as stopped:
+            while not stopped():
                 if github and time.time() >= next_poll:
                     self.poll_github()
                     next_poll = time.time() + poll
-                if stop.is_set():
+                if stopped():
                     break
                 if self.tick():
                     continue
                 wake = self.store.next_wake()
                 deadline = min(next_poll if github else time.time() + 60, wake if wake else time.time() + 60)
-                # Short naps pick up external inbox writes. The web chat wakes the loop at once.
+                # Short naps pick up external inbox writes and SIGTERM. The web chat wakes the loop at once.
                 self.wake.wait(max(0.5, min(5.0, deadline - time.time())))
                 self.wake.clear()
 
@@ -289,11 +286,7 @@ class Service:
                       "\n".join(changed[:20]), session=session)
             return "unsafe"
         gitops.block_populated_gitlinks(worktree)  # a ``.git`` the fixer planted under a gitlink: blocked, not run
-        result = run_tests(self.settings, worktree, run.dir / "tests.log", sandbox_tests=True, run=run, phase="ci_fix")
-        passed, tests = result
-        tests_status = tests_state_of(self.settings, result)
-        test_report = format_tests(tests_status, tests)
-        run.meta(tests_status=tests_status, tests_summary=tests)
+        # Committed before the tests, which may change the worktree: what they tested is what is offered.
         stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
         if self._git("rev-parse", "HEAD", cwd=worktree) == sha:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
@@ -301,13 +294,19 @@ class Service:
                       f"{checks}\n\n{summary.strip()[:1500]}", session=session)
             return "no change"
         problems = gitops.unsafe_changes(self.settings, worktree, base)
-        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{base}..HEAD", cwd=worktree)
         if problems:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
             self.tell("outcome", f"PR #{pr}: the fix touched protected paths; not offered", "\n".join(problems),
                       session=session)
             return "unsafe"
         commit = self._git("rev-parse", "HEAD", cwd=worktree)
+        result = run_tests(self.settings, worktree, run.dir / "tests.log", sandbox_tests=True, run=run, phase="ci_fix")
+        passed, tests = result
+        tests_status = tests_state_of(self.settings, result)
+        test_report = format_tests(tests_status, tests)
+        run.meta(tests_status=tests_status, tests_summary=tests)
+        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{base}..HEAD", cwd=worktree)
+        stat = run.redactor.text(stat)  # a worker chose the file names
         detail = {"pr": pr, "head": head, "sha": sha, "commit": commit, "worktree": str(worktree), "branch": branch,
                   "run": run.id, "tests_passed": passed, "tests_status": tests_status,
                   "summary": f"{stat}\n\n{test_report}\n\n{summary.strip()[:1200]}"}
@@ -541,6 +540,7 @@ class Service:
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
         stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{state['base']}..HEAD", cwd=worktree)
+        stat = run.redactor.text(stat)  # a worker chose the file names
         replies = [m.content for m in messages if m.role == "assistant" and m.content.strip()]
         body = ((replies[-1].strip()[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
                 + (f"\n\nNot staged: {', '.join(refused)}" if refused else ""))

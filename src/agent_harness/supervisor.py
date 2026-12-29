@@ -182,6 +182,7 @@ class Supervisor:
             if announce is not None:
                 announce()
             try:
+                self._check_quarantine(goal)  # again: the last owner could start a test until the claim
                 self._discard_interrupted(fence)
             except gitops.SandboxQuarantineError as exc:
                 self._park_quarantine(fence, exc)
@@ -216,12 +217,16 @@ class Supervisor:
             if attempt is not None:
                 backend.cleanup(self.settings, node, attempt)
             name = g.attempt_name(goal, node["id"], node["attempt"])
+            spent = _recorded_calls(pipeline.Run.new(self.settings, name))
             self._alive(fence)
             with self.store.transaction(fence) as tx:
                 tx.record_effect(f"discard:{name}", "done", node=node["id"], kind="discard")
-                if attempt is not None and attempt["status"] == "running":
+                if attempt is not None and attempt["status"] == "running":  # its calls are not in the goal's usage yet
+                    tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], spent["executor_calls"],
+                                                       spent["reviewer_calls"], spent["tokens_used"],
+                                                       spent["unmeasured_calls"]))
                     tx.finish_attempt(node["id"], node["attempt"], status="discarded", head_sha=None,
-                                      outcome={}, usage={})
+                                      outcome={}, usage=spent)
                 tx.set_node(node["id"], g.PENDING)
 
     def _ttl(self) -> float:
@@ -266,12 +271,13 @@ class Supervisor:
         self._lost.clear()
         stop = threading.Event()
         beat = threading.Thread(target=self._heartbeat, args=(fence, stop), daemon=True)
-        beat.start()
         try:
+            beat.start()
             yield
         finally:
             stop.set()
-            beat.join()
+            if beat.ident is not None:  # a signal can end the start
+                beat.join()
 
     def _run(self, fence: g.Fence) -> None:
         try:

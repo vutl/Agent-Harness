@@ -37,7 +37,8 @@ def main() -> int:
     inside, errors, _marked = read(worktree / RESULTS) if (worktree / RESULTS).is_file() else ({}, {}, set())
     problems = [f"{name}: {outcome} outside, {inside.get(name, 'not run')} inside: {errors.get(name, '')}"
                 for name, outcome in expected.items()
-                if inside.get(name) != outcome and not (name in marked and outcome == "passed")]
+                if outcome == "collected"  # never ran
+                or inside.get(name) != outcome and not (name in marked and outcome == "passed")]
     print(f"{len(expected)} tests, {len(inside)} of them in the sandbox, {len(marked)} marked, "
           f"{len(problems)} different", *problems, sep="\n")
     return 0 if inside and not problems and result.status == "completed" and result.exit_code == 0 else 1

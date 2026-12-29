@@ -38,7 +38,7 @@ jobs:
           echo "UV_PYTHON_INSTALL_DIR=$(uv python dir)" >> "$GITHUB_ENV"
           bundle="$(mktemp -d "$RUNNER_TEMP/ah-test-bundle.XXXXXX")"
           uv venv --python "$base_python" "$bundle"
-          uv pip install --python "$bundle/bin/python" pytest
+          uv pip install --python "$bundle/bin/python" pytest .
           mkdir -p "$bundle/node_modules/testbox-dep"
           echo 'module.exports = "bundle";' > "$bundle/node_modules/testbox-dep/index.js"
           echo "AH_TESTBOX_BUNDLE=$bundle" >> "$GITHUB_ENV"
@@ -84,6 +84,5 @@ jobs:
           fi
       - name: This suite inside the sandbox
         if: ${{ !cancelled() && runner.os == 'macOS' }}
-        continue-on-error: true
         run: uv run python tests/own_suite.py "$RUNNER_TEMP/unit.jsonl"
       - run: uv run --with ruff ruff check src tests examples

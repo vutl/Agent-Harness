@@ -165,6 +165,68 @@ def test_lease_lost_during_tests_is_resumable(goal_case, monkeypatch, phase):
         assert len(case.roles.calls) == calls
 
 
+def test_lease_lost_during_a_model_call_commits_nothing(goal_case, monkeypatch):
+    case = goal_case
+    call = pipeline.run_role
+
+    def lose_lease(*args, **kwargs):
+        result = call(*args, **kwargs)
+        monkeypatch.setattr(pipeline, "run_role", call)
+        goal = case.runner.last_goal
+        row = case.store.goal(goal)
+        case.now[0] = row["lease_until"] + 1
+        assert not case.runner._beat(g.Fence(goal, case.runner.owner, row["lease_token"]))
+        return result
+
+    monkeypatch.setattr(pipeline, "run_role", lose_lease)
+    with pytest.raises(g.LeaseLost):
+        case.start()
+    goal = case.runner.last_goal
+    [attempt] = case.store.attempts(goal)
+    assert attempt["status"] == "running"
+    assert git(case.settings.root, "rev-parse", attempt["branch"]) == attempt["base_sha"]
+    assert case.next_runner().resume(goal) == goal
+    row = case.store.goal(goal)
+    assert row["phase"] == g.READY and row["usage"]["executor_calls"] == 2  # the discarded call counts
+
+
+def test_quarantine_found_after_the_claim_parks_the_goal(goal_case, monkeypatch):
+    case = goal_case
+    blocked = []
+
+    def interrupt(settings, tree, command, **kwargs):
+        if phase_of(case, tree) == "round":
+            raise KeyboardInterrupt
+        return completed()
+
+    monkeypatch.setattr(testbox, "run", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        case.start()
+    goal = case.runner.last_goal
+    case.now[0] = case.store.goal(goal)["lease_until"] + 1
+    runner = case.next_runner()
+    claim, check = runner.store.claim, gitops.check_quarantine
+
+    def claim_after_a_late_test(*args):
+        fence = claim(*args)
+        blocked.append(None)
+        return fence
+
+    def check_quarantine(tree):
+        if blocked:
+            raise gitops.SandboxQuarantineError("late test")
+        return check(tree)
+
+    monkeypatch.setattr(runner.store, "claim", claim_after_a_late_test)
+    monkeypatch.setattr(gitops, "check_quarantine", check_quarantine)
+    monkeypatch.setattr(testbox, "run", forbidden)
+    before = case.store.nodes(goal), case.store.attempts(goal)
+    assert runner.resume(goal) == goal
+    row = case.store.goal(goal)
+    assert row["phase"] == g.HALTED and "late test" in row["status"]
+    assert (case.store.nodes(goal), case.store.attempts(goal)) == before
+
+
 @pytest.mark.parametrize("phase", TEST_PHASES)
 def test_goal_cli_forwards_sigterm_after_test_cleanup(goal_case, monkeypatch, tmp_path, phase):
     case = goal_case

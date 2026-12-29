@@ -162,13 +162,11 @@ def test_state(settings: Settings, passed: bool, override: str | None = None) ->
 
 
 def tests_state_of(settings: Settings, result: Any, override: str | None = None) -> str:
-    """``blocked | passed | failed | not configured`` for a ``run_tests`` result. A result blocked by the
-    host-test policy is ``blocked``, never ``passed`` or ``failed``."""
+    """``blocked | passed | failed | not configured`` for a ``run_tests`` result. Tests that a policy blocked or
+    whose command could not run are ``blocked``, never ``passed`` or ``failed``."""
     if not tests_command(settings, override):
         return "not configured"
-    if getattr(result, "policy", False):
-        return "blocked"
-    return "passed" if result[0] else "failed"
+    return outcome_of(result)
 
 
 def format_tests(status: str = "unknown", summary: str = "") -> str:
@@ -1036,6 +1034,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         call_usages.append(result.usage)
         executor_calls += 1
         record_calls()
+        _check_test_cancel(cancel)  # a lease lost during the call: commit nothing
         run.save(f"execute.r{round_number}.md", result.text)
         if result.capped:
             run.log("executor call stopped at the token cap")

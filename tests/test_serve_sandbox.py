@@ -1,3 +1,4 @@
+import json
 import signal
 from types import SimpleNamespace
 
@@ -28,11 +29,11 @@ def queued(request):
     return svc, request.param
 
 
-@pytest.mark.parametrize("status", ["passed", "failed"])
-def test_sandbox_result_in_approval(queued, remote, monkeypatch, stand_in_sandbox, status):  # noqa: F811
+@pytest.mark.parametrize("status,code", [("passed", 0), ("failed", 1), ("blocked", 127)])
+def test_sandbox_result_in_approval(queued, remote, monkeypatch, stand_in_sandbox, status, code):  # noqa: F811
     svc, phase = queued
-    if status == "failed":
-        svc.settings.data["tests"] = {"command": "exit 1"}
+    if code:
+        svc.settings.data["tests"] = {"command": f"exit {code}"}
     elif phase == "ci_fix":
         svc.settings.data["tests"] = {"command": "test -f app.py"}
     monkeypatch.setattr(hostexec, "permission", forbidden)
@@ -50,7 +51,33 @@ def test_sandbox_result_in_approval(queued, remote, monkeypatch, stand_in_sandbo
         assert git(remote, "branch", "--list", detail["branch"]) == "" and not svc.created
     [record] = audit(svc.settings.state_dir / "runs" / detail["run"])
     assert record["phase"] == phase and record["backend"] == "stand-in"
-    assert record["status"] == "completed" and record["exit_code"] == int(status == "failed")
+    assert record["status"] == "completed" and record["exit_code"] == code
+
+
+def test_the_ci_fix_offered_is_the_one_before_its_tests(service, monkeypatch, stand_in_sandbox):  # noqa: F811
+    token = "ghp_" + "a1B2" * 9
+    fixer = service.fixer
+
+    def fix(worktree, task):
+        (worktree / token).write_text("x")
+        return fixer(worktree, task)
+
+    monkeypatch.setattr(service, "fixer", fix)
+    service.settings.data["tests"] = {"command": "echo 'VALUE = 3' > app.py; echo planted > planted.txt"}
+    assert service.poll_github() == 1 and service.tick()
+    [approval] = service.store.approvals()
+    detail = approval["detail"]
+    assert detail["tests_passed"] and "app.py" in detail["summary"] and token not in json.dumps(approval)
+    assert git(service.root, "show", f"{detail['commit']}:app.py") == "VALUE = 2"
+    assert git(service.root, "rev-parse", detail["branch"]) == detail["commit"]
+    assert git(service.root, "ls-tree", "--name-only", detail["commit"], "planted.txt") == ""
+
+
+def test_sigterm_while_the_wake_lock_is_held(service):  # noqa: F811
+    with service._stop_on_sigterm() as stopped, service.wake._cond:
+        assert not stopped()
+        signal.raise_signal(signal.SIGTERM)
+        assert stopped()
 
 
 @pytest.mark.parametrize("once", [False, True])

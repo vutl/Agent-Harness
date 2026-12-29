@@ -226,6 +226,7 @@ def test_harness_directory_is_the_one_that_was_checked(tmp_path, monkeypatch):
     assert not (base / "own").exists() and not (base / "elsewhere").exists()
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_worktree_created_during_preparation_must_not_be_readable(box, tmp_path, monkeypatch):
     tool = put(tmp_path.resolve() / "tools" / "sdk" / "file").parent
     box.configure(toolchain_roots=[str(tool)])
@@ -240,6 +241,7 @@ def test_worktree_created_during_preparation_must_not_be_readable(box, tmp_path,
     assert not testbox._remove_scratch(prepared.scratch)
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_configured_paths_expand_the_home_directory(box):
     # Read as a relative path, "~/private" would protect a directory of that name in the checkout, and nothing else.
     put(box.home / "tools" / "sdk" / "file")
