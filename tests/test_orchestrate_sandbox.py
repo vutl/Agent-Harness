@@ -165,12 +165,16 @@ def test_lease_lost_during_tests_is_resumable(goal_case, monkeypatch, phase):
         assert len(case.roles.calls) == calls
 
 
-def test_lease_lost_during_a_model_call_commits_nothing(goal_case, monkeypatch):
+@pytest.mark.parametrize("role", ["executor", "reviewer"])
+def test_lease_lost_during_a_model_call_ends_the_attempt(goal_case, monkeypatch, role):
     case = goal_case
     call = pipeline.run_role
 
     def lose_lease(*args, **kwargs):
         result = call(*args, **kwargs)
+        if (args[1] == "reviewer") != (role == "reviewer"):
+            return result
+        result.text = "not a verdict"
         monkeypatch.setattr(pipeline, "run_role", call)
         goal = case.runner.last_goal
         row = case.store.goal(goal)
@@ -184,10 +188,13 @@ def test_lease_lost_during_a_model_call_commits_nothing(goal_case, monkeypatch):
     goal = case.runner.last_goal
     [attempt] = case.store.attempts(goal)
     assert attempt["status"] == "running"
-    assert git(case.settings.root, "rev-parse", attempt["branch"]) == attempt["base_sha"]
+    assert len(case.roles.calls) == (1 if role == "executor" else 2)
+    if role == "executor":  # nothing was committed
+        assert git(case.settings.root, "rev-parse", attempt["branch"]) == attempt["base_sha"]
     assert case.next_runner().resume(goal) == goal
     row = case.store.goal(goal)
-    assert row["phase"] == g.READY and row["usage"]["executor_calls"] == 2  # the discarded call counts
+    assert row["phase"] == g.READY and row["usage"]["executor_calls"] == 2  # the discarded calls count
+    assert row["usage"]["reviewer_calls"] == (1 if role == "executor" else 2)
 
 
 def test_quarantine_found_after_the_claim_parks_the_goal(goal_case, monkeypatch):

@@ -1096,6 +1096,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             call_usages.append(call.usage)
             reviewer_calls += 1
             record_calls()
+            _check_test_cancel(cancel)  # no second call after an invalid answer either
 
         try:
             review_call, review = review_with_retry(

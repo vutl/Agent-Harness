@@ -630,7 +630,8 @@ and MCP jobs use `testbox.run` through `pipeline._run_test_command` for configur
 node tests, integration and final verification report `blocked` without a working sandbox. The preflight
 still runs with `[tests] baseline = false` and ends a coding node `env_blocked` before any model call.
 A quarantine halts the goal. Inspect and release the record with `ah quarantine`, then run
-`ah goal resume <id>`. The service sandboxes CI fix and ship tests and denies interpreters, script runners
+`ah goal resume <id>`. Resume counts the model calls of an attempt it discards, but not one that its last owner
+is still waiting for. The service sandboxes CI fix and ship tests and denies interpreters, script runners
 and test runners in chat sessions. The user-layer key is the
 absolute path of the main checkout (`ah doctor` prints it). The tty / typed-id confirmation of `ah do`'s
 approval is same-user trust, not proof that a human approved (a process running as you can always reach the

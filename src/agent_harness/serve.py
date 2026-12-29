@@ -276,7 +276,8 @@ class Service:
         task = ship.fix_ci_prompt(self.settings, worktree, branch=head, checks=checks, log=log,
                                   bases=[f"{remote}/{base_name}", base_name])
         config_before = gitops.agent_config_fingerprint(worktree)  # .claude/, .codex/, .mcp.json, .envrc (any case)
-        summary = self.fixer(worktree, task)
+        safe = run.redactor.text  # for all text of a worker that the user, a commit or a pull request will show
+        summary = safe(self.fixer(worktree, task))
         run.save("fix.md", summary)
         # Before the tests, a commit or a push: config the fixer left would run on the host the next time anything
         # starts in this worktree, so the fix is not offered at all.
@@ -287,7 +288,7 @@ class Service:
             return "unsafe"
         gitops.block_populated_gitlinks(worktree)  # a ``.git`` the fixer planted under a gitlink: blocked, not run
         # Committed before the tests, which may change the worktree: what they tested is what is offered.
-        stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
+        refused = stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
         if self._git("rev-parse", "HEAD", cwd=worktree) == sha:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
             self.tell("outcome", f"PR #{pr}: no fix found for the failing checks",
@@ -305,11 +306,11 @@ class Service:
         tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
-        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{base}..HEAD", cwd=worktree)
-        stat = run.redactor.text(stat)  # a worker chose the file names
+        stat = safe(self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{base}..HEAD", cwd=worktree))
+        report = stat + f"\n\n{test_report}" + (safe(f"\n\nNot staged: {', '.join(refused)}") if refused else "")
         detail = {"pr": pr, "head": head, "sha": sha, "commit": commit, "worktree": str(worktree), "branch": branch,
                   "run": run.id, "tests_passed": passed, "tests_status": tests_status,
-                  "summary": f"{stat}\n\n{test_report}\n\n{summary.strip()[:1200]}"}
+                  "summary": f"{report}\n\n{summary.strip()[:1200]}"}
         approval = self.store.request_approval(session, "push", f"Push the CI fix to PR #{pr} ({head})", detail)
         run.meta(pr=pr, approval=approval, worktree=str(worktree), branch=branch, base=base)
         return f"asked approval {approval}"
@@ -539,11 +540,11 @@ class Service:
         tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
-        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{state['base']}..HEAD", cwd=worktree)
-        stat = run.redactor.text(stat)  # a worker chose the file names
+        safe = run.redactor.text
+        stat = safe(self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{state['base']}..HEAD", cwd=worktree))
         replies = [m.content for m in messages if m.role == "assistant" and m.content.strip()]
-        body = ((replies[-1].strip()[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
-                + (f"\n\nNot staged: {', '.join(refused)}" if refused else ""))
+        body = ((safe(replies[-1].strip())[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
+                + (safe(f"\n\nNot staged: {', '.join(refused)}") if refused else ""))
         detail = {"worktree": str(worktree), "branch": state["branch"], "base": state["base"], "title": title,
                   "commit": self._git("rev-parse", "HEAD", cwd=worktree), "run": run.id, "tests_passed": passed,
                   "tests_status": tests_status, "body": body, "summary": f"{stat}\n\n{test_report}"}

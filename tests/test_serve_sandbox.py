@@ -1,5 +1,6 @@
 import json
 import signal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -71,6 +72,28 @@ def test_the_ci_fix_offered_is_the_one_before_its_tests(service, monkeypatch, st
     assert git(service.root, "show", f"{detail['commit']}:app.py") == "VALUE = 2"
     assert git(service.root, "rev-parse", detail["branch"]) == detail["commit"]
     assert git(service.root, "ls-tree", "--name-only", detail["commit"], "planted.txt") == ""
+
+
+def test_refused_files_are_named_without_secrets(queued, monkeypatch, stand_in_sandbox):
+    svc, phase = queued
+    token = "ghp_" + "a1B2" * 9
+    svc.settings.data["safety"]["protect_extra"] = [f"{token}.txt"]
+    if phase == "ci_fix":
+        fixer = svc.fixer
+
+        def fix(worktree, task):
+            (worktree / f"{token}.txt").write_text("x")
+            return f"{fixer(worktree, task)} {token}"
+
+        monkeypatch.setattr(svc, "fixer", fix)
+    else:
+        (Path(svc.sessions.load("shipping")[1]["worktree"]) / f"{token}.txt").write_text("x")
+    assert svc.tick()
+    [approval] = svc.store.approvals()
+    detail = approval["detail"]
+    assert "Not staged: " in detail["body" if phase == "ship" else "summary"]
+    assert token not in json.dumps(approval)
+    assert token not in git(svc.root, "show", "--stat", detail["commit"])
 
 
 def test_sigterm_while_the_wake_lock_is_held(service):  # noqa: F811
