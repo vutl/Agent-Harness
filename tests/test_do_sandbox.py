@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import pytest
 from test_pipeline import fake_roles
 from test_ship import shipping  # noqa: F401
-from test_testbox import put, use_account_home
+from test_testbox import put
 
 from agent_harness import cli, engines, gitops, mcp, pipeline, serve, ship, testbox
 from agent_harness.core import hostexec, quarantine, sandbox, seatbelt, tools
 from agent_harness.core.events import EventStore
-from conftest import commit, git, make_run
+from conftest import commit, git, make_run, use_account_home
 
 
 @pytest.fixture(autouse=True)

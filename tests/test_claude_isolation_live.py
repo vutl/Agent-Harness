@@ -67,6 +67,11 @@ ROLES = {
 }
 
 
+@pytest.fixture
+def account_home():
+    """The real home stays: the login of the ``claude`` binary is there."""
+
+
 @pytest.fixture(params=[(role, lean) for role in ROLES for lean in (True, False)],
                 ids=lambda p: f"{p[0]}-{'lean' if p[1] else 'full'}")
 def command(request, tmp_path, monkeypatch):

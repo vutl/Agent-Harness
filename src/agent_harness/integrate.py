@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +41,6 @@ from typing import Any
 from . import budget, failed_tests, gitops
 from .config import Settings
 from .core import graph as g
-from .core.sandbox import Cancellation
 from .pipeline import Run, TestOutcome, judge_outcome, run_tests_outcome
 
 
@@ -62,7 +62,7 @@ class Context:
     worktree: Path
     branch: str       # the integration branch, e.g. harness/<goal>
     run: Run
-    cancel: Cancellation
+    cancel: threading.Event  # set when the lease is lost
 
     @property
     def log_dir(self) -> Path:

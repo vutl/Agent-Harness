@@ -19,7 +19,7 @@ import pytest
 
 from agent_harness import config, gitops, testbox, web
 from agent_harness.core import hostexec, sandbox
-from conftest import git, make_run
+from conftest import git, make_run, use_account_home
 
 _ENV = set("""
 PATH HOME TMPDIR LANG TERM USER LOGNAME
@@ -48,12 +48,6 @@ class Box:
 
     def run(self, *argv):
         return testbox.run(self.settings, self.tree, argv)
-
-
-def use_account_home(monkeypatch, home):  # tests never use the real one: execution records are kept there
-    monkeypatch.setenv("HOME", str(home))
-    account = SimpleNamespace(pw_dir=str(home))
-    monkeypatch.setattr(testbox, "pwd", SimpleNamespace(getpwuid=lambda uid: account))
 
 
 @pytest.fixture(autouse=True)

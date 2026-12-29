@@ -13,12 +13,12 @@ from types import SimpleNamespace
 import pytest
 from test_pipeline import fake_roles
 from test_seatbelt import _alive, eventually, kill_left_over
-from test_testbox import _DENIED, put, use_account_home
+from test_testbox import _DENIED, put
 
 from agent_harness import cli, jobs, pipeline, testbox
 from agent_harness.core import hostexec, quarantine, sandbox
 from agent_harness.core.events import EventStore
-from conftest import git
+from conftest import git, use_account_home
 
 pytestmark = [pytest.mark.seatbelt, pytest.mark.skipif(sys.platform != "darwin", reason="requires Seatbelt")]
 

@@ -286,7 +286,7 @@ def test_quarantine_parks_the_goal_until_release(goal_case, monkeypatch, tmp_pat
     blocked = []
 
     def blocking_records(tree=None):
-        return quarantine.check(records, tree)
+        return quarantine.blocking_records(records) if tree is None else quarantine.check(records, tree)
 
     def git_run(argv, *, cwd, **kwargs):
         for tree in blocked:

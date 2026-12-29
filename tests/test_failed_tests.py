@@ -252,7 +252,7 @@ def test_integration_excuses_nothing_when_the_run_did_not_end_normally(tmp_path,
     for complete in (True, False):
         result = pipeline.TestOutcome("failed", "1 failed", complete=complete)
 
-        def run(_settings, _cwd, log, result=result):
+        def run(_settings, _cwd, log, result=result, **_kwargs):
             log.write_text(listed, encoding="utf-8")
             return result
 

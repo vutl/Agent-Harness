@@ -809,12 +809,6 @@ def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run)
         return notes
 
 
-def _check_test_sandbox(settings: Settings, command: str) -> None:
-    if reason := sandbox.unavailable_reason():
-        raise testbox.PolicyRefused(reason)
-    testbox.check_options(settings, command)
-
-
 def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str, max_rounds: int,
             tests_override: str | None = None, base_ref: str = "HEAD", branch: str | None = None,
             resume_worktree: Path | None = None,
@@ -944,17 +938,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         return config_blocked(refusal)
 
     # Only the host path consults the per-run grant or user opt-in.
-    if sandbox_tests:
-        if command:
-            try:
-                _check_test_sandbox(settings, command)
-            except testbox.PolicyRefused as exc:
-                _check_test_cancel(cancel)
-                reason = _test_diagnostic(run.redactor, exc)
-                phase = "baseline" if settings.section("tests").get("baseline", True) else "round"
-                run.audit_sandbox(phase, command, worktree, time.time(), sandbox.ExecResult("blocked", reason=reason))
-                return tests_blocked(reason, f"BLOCKED — {reason}", policy=True)
-    else:
+    if not sandbox_tests:
         gate = hostexec.permission(settings, command, worktree)
         if not gate.allowed:
             reason = _test_diagnostic(run.redactor, gate.reason)
@@ -1009,11 +993,13 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                           " (its output does not name every failure, so it excuses none)")
                 run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block{reason}")
 
-    def check_policy() -> ExecOutcome | None:
+    def check_policy(*, backend: bool = False) -> ExecOutcome | None:
         if not sandbox_tests or not command:
             return None
         start = time.time()
         try:
+            if backend and (unavailable := sandbox.unavailable_reason()):
+                raise testbox.PolicyRefused(unavailable)
             testbox.preflight(settings, worktree, command, log=run.test_log)
         except (testbox.PolicyRefused, gitops.SandboxQuarantineError) as exc:
             reason = _test_diagnostic(run.redactor, exc)
@@ -1025,7 +1011,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             return tests_blocked(reason, f"BLOCKED — {reason}", policy=True)
         return None
 
-    if not checked_tree and (refusal := check_policy()):
+    if not checked_tree and (refusal := check_policy(backend=True)):  # no test ran in this tree yet
         return refusal
     role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
 
@@ -1177,8 +1163,10 @@ def pipeline(settings: Settings, task: str, *, plan_text: str | None = None, run
             command = tests_command(settings, tests_override)
             grant = None
             if sandbox_tests:
+                if command and (reason := sandbox.unavailable_reason()):
+                    raise testbox.PolicyRefused(reason)
                 if command:
-                    _check_test_sandbox(settings, command)
+                    testbox.check_options(settings, command)
             else:
                 with hostexec.foreground_run():
                     grant = hostexec.request_run_approval(settings, run, command, base, explicit_host=explicit_host)

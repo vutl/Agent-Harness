@@ -27,15 +27,30 @@ def pytest_collection_finish(session):
 
 def pytest_runtest_logreport(report):
     if report.when == "call" or report.outcome != "passed":
-        record_result(report.nodeid, report.outcome)
+        errors = [line[1:].strip() for line in report.longreprtext.splitlines() if line.startswith("E ")]
+        record_result(report.nodeid, report.outcome, " ".join(errors)[:300])
 
 
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def use_account_home(monkeypatch, home):
+    """``home`` is the home directory of the account and of HOME: the sandbox keeps its execution records there."""
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(testbox, "pwd", SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(home))))
+
+
 @pytest.fixture(autouse=True)
-def isolated_home(tmp_path, monkeypatch):
+def account_home(tmp_path_factory, monkeypatch):
+    """No test reads or writes the real home, nor depends on the git identity in it."""
+    home = tmp_path_factory.mktemp("account").resolve()
+    (home / ".gitconfig").write_text("[user]\n\tname = Test\n\temail = test@example.com\n")
+    use_account_home(monkeypatch, home)
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch, account_home):
     home = tmp_path / "harness-home"
     monkeypatch.setenv("AGENT_HARNESS_HOME", str(home))
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
