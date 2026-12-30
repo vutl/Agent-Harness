@@ -246,32 +246,54 @@ def test_due_goals_need_nobody(sup_settings, repo, state, due):  # noqa: F811
 
 
 class Once(Roles):
-    """``Roles`` whose first ``times`` executor calls run ``event`` when their work is done."""
+    """``Roles`` whose first executor call runs ``event`` when its work is done."""
 
-    def __init__(self, monkeypatch, event, times=1):
+    def __init__(self, monkeypatch, event):
         def writer(cwd):
             write_node_file(cwd)
-            if len(self.executors) <= times:
+            if len(self.executors) == 1:
                 event()
 
         super().__init__(monkeypatch, writer)
 
 
-@pytest.mark.parametrize("wait,sleeps,calls,phase", [
-    (True, 1, 2, "ready"), (True, 9, 3, "run"), (False, 1, 1, "run")])
-def test_a_goal_in_the_background_goes_on_after_the_machine_slept(sup_settings, monkeypatch, wait, sleeps,  # noqa: F811
-                                                                  calls, phase):
+@pytest.mark.parametrize("wait,cut_off,calls", [(True, False, 1), (True, True, 2), (False, True, 1)])
+def test_a_goal_in_the_background_goes_on_after_the_machine_slept(sup_settings, monkeypatch, wait, cut_off,  # noqa: F811
+                                                                  calls):
     now = [1000.0]
     boss = Supervisor(sup_settings, clock=lambda: now[0])
-    roles = Once(monkeypatch, lambda: now.__setitem__(0, now[0] + 10_000), sleeps)
+
+    def sleep():
+        now[0] += 10_000
+        if cut_off:  # the heartbeat saw it before the call was over; else the finished work counts
+            raise g.CallCancelled
+
+    roles = Once(monkeypatch, sleep)
     goal = boss.submit(ONE, approve=validate_graph(ONE, sup_settings).graph_hash)
-    if phase == "ready":
-        boss.resume(goal, wait=wait)
+    if wait:
+        boss.resume(goal, wait=True)
+        assert boss.store.goal(goal)["phase"] == "ready"
     else:
         with pytest.raises(g.FenceLost):
-            boss.resume(goal, wait=wait)
-        assert boss.due() == [goal]
-    assert boss.store.goal(goal)["phase"] == phase and len(roles.executors) == calls
+            boss.resume(goal)
+        assert boss.store.goal(goal)["phase"] == "run" and boss.due() == [goal]
+    assert len(roles.executors) == calls
+
+
+def test_a_lease_that_is_lost_each_time_is_for_a_person(sup_settings, monkeypatch):  # noqa: F811
+    now, starts, real = [1000.0], [], gitops.create_worktree
+    boss = Supervisor(sup_settings, clock=lambda: now[0])
+
+    def slow(*args, **kwargs):
+        now[0] += 10_000
+        starts.append(now[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gitops, "create_worktree", slow)
+    goal = boss.submit(ONE, approve=validate_graph(ONE, sup_settings).graph_hash)
+    with pytest.raises(g.FenceLost):
+        boss.resume(goal, wait=True)
+    assert len(starts) == supervisor.WAKES and boss.due() == [goal]
 
 
 @pytest.mark.parametrize("wait", [True, False])

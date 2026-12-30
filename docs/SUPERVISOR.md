@@ -1234,7 +1234,8 @@ Deviations from the design above:
   - `risk_based` looks at write sets and the number of tasks. What bounds a goal that nobody watches is the same in
     both modes: the sandbox, the budget, the protected paths, and that nothing leaves the goal's branch.
 - Limits: a planning job holds the MCP server's job slot while it runs; all due goals start at the same time (S5 adds
-  slots); write sets are compared with the main checkout as it is when the goal starts.
+  slots); write sets are compared with the main checkout as it is when the goal starts; an attempt that was cut off
+  counts as one of `max_attempts`.
 
 ## S2, part B: implemented
 
