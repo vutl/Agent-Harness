@@ -50,6 +50,7 @@ from .core.providers import Message
 from .core.session import SessionStore, compact
 from .core.tools import Context, regular_file, tool_set
 from .core.worker import Worker
+from .engines import WorkerBlocked
 from .pipeline import Run
 from .workershell import WorkerShell
 
@@ -296,7 +297,10 @@ class Service:
                                   bases=[f"{remote}/{base_name}", base_name])
         config_before = gitops.agent_config_fingerprint(worktree)  # .claude/, .codex/, .mcp.json, .envrc (any case)
         safe = run.redactor.text  # for all text of a worker that the user, a commit or a pull request will show
-        summary = safe(self.fixer(worktree, task) if self.fixer else self._fix_with_role(worktree, task, run))
+        try:
+            summary = safe(self.fixer(worktree, task) if self.fixer else self._fix_with_role(worktree, task, run))
+        except WorkerBlocked as blocked:
+            summary = safe(str(blocked))  # the checks below decide what becomes of the worktree
         gitops.check_quarantine(worktree)
         run.save("fix.md", summary)
         # Before the tests, a commit or a push: config the fixer left would run on the host the next time anything
@@ -492,23 +496,29 @@ class Service:
             self.sessions.save(session, messages, state)
             return f"waiting for approval {approval}"
         self.sessions.save(session, messages, state)
-        self.tell("reply", f"Reply in {session}", (result.text or f"(stopped: {result.stop})")[:4000], session=session)
+        self._tell_reply(session, result.text or f"(stopped: {result.stop})")
         return result.stop
+
+    def _tell_reply(self, session: str, text: str) -> None:
+        self.tell("reply", f"Reply in {session}", text[:4000], session=session)
 
     def on_message(self, events: list[Event]) -> str:
         session = events[0].session or "chat"
         messages, state = self.sessions.load(session)
+        received = [number for number in state.get("received") or [] if isinstance(number, int)]
+        new = [event for event in events if event.id not in received]  # a retried event is in the session already
         if state.get("waiting"):
             # A new message while a question is open: it is answered first, the message waits.
-            for event in events:
-                self.store.put("message", event.payload, session=session, at=time.time() + 60)
+            for event in new:
+                self.store.put("message", event.payload, session=session, at=time.time() + 60,
+                               dedupe=f"deferred:{event.id}")
             return "deferred: session waits for an approval"
-        received = [number for number in state.get("received") or [] if isinstance(number, int)]
-        if new := [event for event in events if event.id not in received]:  # a retried event is in the session already
+        if new:
             messages.append(Message("user", "\n\n".join(str(e.payload.get("text", "")) for e in new).strip()))
-            state["received"] = [*received, *(event.id for event in new)][-KEPT_IDS:]
+            state["received"] = [*received, *(event.id for event in new)][-max(KEPT_IDS, len(new)):]
             self.sessions.save(session, messages, state)   # the message shows at once, and survives a crash
         elif messages[-1].role == "assistant" and not messages[-1].tool_calls:
+            self._tell_reply(session, messages[-1].content)  # the first try may have failed before it told the user
             return "already answered"
         return self._continue(session, messages, state)
 

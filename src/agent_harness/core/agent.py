@@ -93,7 +93,10 @@ class Agent:
             usage.add(reply.usage)
             text = reply.text
             self._emit("reply", reply)
-            messages.append(Message("assistant", reply.text, tool_calls=list(reply.tool_calls)))
+            calls: dict[str, ToolCall] = {}
+            for call in reply.tool_calls:  # one result answers an id, so a repeated id is one call: the first
+                calls.setdefault(call.id, call)
+            messages.append(Message("assistant", reply.text, tool_calls=list(calls.values())))
             if not reply.tool_calls:
                 return Result(text, messages, usage, turns, "done")
             try:
@@ -115,7 +118,6 @@ class Agent:
                 continue
             output, is_error = self._call(call)
             result = Message("tool", output, tool_call_id=call.id, tool_name=call.name, is_error=is_error)
-            answered.add(call.id)
             # An approved call or exec leaves a placeholder before it runs (``Context.on_start``). The real
             # result replaces it. A placeholder still there on reload counts as answered, so the call never runs twice.
             if record_result(messages, result):

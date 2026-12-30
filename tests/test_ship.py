@@ -223,6 +223,27 @@ def test_configuration_left_by_a_fixer_stops_every_later_ship(shipping, monkeypa
     assert not [call for call in fake.calls[before:] if call[:2] == ("pr", "create")]
 
 
+def test_ship_compares_with_the_configuration_the_run_started_from(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    monkeypatch.setattr(ship, "push", lambda *args, **kwargs: pytest.fail("pushed"))
+    (Path(meta["worktree"]) / ".mcp.json").write_text("{}")
+    with pytest.raises(ship.ShipError, match=r"\.mcp\.json.*nothing pushed"):
+        ship.ship(settings, {**meta, "agent_config": {}})
+
+
+def test_a_ci_fixer_that_is_stopped_ends_the_ship_with_a_reason(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+
+    def role(*args, **kwargs):
+        raise engines.WorkerBlocked("configuration changed")
+
+    monkeypatch.setattr(ship, "run_role", role)
+    monkeypatch.setattr(ship, "failed_log", lambda worktree, branch: "FAILED")
+    with pytest.raises(ship.ShipError, match="configuration changed; nothing further"):
+        ship.ship(settings, meta)
+
+
 def test_fix_ci_template_does_not_assume_a_shell():
     template = (Path(ship.__file__).parent / "prompts" / "fix_ci.md").read_text(encoding="utf-8")
     assert "Run the tests" not in template and "{diff}" in template and "{log}" in template

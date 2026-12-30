@@ -245,7 +245,7 @@ class AnthropicProvider(_Base):
 
     def _parse(self, data, model):
         text = "".join(block.get("text", "") for block in data.get("content") or [] if block.get("type") == "text")
-        calls = [ToolCall(block["id"], block["name"], block.get("input") or {})
+        calls = [ToolCall(block.get("id") or f"call_{uuid.uuid4().hex[:12]}", block["name"], block.get("input") or {})
                  for block in data.get("content") or [] if block.get("type") == "tool_use"]
         counts = data.get("usage") or {}
         reported_usage = {

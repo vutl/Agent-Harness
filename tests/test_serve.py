@@ -16,7 +16,7 @@ from agent_harness import cli, engines, gitops, pipeline, serve, ship, testbox, 
 from agent_harness.core import hostexec, sandbox
 from agent_harness.core import tools as core_tools
 from agent_harness.core.events import human_only
-from agent_harness.core.providers import Reply, ToolCall, Usage
+from agent_harness.core.providers import Message, Reply, ToolCall, Usage
 from agent_harness.core.tools import ApprovalNeeded, Context, call_hash, run_tool, tool_set
 from conftest import TAMPER_MODES, git, tamper_git_dir
 
@@ -1629,6 +1629,48 @@ def test_the_start_of_exec_is_saved_before_it_runs(settings, chat_commands, monk
     assert seen == [([serve.INTERRUPTED], ["e"], {})] and chat_commands == ["check"]
 
 
+def test_a_retried_message_is_neither_deferred_again_nor_lost(settings):
+    svc = chat_with(settings, Turns(done_reply("answer")))
+    serve.send(settings, "go", "chat-again")
+    [event] = svc.store.claim("test")
+    svc.sessions.save("chat-again", [], {"waiting": "a1"})
+    assert svc.on_message([event]).startswith("deferred") and svc.on_message([event]).startswith("deferred")
+    assert len(svc.store.events("pending")) == 1  # one copy, however often the event is tried
+    svc.sessions.save("chat-again", [Message("user", "go")], {"waiting": "a1", "received": [event.id]})
+    assert svc.on_message([event]).startswith("deferred") and len(svc.store.events("pending")) == 1
+    svc.sessions.save("chat-again", [Message("user", "go")], {"received": [event.id]})
+    assert svc.on_message([event]) == "done" and svc.on_message([event]) == "already answered"
+    replies = [note for note in svc.store.notifications() if note["kind"] == "reply"]
+    assert [note["body"] for note in replies] == ["answer", "answer"]  # told again: the first try may have failed
+
+
+def test_every_message_of_a_large_batch_is_remembered(settings, monkeypatch):
+    monkeypatch.setattr(serve, "KEPT_IDS", 2)
+    svc = chat_with(settings, FlakyTurns(done_reply(), fail_on={1}))
+    svc.worker.retry_in = 0
+    for number in range(4):
+        serve.send(settings, f"text {number}", "chat-many")
+    drain(svc)
+    messages, _state = svc.sessions.load("chat-many")
+    assert [m.role for m in messages] == ["user", "assistant"]
+
+
+def test_a_ci_fixer_stopped_by_changed_configuration_is_told_once(service, monkeypatch):
+    svc = service
+
+    def fix(worktree, task, run):
+        (worktree / ".mcp.json").write_text("{}")
+        raise engines.WorkerBlocked("changed")
+
+    svc.fixer = None
+    monkeypatch.setattr(svc, "_fix_with_role", fix)
+    assert svc.poll_github() == 1
+    drain(svc)
+    titles = [note["title"] for note in svc.store.notifications()]
+    assert len(titles) == 1 and "agent/shell configuration; not offered" in titles[0]
+    assert svc.store.approvals() == [] and svc.store.events("failed") == []
+
+
 def test_a_blocked_session_does_not_open_an_approved_pr(chat_service, monkeypatch):
     svc = chat_service
     serve.send(svc.settings, "feature", "chat-pr")
@@ -1685,16 +1727,17 @@ def test_session_diff_skips_untracked_pipes_and_outside_links(settings, monkeypa
     inside = worktree / f" {outside}"  # stripped, this name is the path of the other file
     inside.parent.mkdir(parents=True)
     inside.write_text("inside\n")
+    (worktree / "a\rb").write_text("carriage\n")
     process = gitops.git_process
 
     def checked(*args, **kwargs):
         if "--no-index" in args:
-            assert args[-1] in ("new", f" {outside}")
+            assert args[-1] in ("new", f" {outside}", "a\rb")
         return process(*args, **kwargs)
 
     monkeypatch.setattr(gitops, "git_process", checked)
     diff = svc.session_diff("chat-diff")
-    assert "+new line" in diff and "+inside" in diff and "+outside" not in diff
+    assert "+new line" in diff and "+inside" in diff and "+carriage" in diff and "+outside" not in diff
 
 
 def test_lost_exec_audit_stops_commands_across_turns(settings, chat_commands, monkeypatch):

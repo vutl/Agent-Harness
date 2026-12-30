@@ -411,15 +411,24 @@ def test_a_file_with_another_name_is_not_written(ctx):
     assert protected.read_text() == "{}"
 
 
-def test_a_call_id_is_answered_once_and_before_a_later_message(ctx):
-    calls = []
-    ctx.shell = lambda command, timeout: (calls.append(command) or "exit code 0", False)
-    steps = [ToolCall(name, "exec", {"command": command}) for name, command in (("a", "1"), ("a", "2"), ("b", "3"))]
+def exec_steps(ctx, *steps):
+    ctx.shell = lambda command, timeout: (ctx.ran.append(command) or "exit code 0", False)
+    ctx.ran = []
+    return [ToolCall(name, "exec", {"command": command}) for name, command in steps]
+
+
+def test_a_repeated_call_id_is_one_call(ctx):
+    steps = exec_steps(ctx, ("a", "1"), ("a", "2"), ("b", "3"))
+    result = Agent(ScriptedProvider(reply("", *steps), reply("done")), "m", "sys", t.tool_set("code"), ctx).run(
+        [Message("user", "go")])
+    assert ctx.ran == ["1", "3"] and [m.tool_call_id for m in result.messages if m.role == "tool"] == ["a", "b"]
+    assert [call.id for call in result.messages[1].tool_calls] == ["a", "b"]  # every declared call has one result
+
+
+def test_a_result_goes_before_a_message_that_came_while_the_turn_was_open(ctx):
+    steps = exec_steps(ctx, ("a", "1"), ("b", "2"))
     messages = [Message("user", "go"), Message("assistant", "", tool_calls=steps),
                 Message("tool", "blocked", tool_call_id="a", tool_name="exec", is_error=True), Message("user", "more")]
-    Agent(ScriptedProvider(), "m", "sys", t.tool_set("code"), ctx)._answer_open_calls(messages)
-    assert calls == ["3"] and [m.tool_call_id for m in messages[2:4]] == ["a", "b"]
+    Agent(ScriptedProvider(reply("done")), "m", "sys", t.tool_set("code"), ctx).run(messages)
+    assert ctx.ran == ["2"] and [m.tool_call_id for m in messages[2:4]] == ["a", "b"]
     assert messages[4].content == "more"
-    messages = [Message("assistant", "", tool_calls=steps)]
-    Agent(ScriptedProvider(), "m", "sys", t.tool_set("code"), ctx)._answer_open_calls(messages)
-    assert calls == ["3", "1", "3"] and len(messages) == 3

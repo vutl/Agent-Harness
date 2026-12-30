@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from . import gitops
 from .config import Settings
-from .engines import run_role
+from .engines import WorkerBlocked, run_role
 from .pipeline import (
     VERDICT_SCHEMA,
     Run,
@@ -213,6 +213,8 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
         run.meta(status="blocked", reason=reason, blocked_by=exc.blocked_by)
         run.log(f"BLOCKED — {reason}; nothing further is committed, pushed or merged")
         raise ShipError(reason) from exc
+    except WorkerBlocked as exc:
+        raise ShipError(f"{exc}; nothing further is committed, pushed or merged; work kept") from exc
 
 
 def check_agent_config(worktree: Path, before: dict[str, str], consequence: str) -> None:
@@ -226,8 +228,8 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
     gitops.check_quarantine(worktree)
     run = Run(settings, run_meta["id"], settings.state_dir / "runs" / run_meta["id"], [])
     policy = merge or settings.section("git").get("merge", "manual")
-    # .claude/, .codex/, .mcp.json, .envrc as the first `ah ship` of this run found them: a fixer's change must not
-    # become the state that the next `ah ship` starts from.
+    # .claude/, .codex/, .mcp.json, .envrc as the run found them when it started (for a run of an older version: as its
+    # first `ah ship` found them). What an agent changed must not become the state that the next `ah ship` starts from.
     config_before = run_meta.get("agent_config")
     if config_before is None:
         config_before = gitops.agent_config_fingerprint(worktree)

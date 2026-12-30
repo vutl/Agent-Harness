@@ -858,7 +858,11 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
              **({"git_dir": str(git_dir)} if git_dir is not None else {}))
     # What a worker or the shell reads when it starts here (.claude/, .codex/, .mcp.json, .envrc): recorded now, and
     # checked before every agent call. If it appeared or changed, the run stops: nothing the agent wrote there runs.
-    config_before = gitops.agent_config_fingerprint(worktree)
+    # Kept with the run: a resume or ``ah ship`` compares with what this run started from, never with what it left.
+    config_before = existing_meta.get("agent_config") if resume_worktree is not None else None
+    if config_before is None:
+        config_before = gitops.agent_config_fingerprint(worktree)
+        run.meta(agent_config=config_before)
 
     def config_changed() -> str:
         changed = gitops.agent_config_changes(worktree, config_before)
