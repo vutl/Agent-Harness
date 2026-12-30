@@ -32,9 +32,11 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -165,15 +167,18 @@ class Service:
         return {kind: self._blocked_on_tamper(handler) for kind, handler in table.items()}
 
     def _blocked_on_tamper(self, handler: Callable[[list[Event]], str]) -> Callable[[list[Event]], str]:
-        """A handler that reaches a worktree whose ``.git`` is not what git wrote ends ``blocked``: the person is told,
-        nothing more is committed or pushed from it, and the event is finished (a retry would find the same thing)."""
+        """Finish the event and notify the user when the worktree is unsafe to use."""
         def run(events: list[Event]) -> str:
             try:
                 return handler(events)
             except gitops.GitTamperError as exc:
-                reason = f"a worktree's git directory was changed: {exc}"
-                self.tell("outcome", "Blocked: worktree git directory changed", reason[:1500],
-                          session=events[-1].session)
+                if isinstance(exc, gitops.SandboxQuarantineError):
+                    title = "Blocked: test processes may still run"
+                    reason = f"Inspect the quarantined worktree with ah quarantine. {exc}"
+                else:
+                    title = "Blocked: worktree git directory changed"
+                    reason = f"a worktree's git directory was changed: {exc}"
+                self.tell("outcome", title, reason[:1500], session=events[-1].session)
                 self.log(f"{events[0].kind} blocked: {reason}")
                 return f"blocked: {reason}"[:300]
         return run
@@ -197,24 +202,46 @@ class Service:
                 self.desktop(note["title"], note["body"])
         self.store.mark_delivered([note["id"] for note in pending])
 
+    @contextmanager
+    def _stop_on_sigterm(self) -> Iterator[Callable[[], bool]]:
+        """Yield a check whether SIGTERM came. The handler sets no event: the code it interrupts may hold its lock."""
+        received: list[int] = []
+        if threading.current_thread() is not threading.main_thread():
+            yield lambda: False
+            return
+
+        previous = signal.signal(signal.SIGTERM, lambda signum, _frame: received.append(signum))
+        try:
+            yield lambda: bool(received)
+        finally:
+            signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
+
+    def run_once(self, *, github: bool = True) -> tuple[int, int]:
+        with self._stop_on_sigterm() as stopped:
+            found = self.poll_github() if github else 0
+            handled = 0
+            while not stopped() and self.tick():
+                handled += 1
+            return found, handled
+
     def run_forever(self, *, poll_seconds: float | None = None, github: bool = True) -> None:
         poll = float(poll_seconds or self.config.get("poll_seconds", 180))
-        stop = {"now": False}
-        signal.signal(signal.SIGTERM, lambda *_: (stop.update(now=True), self.wake.set()))
         next_poll = 0.0
         self.log(f"ah serve: {self.root} (poll GitHub every {poll:.0f}s; idle makes no model calls)")
-        while not stop["now"]:
-            if github and time.time() >= next_poll:
-                self.poll_github()
-                next_poll = time.time() + poll
-            if self.tick():
-                continue
-            wake = self.store.next_wake()
-            deadline = min(next_poll if github else time.time() + 60, wake if wake else time.time() + 60)
-            # Short naps so `ah send`/`ah approve` (written to the inbox by other processes) are picked up quickly;
-            # the web chat in this process wakes the loop at once.
-            self.wake.wait(max(0.5, min(5.0, deadline - time.time())))
-            self.wake.clear()
+        with self._stop_on_sigterm() as stopped:
+            while not stopped():
+                if github and time.time() >= next_poll:
+                    self.poll_github()
+                    next_poll = time.time() + poll
+                if stopped():
+                    break
+                if self.tick():
+                    continue
+                wake = self.store.next_wake()
+                deadline = min(next_poll if github else time.time() + 60, wake if wake else time.time() + 60)
+                # Short naps pick up external inbox writes and SIGTERM. The web chat wakes the loop at once.
+                self.wake.wait(max(0.5, min(5.0, deadline - time.time())))
+                self.wake.clear()
 
     # --- handlers ----------------------------------------------------------------------
 
@@ -249,7 +276,8 @@ class Service:
         task = ship.fix_ci_prompt(self.settings, worktree, branch=head, checks=checks, log=log,
                                   bases=[f"{remote}/{base_name}", base_name])
         config_before = gitops.agent_config_fingerprint(worktree)  # .claude/, .codex/, .mcp.json, .envrc (any case)
-        summary = self.fixer(worktree, task)
+        safe = run.redactor.text  # for all text of a worker that the user, a commit or a pull request will show
+        summary = safe(self.fixer(worktree, task))
         run.save("fix.md", summary)
         # Before the tests, a commit or a push: config the fixer left would run on the host the next time anything
         # starts in this worktree, so the fix is not offered at all.
@@ -259,30 +287,30 @@ class Service:
                       "\n".join(changed[:20]), session=session)
             return "unsafe"
         gitops.block_populated_gitlinks(worktree)  # a ``.git`` the fixer planted under a gitlink: blocked, not run
-        # The service never holds a host-test grant (only `ah do` does): without the user-layer opt-in the
-        # tests are blocked and this reports `tests: blocked`.
-        result = run_tests(self.settings, worktree, run.dir / "tests.log")
-        passed, tests = result
-        tests_status = tests_state_of(self.settings, result)
-        test_report = format_tests(tests_status, tests)
-        run.meta(tests_status=tests_status, tests_summary=tests)
-        stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
+        # Committed before the tests, which may change the worktree: what they tested is what is offered.
+        refused = stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
         if self._git("rev-parse", "HEAD", cwd=worktree) == sha:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
             self.tell("outcome", f"PR #{pr}: no fix found for the failing checks",
                       f"{checks}\n\n{summary.strip()[:1500]}", session=session)
             return "no change"
         problems = gitops.unsafe_changes(self.settings, worktree, base)
-        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{base}..HEAD", cwd=worktree)
         if problems:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
             self.tell("outcome", f"PR #{pr}: the fix touched protected paths; not offered", "\n".join(problems),
                       session=session)
             return "unsafe"
         commit = self._git("rev-parse", "HEAD", cwd=worktree)
+        result = run_tests(self.settings, worktree, run.dir / "tests.log", sandbox_tests=True, run=run, phase="ci_fix")
+        passed, tests = result
+        tests_status = tests_state_of(self.settings, result)
+        test_report = format_tests(tests_status, tests)
+        run.meta(tests_status=tests_status, tests_summary=tests)
+        stat = safe(self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{base}..HEAD", cwd=worktree))
+        report = stat + f"\n\n{test_report}" + (safe(f"\n\nNot staged: {', '.join(refused)}") if refused else "")
         detail = {"pr": pr, "head": head, "sha": sha, "commit": commit, "worktree": str(worktree), "branch": branch,
                   "run": run.id, "tests_passed": passed, "tests_status": tests_status,
-                  "summary": f"{stat}\n\n{test_report}\n\n{summary.strip()[:1200]}"}
+                  "summary": f"{report}\n\n{summary.strip()[:1200]}"}
         approval = self.store.request_approval(session, "push", f"Push the CI fix to PR #{pr} ({head})", detail)
         run.meta(pr=pr, approval=approval, worktree=str(worktree), branch=branch, base=base)
         return f"asked approval {approval}"
@@ -507,15 +535,16 @@ class Service:
         if problems:
             self.tell("outcome", f"{session}: not offered for shipping", "\n".join(problems), session=session)
             return "unsafe"
-        result = run_tests(self.settings, worktree, run.dir / "tests.log")  # blocked here without the opt-in
+        result = run_tests(self.settings, worktree, run.dir / "tests.log", sandbox_tests=True, run=run, phase="ship")
         passed, tests = result
         tests_status = tests_state_of(self.settings, result)
         test_report = format_tests(tests_status, tests)
         run.meta(tests_status=tests_status, tests_summary=tests)
-        stat = self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{state['base']}..HEAD", cwd=worktree)
+        safe = run.redactor.text
+        stat = safe(self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{state['base']}..HEAD", cwd=worktree))
         replies = [m.content for m in messages if m.role == "assistant" and m.content.strip()]
-        body = ((replies[-1].strip()[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
-                + (f"\n\nNot staged: {', '.join(refused)}" if refused else ""))
+        body = ((safe(replies[-1].strip())[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
+                + (safe(f"\n\nNot staged: {', '.join(refused)}") if refused else ""))
         detail = {"worktree": str(worktree), "branch": state["branch"], "base": state["base"], "title": title,
                   "commit": self._git("rev-parse", "HEAD", cwd=worktree), "run": run.id, "tests_passed": passed,
                   "tests_status": tests_status, "body": body, "summary": f"{stat}\n\n{test_report}"}

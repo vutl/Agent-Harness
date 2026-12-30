@@ -15,11 +15,7 @@ from conftest import TAMPER_MODES, git, tamper_git_dir
 
 APPROVE = json.dumps({"verdict": "approve", "issues": []})
 
-# Orchestrate never runs host tests in production (``blocked`` until the S3 sandbox exists: asserted in
-# ``test_host_gate.py``). These tests exercise the supervisor's own mechanics (baseline, node tests, merge, final
-# verification), so they run with the test command allowed through ``conftest.foreground``, a stand-in for that
-# sandbox.
-pytestmark = pytest.mark.usefixtures("foreground")
+pytestmark = pytest.mark.usefixtures("stand_in_sandbox")
 
 
 def write_config(repo, home, *, tests="true", baseline=False, supervisor=""):
@@ -162,12 +158,12 @@ def test_integration_test_failure_aborts_and_creates_fix_node(sup_settings, monk
     real = integrate.run_tests_outcome
     seen = []
 
-    def failing_once(settings, cwd, log, override=None):
+    def failing_once(settings, cwd, log, override=None, **kwargs):
         seen.append(cwd)
         if len(seen) == 1:
             log.write_text("FAILED tests/test_x.py::test_a - boom\n")
             return pipeline.TestOutcome("failed", "1 failed")
-        return real(settings, cwd, log, override)
+        return real(settings, cwd, log, override, **kwargs)
 
     monkeypatch.setattr(integrate, "run_tests_outcome", failing_once)
     supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
@@ -211,10 +207,10 @@ def test_an_integration_worktree_with_a_rewritten_pointer_blocks_the_goal(sup_se
     Roles(monkeypatch, write_node_file)
     real = integrate.run_tests_outcome
 
-    def tampering(settings, cwd, log, override=None):
+    def tampering(settings, cwd, log, override=None, **kwargs):
         if log.name.startswith("integrate."):
             tamper_git_dir(cwd, sentinel, "pointer")
-        return real(settings, cwd, log, override)
+        return real(settings, cwd, log, override, **kwargs)
 
     monkeypatch.setattr(integrate, "run_tests_outcome", tampering)
     supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
@@ -229,7 +225,7 @@ def test_an_integration_worktree_with_a_rewritten_pointer_blocks_the_goal(sup_se
 def test_integration_failure_twice_goes_to_needs_human(sup_settings, monkeypatch):
     Roles(monkeypatch, write_node_file)
 
-    def always_fail(settings, cwd, log, override=None):
+    def always_fail(settings, cwd, log, override=None, **kwargs):
         log.write_text("")
         return pipeline.TestOutcome("failed", "1 failed")
 
@@ -247,12 +243,12 @@ def fix_scenario(sup_settings, monkeypatch, tmp_path, graph):
     real = integrate.run_tests_outcome
     state = {"failed": False}
 
-    def failing_a_once(settings, cwd, log, override=None):
+    def failing_a_once(settings, cwd, log, override=None, **kwargs):
         if not state["failed"] and (cwd / "a" / "mod.py").exists():
             state["failed"] = True
             log.write_text("FAILED tests/test_x.py::test_a - boom\n")
             return pipeline.TestOutcome("failed", "1 failed")
-        return real(settings, cwd, log, override)
+        return real(settings, cwd, log, override, **kwargs)
 
     monkeypatch.setattr(integrate, "run_tests_outcome", failing_a_once)
     executions = []
@@ -307,12 +303,12 @@ def test_fix_node_baseline_excludes_child_failures(repo, isolated_home, monkeypa
     failed_once = []
     real = integrate.run_tests_outcome
 
-    def fail_a_once(settings, cwd, log, override=None):
+    def fail_a_once(settings, cwd, log, override=None, **kwargs):
         if not failed_once and (cwd / "a" / "mod.py").exists():
             failed_once.append(1)
             log.write_text("FAILED t::test_child - x\n")
             return pipeline.TestOutcome("failed", "1 failed")
-        return real(settings, cwd, log, override)
+        return real(settings, cwd, log, override, **kwargs)
 
     monkeypatch.setattr(integrate, "run_tests_outcome", fail_a_once)
     supervisor, goal, row = run_goal(settings, graph_of(node("a", ["a"])))
@@ -830,11 +826,11 @@ def test_test_command_that_moves_head_is_refused(sup_settings, repo, monkeypatch
     supervisor, goal, ctx, node_row, attempt = unsafe_setup(sup_settings, repo, put("ok.txt"))
     real = integrate.run_tests_outcome
 
-    def committing(settings, cwd, log, override=None):
+    def committing(settings, cwd, log, override=None, **kwargs):
         (cwd / "sneaky.py").write_text("x = 1\n")
         git(cwd, "add", "sneaky.py")
         git(cwd, "commit", "-qm", "sneaky")
-        return real(settings, cwd, log, override)
+        return real(settings, cwd, log, override, **kwargs)
 
     monkeypatch.setattr(integrate, "run_tests_outcome", committing)
     before = supervisor.store.goal(goal)["verified_head"]
@@ -961,11 +957,11 @@ def crash_integration_tests_once(monkeypatch):
     real = integrate.run_tests_outcome
     state = {"crash": True}
 
-    def crash_once(settings, cwd, log, override=None):
+    def crash_once(settings, cwd, log, override=None, **kwargs):
         if state["crash"]:
             state["crash"] = False
             raise KeyboardInterrupt  # the process dies while the integration tests run
-        return real(settings, cwd, log, override)
+        return real(settings, cwd, log, override, **kwargs)
 
     monkeypatch.setattr(integrate, "run_tests_outcome", crash_once)
 

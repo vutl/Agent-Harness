@@ -89,6 +89,7 @@ def test_existing_config_is_appended_to_never_rewritten(tmp_path, monkeypatch):
     assert setup.write_user_config(declined, blocks, lambda body: False) == [] and not declined.exists()
 
 
+@pytest.mark.outside_sandbox("a server on localhost")
 def test_list_models_reads_an_openai_compatible_endpoint():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802

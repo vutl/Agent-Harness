@@ -7,8 +7,7 @@ from test_supervisor import Roles, graph_of, node, reload, write_node_file
 from agent_harness import cli, config
 from conftest import git
 
-# Same stand-in as ``test_supervisor.py``: the mechanics run with the test command allowed.
-pytestmark = pytest.mark.usefixtures("foreground")
+pytestmark = pytest.mark.usefixtures("stand_in_sandbox")
 
 
 def write_graph(tmp_path, graph):

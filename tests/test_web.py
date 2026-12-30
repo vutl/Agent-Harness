@@ -67,6 +67,7 @@ def drain(svc):
         pass
 
 
+@pytest.mark.outside_sandbox("a server on localhost")
 def test_the_api_needs_the_token_and_this_host(site):
     base, token, _svc, _ = site
     assert call(base, "/api/state")[0] == 401
@@ -79,6 +80,7 @@ def test_the_api_needs_the_token_and_this_host(site):
     assert call(base, "/api/sessions/..%2f..%2fetc", token=token)[0] in (400, 404)
 
 
+@pytest.mark.outside_sandbox("a server on localhost")
 def test_chat_approve_and_ship_a_pr_from_the_page(site, remote):  # noqa: F811
     base, token, svc, created = site
     status, sent = call(base, "/api/sessions", token=token, body={"text": "add the new behaviour"})
@@ -107,6 +109,7 @@ def test_chat_approve_and_ship_a_pr_from_the_page(site, remote):  # noqa: F811
     assert git(remote, "show", f"{branch}:feature.txt") == "new behaviour"
 
 
+@pytest.mark.outside_sandbox("a server on localhost")
 def test_the_http_endpoint_cannot_approve_host_tests_or_a_chat_shell_command(site):
     """A script or a browser tab that has the token still cannot approve code that runs on the host: 403 with the
     command that does it, nothing changes, and the approval can still be declined."""
@@ -125,6 +128,7 @@ def test_the_http_endpoint_cannot_approve_host_tests_or_a_chat_shell_command(sit
     assert svc.store.approval(bash)["status"] == "denied"
 
 
+@pytest.mark.outside_sandbox("a server on localhost")
 def test_setup_checks_the_key_stores_it_privately_and_never_returns_it(site, isolated_home):
     base, token, svc, _ = site
     status, error = call(base, "/api/setup", token=token, body={"provider": "anthropic", "api_key": "sk-bad"})
@@ -142,6 +146,7 @@ def test_setup_checks_the_key_stores_it_privately_and_never_returns_it(site, iso
     assert keys.read_text() == "ANTHROPIC_API_KEY=sk-newer\n"                 # replaced, not appended
 
 
+@pytest.mark.outside_sandbox("a server on localhost")
 def test_a_message_waits_for_setup(site):
     base, token, svc, _ = site
     svc.settings.data["chat"] = {}

@@ -331,7 +331,8 @@ has no blocking issues. A repository's own config cannot set it (it is ignored w
   warning, and limits and permissions can only get stricter (see "What a repository's config can change").
 - **There is not yet one central execution gate.** Today every place that starts a process is listed in an
   inventory (`docs/DESIGN.md`, "Host execution entry points", enforced by a test), each with the gate that covers
-  its path: the macOS sandbox for `ah do` tests, the host-test gate (`core/hostexec.py`) for explicit host tests,
+  its path: the macOS sandbox for tests in `ah do`, MCP jobs, `ah orchestrate`, `ah goal resume` and `ah serve`,
+  the host-test gate (`core/hostexec.py`) for explicit host tests,
   the agent's permission
   policy (`core/shell_policy.py`) for an agent's shell tool, the vendor CLI's own sandbox and flags for Codex and
   Claude workers. Some rows have gate **none**: `git`,
@@ -343,12 +344,15 @@ has no blocking issues. A repository's own config cannot set it (it is ignored w
 
 ### Tests in the macOS sandbox
 
-`ah do` runs `[tests] command` in a worktree in the macOS sandbox by default. It needs macOS 15.4 or later.
-The sandbox denies network access. On Linux, `ah do` with a test command ends `blocked` unless you use
-`--host-tests`. Projects without a test command can run on either platform.
+The sandbox needs macOS 15.4 or later and denies network access. It runs `[tests] command` in a worktree
+for `ah do` by default and for MCP jobs. `ah orchestrate` and `ah goal resume` use it for the goal baseline,
+node tests, integration and final verification. `ah serve` uses it for CI fixes and shipping chat changes.
+On Linux these tests report `blocked`. Only a foreground `ah do --host-tests` can run approved host tests.
+Projects without a test command can run on either platform.
 
 Install test dependencies ahead of time in a bundle outside the checkout. Set `dependency_dir` in your user
 config, under `[tests]` or `[projects."<absolute checkout path>".tests]`. The sandbox reads the bundle.
+Goals and the service need the same `dependency_dir` as `ah do` for that project.
 
 - **Python.** Create a virtual environment in `~/test-deps/my-python-project` and install pytest and your
   test dependencies there. Set `dependency_dir = "~/test-deps/my-python-project"` and use
@@ -363,13 +367,16 @@ records, `ah quarantine stop <id>` to stop the listed processes, and `ah quarant
 to release a record after checking it. Release warns when a record has no process markers. Scratch removal
 is limited to 60 seconds in a run. `ah clean` continues with the rest of its cleanup.
 
+A quarantine halts the goal. Inspect and release the record with `ah quarantine`, then run
+`ah goal resume <id>`. The service finishes the event, reports the quarantine and asks for no approval.
+Otherwise it asks for approval to push a CI fix or open a PR even when tests pass.
+
 The sandbox has no compiler or POSIX semaphores. It can read the git object store, including previously
-committed secrets. Test output that redaction misses can reach the models. The test sandbox covers
-`ah do` tests only. `ah orchestrate`, goal resume, `ah serve`, and shipping remain outside it.
+committed secrets. Test output that redaction misses can reach the models.
 
 ### Host tests need your approval
 
-`[tests] command` comes from the repository, and the harness runs it on your machine with your
+With `ah do --host-tests`, the harness runs the repository's `[tests] command` on your machine with your
 privileges, in a worktree and with secret-looking variables (`*KEY*`, `*TOKEN*`, `DATABASE_URL`, `*_DSN`,
 `*_PASS`, `*_PWD`, `CODEX_HOME`, ...) and `SSH_AUTH_SOCK` (the SSH agent would let it sign with your keys)
 removed from its environment, but **not in a sandbox**. Git identity (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`) is
@@ -394,10 +401,9 @@ kept. So it only runs when you allow it:
   different command asks for the per-run approval instead (pin the command in your user config for a guarantee;
   delete the record to accept a new one).
 - **MCP jobs use sandboxed tests.** Host tests require a foreground `ah do --host-tests`.
-- **Everything else stays blocked.** `ah orchestrate`, goal resume, `ah serve` jobs (CI fixes, shipping),
-  chat turns, threads and background work can never hold an approval, and the opt-in does not apply to them:
-  their test outcome is `blocked`, never `passed` (coding nodes end `env_blocked` with no model call; the
-  supervisor's merge tests and final verification end `blocked` too), with `[tests] baseline = false` as well.
+- **Everything else stays blocked.** Host tests are unavailable to `ah orchestrate`, `ah goal resume`,
+  `ah serve`, chat turns, other threads and background work. Goals and the service use the sandbox even
+  with the host opt-in set. Without a working sandbox, tests report `blocked` even with `[tests] baseline = false`.
   In `ah serve` chat sessions, interpreters, script runners and test runners
   (`python*`, `node`, `uv run`, `npm`/`npx`/`yarn`/`pnpm`, `sh -c`, `go run|test`, `cargo run|test`, `make`, `ruby`,
   `perl`, `php`, `deno`, `bun`, `pytest`...) are denied, and any other shell command that asks can only be

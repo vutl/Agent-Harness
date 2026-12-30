@@ -36,7 +36,7 @@ from .core.events import human_only
 from .core.providers import Message, ProviderError, ToolCall, resolve_key
 from .core.tools import Context, call_hash, needs_terminal, tool_set
 from .engines import accounts, api_provider, binary, ledger, policy, read_state, run_role
-from .pipeline import Run, load_run, pipeline, pipeline_sigterm, research, shown_command
+from .pipeline import Run, load_run, pipeline, pipeline_sigterm, research, shown_command, stop_goal
 from .ship import ShipError, clip_diff, gh_ready, review_pr, ship
 
 TEMPLATES = PACKAGE_DIR / "templates"
@@ -532,6 +532,7 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
 
 # --- orchestrate ---------------------------------------------------------------------
 
+@pipeline_sigterm(stop_goal)
 def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
     from .core.graph import GraphError, LeaseLost
     from .decompose import parse_graph, validate_graph
@@ -557,6 +558,10 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
     except ApprovalRefused as exc:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
         print(validated.graph_hash)
+        return 2
+    except gitops.SandboxQuarantineError as exc:
+        print(f"ah orchestrate: {exc}", file=sys.stderr)
+        _quarantine_help()
         return 2
     except (StartRefused, GraphError, gitops.GitError) as exc:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
@@ -600,14 +605,23 @@ def _halted(goal: str) -> int:
     return 1
 
 
+def _quarantine_help(goal: str | None = None) -> None:
+    print("Inspect and release the sandbox record with ah quarantine.", file=sys.stderr)
+    if goal is not None:
+        print(f"Then run ah goal resume {goal}", file=sys.stderr)
+
+
 def _print_goal(settings: Settings, goal: str) -> int:
     from .supervisor import Supervisor
 
     status = Supervisor(settings).status(goal)
     print(f"goal {goal}: {status['phase']}" + (f" ({status['status']})" if status["status"] else ""))
+    if status["status"].startswith("blocked:sandbox_quarantine:"):
+        _quarantine_help(goal)
     return 0 if status["phase"] == "ready" else 1
 
 
+@pipeline_sigterm(stop_goal)
 def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
     from .core.graph import LeaseLost
     from .supervisor import StartRefused, Supervisor
@@ -631,6 +645,10 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
             return 0
         goal = supervisor.resume(args.id, announce=lambda: print(
             "resuming: finished attempts are merged again; attempts still running are discarded and re-run as N+1"))
+    except gitops.SandboxQuarantineError as exc:
+        print(f"ah goal: {exc}", file=sys.stderr)
+        _quarantine_help(args.id)
+        return 2
     except (StartRefused, gitops.GitError) as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
         if isinstance(exc, gitops.GitError) and supervisor.resumable(args.id):
@@ -873,10 +891,7 @@ def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
 
             webbrowser.open(url)
     if args.once:
-        found = service.poll_github() if not args.no_github else 0
-        handled = 0
-        while service.tick():
-            handled += 1
+        found, handled = service.run_once(github=not args.no_github)
         print(f"{found} new GitHub event(s); {handled} batch(es) handled")
         return 0
     service.run_forever(poll_seconds=args.poll, github=not args.no_github)

@@ -624,20 +624,15 @@ registry.
 - Verification also runs on the integration result (§7). Extra problems a verifier finds are
   tagged `found_in_verify`.
 
-**Tests outside the sandbox.** Refused by default. A project opts in only in the user layer,
-keyed per project (`[projects."<id>".tests] unsandboxed = true` or `network = true`); a repo layer
-cannot opt in. Without a sandbox, the outcome is `blocked` unless the caller is a foreground `ah do`
-with the opt-in (or this run's approval): the opt-in is **not honoured** by the supervisor, goal
-resume, `ah serve` or MCP jobs, so for orchestrate it is `blocked` with the key set too. The gate is
-enforced in `pipeline._run_test_command` (`core/hostexec.py`) for every caller: the baseline, node tests,
-integration and `final_verify`. `execute` checks it before the baseline, so a coding node ends
-`env_blocked` with no model call. The per-run approval that `ah do` can ask for is never available to
-the supervisor, goal resume or `ah serve`, with `[tests] baseline = false` too (the preflight is separate from
-the baseline), and `integrate.merge_node` and `integrate.final_verify` end `blocked` (a node `env_blocked`, the
-goal `partial` with `final_tests:blocked`), never `passed`. (An MCP job runs `ah do` too, but it never runs
-host tests either: with a project test command it ends `blocked` at once, with no approval row and no model
-call, and it never takes the opt-in; `ah approve` refuses an MCP surface. Run `ah do` in your own terminal.
-`ah serve` denies interpreters, script runners and test runners in chat sessions.) The user-layer key is the
+**Tests outside the sandbox.** Only a foreground `ah do --host-tests` can use a per-run approval or the
+user-layer opt-in `[projects."<id>".tests] unsandboxed = true`. The supervisor, goal resume, `ah serve`
+and MCP jobs use `testbox.run` through `pipeline._run_test_command` for configured tests. The goal baseline,
+node tests, integration and final verification report `blocked` without a working sandbox. The preflight
+still runs with `[tests] baseline = false` and ends a coding node `env_blocked` before any model call.
+A quarantine halts the goal. Inspect and release the record with `ah quarantine`, then run
+`ah goal resume <id>`. Resume counts the model calls of an attempt it discards, but not one that its last owner
+is still waiting for. The service sandboxes CI fix and ship tests and denies interpreters, script runners
+and test runners in chat sessions. The user-layer key is the
 absolute path of the main checkout (`ah doctor` prints it). The tty / typed-id confirmation of `ah do`'s
 approval is same-user trust, not proof that a human approved (a process running as you can always reach the
 approval store, and the tty check cannot tell a person from a program that owns your terminal): against an
@@ -1008,9 +1003,8 @@ Deviations from the design above:
   `__pycache__` cannot survive into a later merge. Kept: every `[worktree] link` entry (normalised:
   `./data/` is `data`) and every entry of the user-layer list `[supervisor] keep_ignored` (default
   `[".venv", "node_modules"]`; a repository value is ignored with a warning). `clean` does not follow
-  symlinks, so link targets are never touched. Residual risk: a kept directory can still be poisoned by
-  the tests until they run sandboxed (S3). Tests themselves are `blocked` in every unattended path, with
-  or without the user-layer opt-in (see "Tests outside the sandbox").
+  symlinks, so link targets are never touched. Sandboxed tests can still modify kept directories inside
+  the writable worktree. A quarantined worktree stays in place until the record is released.
 - **History that cannot be checked.** Raw diff and log calls between trees or against the index pass
   `--ignore-submodules=none` (never a comparison with the work tree: those pass `=all`, see DESIGN "Submodules"), git runs
   with `GIT_NO_REPLACE_OBJECTS=1`, and a node is `needs_human` (`history_unverifiable:<node>`) when the
@@ -1077,8 +1071,8 @@ Deviations from the design above:
   puts the fix node in `needs_human`. A start that fails before the nodes exist removes the goal row
   and the worktree and branch it created. `needs_human` stays terminal (a decision for a person).
 - **Lease options.** `[supervisor] heartbeat_seconds` must be positive and less than `lease_seconds`
-  (checked at start and resume), and any error while renewing the lease, not only a lost fence,
-  stops the runner.
+  (checked at start and resume). The supervisor renews the lease from the claim through the goal baseline
+  and the rest of the run. Any renewal error stops the runner and cancels a running test.
 
 ## Resolved review issues
 

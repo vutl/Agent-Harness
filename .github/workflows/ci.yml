@@ -38,7 +38,7 @@ jobs:
           echo "UV_PYTHON_INSTALL_DIR=$(uv python dir)" >> "$GITHUB_ENV"
           bundle="$(mktemp -d "$RUNNER_TEMP/ah-test-bundle.XXXXXX")"
           uv venv --python "$base_python" "$bundle"
-          uv pip install --python "$bundle/bin/python" pytest
+          uv pip install --python "$bundle/bin/python" pytest .
           mkdir -p "$bundle/node_modules/testbox-dep"
           echo 'module.exports = "bundle";' > "$bundle/node_modules/testbox-dep/index.js"
           echo "AH_TESTBOX_BUNDLE=$bundle" >> "$GITHUB_ENV"
@@ -70,7 +70,7 @@ jobs:
 
           raise SystemExit(pytest.main(
               ["-vv", "-rf", "-m", "seatbelt", "tests/test_seatbelt.py", "tests/test_testbox.py",
-               "tests/test_do_seatbelt.py"],
+               "tests/test_do_seatbelt.py", "tests/test_orchestrate_seatbelt.py"],
               plugins=[RequireProbes()],
           ))
           PY
@@ -78,8 +78,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           if [ "$RUNNER_OS" = macOS ]; then
-            uv run --with pytest python -m pytest -q -m 'not seatbelt'
+            AH_TEST_RESULTS="$RUNNER_TEMP/unit.jsonl" uv run --with pytest python -m pytest -q -m 'not seatbelt'
           else
             uv run --with pytest python -m pytest -q -rs
           fi
+      - name: This suite inside the sandbox
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: uv run python tests/own_suite.py "$RUNNER_TEMP/unit.jsonl"
       - run: uv run --with ruff ruff check src tests examples

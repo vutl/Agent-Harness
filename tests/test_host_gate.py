@@ -24,7 +24,7 @@ from agent_harness.core import hostexec
 from agent_harness.core.events import EventStore
 from conftest import git
 
-pytestmark = pytest.mark.host_gate  # no user-layer opt-in is assumed here
+pytestmark = [pytest.mark.host_gate, pytest.mark.usefixtures("no_sandbox")]
 
 APPROVE = json.dumps({"verdict": "approve", "issues": []})
 SRC = Path(__file__).resolve().parents[1] / "src" / "agent_harness"
@@ -752,10 +752,10 @@ def test_goal_baseline_merge_and_final_verify_are_blocked_with_the_opt_in(repo, 
     assert integrate.goal_baseline(settings, cwd, "sha", tmp_path / "logs")["outcome"] == "blocked"
     supervisor, goal, ctx, node_row, attempt = unsafe_setup(settings, repo, put("src/ok.txt"))
     result = integrate.merge_node(ctx, node_row, attempt)
-    assert result.status == "blocked" and "unsandboxed" in result.detail
+    assert result.status == "blocked" and "no sandbox backend available" in result.detail
     assert supervisor.store.node(goal, "a")["status"] == "env_blocked"
     outcome, summary = integrate.final_verify(ctx)
-    assert outcome == "blocked" and "unsandboxed" in summary
+    assert outcome == "blocked" and "no sandbox backend available" in summary
     assert not sentinel.exists()
 
 
@@ -945,6 +945,7 @@ def test_mcp_do_job_is_blocked_at_once_and_the_slot_frees(gated, monkeypatch, ca
     assert store_of(gated.settings).approvals(None) == []
 
 
+@pytest.mark.outside_sandbox("the start time of another process")
 def test_cancelling_an_mcp_job_expires_its_approval_and_frees_the_slot(gated, monkeypatch):
     settings, job = gated.settings, "do-cancel-wait"
     jobs.start(settings, job, "do", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=gated.repo)

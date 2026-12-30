@@ -19,7 +19,7 @@ import pytest
 
 from agent_harness import config, gitops, testbox, web
 from agent_harness.core import hostexec, sandbox
-from conftest import git, make_run
+from conftest import git, make_run, use_account_home
 
 _ENV = set("""
 PATH HOME TMPDIR LANG TERM USER LOGNAME
@@ -48,12 +48,6 @@ class Box:
 
     def run(self, *argv):
         return testbox.run(self.settings, self.tree, argv)
-
-
-def use_account_home(monkeypatch, home):  # tests never use the real one: execution records are kept there
-    monkeypatch.setenv("HOME", str(home))
-    account = SimpleNamespace(pw_dir=str(home))
-    monkeypatch.setattr(testbox, "pwd", SimpleNamespace(getpwuid=lambda uid: account))
 
 
 @pytest.fixture(autouse=True)
@@ -232,6 +226,7 @@ def test_harness_directory_is_the_one_that_was_checked(tmp_path, monkeypatch):
     assert not (base / "own").exists() and not (base / "elsewhere").exists()
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_worktree_created_during_preparation_must_not_be_readable(box, tmp_path, monkeypatch):
     tool = put(tmp_path.resolve() / "tools" / "sdk" / "file").parent
     box.configure(toolchain_roots=[str(tool)])
@@ -246,6 +241,7 @@ def test_worktree_created_during_preparation_must_not_be_readable(box, tmp_path,
     assert not testbox._remove_scratch(prepared.scratch)
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_configured_paths_expand_the_home_directory(box):
     # Read as a relative path, "~/private" would protect a directory of that name in the checkout, and nothing else.
     put(box.home / "tools" / "sdk" / "file")
@@ -614,6 +610,7 @@ def test_credential_locations_become_deny_roots(box, tmp_path, monkeypatch):
             testbox.prepare(box.settings, box.tree, ("true",))
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_toolchain_derivation_from_synthetic_layouts(box, tmp_path, monkeypatch):
     area = tmp_path.resolve() / "tools"
     brew = area / "brew"
@@ -669,6 +666,7 @@ def test_toolchain_derivation_from_synthetic_layouts(box, tmp_path, monkeypatch)
             testbox._toolchain({"toolchain_roots": [str(path)]}, scope, "", None)
 
 
+@pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
 def test_exact_environment_and_pinned_git_grants(box, tmp_path, monkeypatch):
     pin = gitops.pin_for(box.tree)
     assert pin is not None

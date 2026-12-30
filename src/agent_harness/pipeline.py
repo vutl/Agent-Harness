@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ from . import failed_tests, gitops, redact, testbox
 from .config import PACKAGE_DIR, Settings
 from .config import tests_timeout as tests_timeout
 from .core import hostexec, sandbox
+from .core.graph import LeaseLost
 from .engines import (
     BudgetExhausted,
     QuotaExhausted,
@@ -161,13 +162,11 @@ def test_state(settings: Settings, passed: bool, override: str | None = None) ->
 
 
 def tests_state_of(settings: Settings, result: Any, override: str | None = None) -> str:
-    """``blocked | passed | failed | not configured`` for a ``run_tests`` result. A result blocked by the
-    host-test policy is ``blocked``, never ``passed`` or ``failed``."""
+    """``blocked | passed | failed | not configured`` for a ``run_tests`` result. Tests that a policy blocked or
+    whose command could not run are ``blocked``, never ``passed`` or ``failed``."""
     if not tests_command(settings, override):
         return "not configured"
-    if getattr(result, "policy", False):
-        return "blocked"
-    return "passed" if result[0] else "failed"
+    return outcome_of(result)
 
 
 def format_tests(status: str = "unknown", summary: str = "") -> str:
@@ -261,9 +260,10 @@ class TestRun(tuple):
 @dataclass
 class _TestCancellation:
     signum: int | None = None
+    caller: sandbox.Cancellation | None = None
 
     def is_set(self) -> bool:
-        return self.signum is not None
+        return self.signum is not None or (self.caller is not None and self.caller.is_set())
 
 
 class _SandboxInterrupted(KeyboardInterrupt):
@@ -279,14 +279,18 @@ def _stop_pipeline(signum: int, _frame: Any) -> None:
     raise _PipelineTerminated(128 + signum)
 
 
+def stop_goal(signum: int, frame: Any) -> None:
+    _stop_pipeline(signum, frame)
+
+
 @contextmanager
-def pipeline_sigterm() -> Iterator[None]:
+def pipeline_sigterm(handler: Callable[[int, Any], None] = _stop_pipeline) -> Iterator[None]:
     if (threading.current_thread() is not threading.main_thread()
-            or signal.getsignal(signal.SIGTERM) is _stop_pipeline):
+            or signal.getsignal(signal.SIGTERM) is handler):
         yield
         return
 
-    previous = signal.signal(signal.SIGTERM, _stop_pipeline)
+    previous = signal.signal(signal.SIGTERM, handler)
     previous = previous if previous is not None else signal.SIG_DFL
     try:
         try:
@@ -300,13 +304,18 @@ def pipeline_sigterm() -> Iterator[None]:
 
 
 @contextmanager
-def _sandbox_signals() -> Iterator[_TestCancellation]:
-    cancel = _TestCancellation()
+def _sandbox_signals(caller: sandbox.Cancellation | None = None) -> Iterator[_TestCancellation]:
+    cancel = _TestCancellation(caller=caller)
     if threading.current_thread() is not threading.main_thread():
         yield cancel
         return
 
-    def request(signum: int, _frame: Any) -> None:
+    term: tuple[int, Any] | None = None
+
+    def request(signum: int, frame: Any) -> None:
+        nonlocal term
+        if cancel.signum is None and signum == signal.SIGTERM:
+            term = signum, frame
         if cancel.signum is None or signum == signal.SIGINT:
             cancel.signum = signum
 
@@ -315,11 +324,23 @@ def _sandbox_signals() -> Iterator[_TestCancellation]:
             previous = signal.SIG_IGN  # The pipeline still has to record the cancellation.
         signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
 
-    with ExitStack() as handlers:
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            previous = signal.signal(signum, request)
-            handlers.callback(restore, signum, previous)
-        yield cancel
+    previous_term = signal.getsignal(signal.SIGTERM)
+    failed = False
+    try:
+        with ExitStack() as handlers:
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                previous = signal.signal(signum, request)
+                handlers.callback(restore, signum, previous)
+            yield cancel
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if term is not None and callable(previous_term) and previous_term is not _stop_pipeline:
+            with suppress(BaseException) if failed else nullcontext():
+                previous_term(*term)
+            if failed:
+                signal.signal(signal.SIGTERM, previous_term)
 
 
 def _test_diagnostic(redactor: redact.Redactor, text: object) -> str:
@@ -396,7 +417,8 @@ def _sandbox_outcome(result: sandbox.ExecResult, log: Path, timeout: float, *,
 
 
 def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | None = None, *,
-                      sandbox_tests: bool = False, run: Run | None = None, phase: str = "round") -> TestOutcome:
+                      sandbox_tests: bool = False, run: Run | None = None, phase: str = "round",
+                      cancel: sandbox.Cancellation | None = None) -> TestOutcome:
     command = tests_command(settings, override)
     if not command:
         log.write_text("no test command configured\n", encoding="utf-8")
@@ -406,38 +428,42 @@ def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | 
         start = time.time()
         started = time.monotonic()
         execution_id = secrets.token_hex(16)
-        try:
-            with _sandbox_signals() as cancel:
-                result = testbox.run(settings, cwd, command, execution_id=execution_id, cancel=cancel,
+        with _sandbox_signals(cancel) as cancellation:
+            try:
+                result = testbox.run(settings, cwd, command, execution_id=execution_id, cancel=cancellation,
                                      log=run.test_log if run else None)
-        except (Exception, KeyboardInterrupt) as exc:
-            if run:
-                status = "cancelled" if isinstance(exc, KeyboardInterrupt) else "blocked"
+            except (Exception, KeyboardInterrupt) as exc:
+                status = "cancelled" if cancellation.is_set() or isinstance(exc, KeyboardInterrupt) else "blocked"
                 result = sandbox.ExecResult(status, reason=_test_diagnostic(redactor, exc),
-                                            execution_id=execution_id, duration=time.monotonic() - started)
-                run.audit_sandbox(phase, command, cwd, start, result)
-            raise
-        if cancel.is_set() and not result.quarantined:
-            result = replace(result, status="cancelled")
-        reason = _test_diagnostic(redactor, result.reason)
-        audit_result = replace(result, reason=reason, execution_id=result.execution_id or execution_id)
-        audit_failed = run is not None and not run.audit_sandbox(phase, command, cwd, start, audit_result)
-        if run and result.backend and (result.status in ("completed", "timeout") or result.exit_code is not None):
-            location = f"sandbox ({result.backend})"
-            run.meta(tests_location=location)
-            run.log(f"tests ran in {location}")
-        outcome = _sandbox_outcome(result, log, tests_timeout(settings), redactor=redactor, reason=reason,
-                                   audit_failed=audit_failed)
-        if result.quarantined:
-            if not result.admitted:
-                try:
-                    gitops.check_quarantine(cwd)
-                except gitops.SandboxQuarantineError as exc:
-                    raise gitops.SandboxQuarantineError(_test_diagnostic(redactor, exc)) from None
-            raise gitops.SandboxQuarantineError(outcome.summary)
-        if cancel.signum == signal.SIGINT:
-            raise _SandboxInterrupted(outcome.summary)
-        return outcome
+                                            execution_id=execution_id, duration=time.monotonic() - started,
+                                            quarantined=isinstance(exc, gitops.SandboxQuarantineError))
+                if run:
+                    run.audit_sandbox(phase, command, cwd, start, result)
+                with suppress(OSError):
+                    _sandbox_outcome(result, log, tests_timeout(settings), redactor=redactor)
+                raise
+            if cancellation.is_set() and not result.quarantined:
+                result = replace(result, status="cancelled")
+            reason = _test_diagnostic(redactor, result.reason)
+            audit_result = replace(result, reason=reason, execution_id=result.execution_id or execution_id)
+            audit_failed = run is not None and not run.audit_sandbox(phase, command, cwd, start, audit_result)
+            ran = result.status in ("completed", "timeout") or result.exit_code is not None
+            if run and result.backend and (ran or (cancellation.signum == signal.SIGTERM and result.admitted)):
+                location = f"sandbox ({result.backend})"
+                run.meta(tests_location=location)
+                run.log(f"tests ran in {location}")
+            outcome = _sandbox_outcome(result, log, tests_timeout(settings), redactor=redactor, reason=reason,
+                                       audit_failed=audit_failed)
+            if result.quarantined:
+                if not result.admitted:
+                    try:
+                        gitops.check_quarantine(cwd)
+                    except gitops.SandboxQuarantineError as exc:
+                        raise gitops.SandboxQuarantineError(_test_diagnostic(redactor, exc)) from None
+                raise gitops.SandboxQuarantineError(outcome.summary)
+            if cancellation.signum == signal.SIGINT:
+                raise _SandboxInterrupted(outcome.summary)
+            return outcome
     if settings.root is None or cwd.resolve() != settings.root.resolve():
         gitops.check_quarantine(cwd)
     allowed = hostexec.permission(settings, command, cwd)
@@ -472,13 +498,18 @@ def _test_summary(output: str, code: int) -> str:
     return summary.strip() or f"exit code {code}"
 
 
-def run_tests_outcome(settings: Settings, cwd: Path, log: Path, override: str | None = None) -> TestOutcome:
-    return _run_test_command(settings, cwd, log, override)
+def run_tests_outcome(settings: Settings, cwd: Path, log: Path, override: str | None = None, *,
+                      sandbox_tests: bool = False, run: Run | None = None, phase: str = "round",
+                      cancel: sandbox.Cancellation | None = None) -> TestOutcome:
+    return _run_test_command(settings, cwd, log, override, sandbox_tests=sandbox_tests, run=run, phase=phase,
+                             cancel=cancel)
 
 
 def run_tests(settings: Settings, cwd: Path, log: Path, override: str | None = None, *,
-              sandbox_tests: bool = False, run: Run | None = None, phase: str = "round") -> TestRun:
-    result = _run_test_command(settings, cwd, log, override, sandbox_tests=sandbox_tests, run=run, phase=phase)
+              sandbox_tests: bool = False, run: Run | None = None, phase: str = "round",
+              cancel: sandbox.Cancellation | None = None) -> TestRun:
+    result = _run_test_command(settings, cwd, log, override, sandbox_tests=sandbox_tests, run=run, phase=phase,
+                               cancel=cancel)
     return TestRun(result.outcome in ("passed", "not_configured"), result.summary, result.outcome, result.policy,
                    result.complete)
 
@@ -707,13 +738,20 @@ def _next_round(run_dir: Path) -> int:
     return highest + 1
 
 
+def _check_test_cancel(cancel: sandbox.Cancellation | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise LeaseLost("goal lease lost")
+
+
 def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
                              tests_override: str | None, *, sandbox_tests: bool = False,
-                             run: Run | None = None) -> tuple[bool, str]:
+                             run: Run | None = None, cancel: sandbox.Cancellation | None = None) -> TestRun:
+    _check_test_cancel(cancel)
     root = gitops._root(settings)
     wt_dir = settings.state_dir / "wt"
     wt_dir.mkdir(parents=True, exist_ok=True)
-    temp_root = Path(tempfile.mkdtemp(prefix="base-", dir=wt_dir))
+    prefix = f"base-{run.id}-" if run is not None else "base-"  # the run that a quarantine there belongs to
+    temp_root = Path(tempfile.mkdtemp(prefix=prefix, dir=wt_dir))
     sample_wt = temp_root / "wt"
     gitops.check_quarantine(sample_wt)
     linked: list[str] = []
@@ -727,7 +765,7 @@ def _sample_baseline_on_base(settings: Settings, base: str, base_log: Path,
                 target.symlink_to(source)
                 linked.append(relative)
         return run_tests(settings, sample_wt, base_log, tests_override,
-                         sandbox_tests=sandbox_tests, run=run, phase="baseline")
+                         sandbox_tests=sandbox_tests, run=run, phase="baseline", cancel=cancel)
     except gitops.SandboxQuarantineError:
         quarantined = True
         raise
@@ -774,18 +812,20 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             resume_worktree: Path | None = None,
             on_child: Callable[[int], None] | None = None, write_git: bool = True,
             token_cap: int | None = None, baseline_ref: str | None = None,
-            stop_on_blocked: bool = False, sandbox_tests: bool = False) -> ExecOutcome:
+            stop_on_blocked: bool = False, sandbox_tests: bool = False,
+            cancel: sandbox.Cancellation | None = None) -> ExecOutcome:
     """Executor → tests → review rounds in a worktree.
 
     The executor never gets write access to the repository's common ``.git`` (``write_git`` is kept for the
-    callers' signature; the harness always commits). A test command runs only when the host-test policy
-    allows it (``core.hostexec``); otherwise the run ends ``blocked`` before any model call. ``token_cap`` bounds
+    callers' signature; the harness always commits). The test runner must be available and allowed before
+    any model call, or the run ends ``blocked``. ``token_cap`` bounds
     the quota tokens of all calls: nothing is spawned once it is spent. ``baseline_ref`` samples the
     failing-test baseline on that ref instead of on the worktree's base. ``stop_on_blocked`` ends the
     run with status ``blocked`` when the test command cannot be run at all (exit 126/127); without it
     such a result is an ordinary failed test run, as it always was (``ah do``: a task may create the
     very script the test command runs).
     """
+    _check_test_cancel(cancel)
     meta_path = run.dir / "run.json"
     existing_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
     root = gitops._root(settings)
@@ -842,7 +882,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         commits = gitops.git("log", "--oneline", f"{base}..HEAD", cwd=worktree)
         run.meta(status=final, tests_status=tests_status)
         run.log(f"status: {final}; branch {resolved_branch} in {worktree}")
-        host_lines = hostexec.report_lines()
+        host_lines = [] if sandbox_tests else hostexec.report_lines()
         if host_lines and (grant := hostexec.current_grant()) is not None:
             run.meta(host_tests="approved_ran", host_tests_approval=grant.approval)
         run.finish(["", "## Commits", "", commits or "(none)"] + (["", *host_lines] if host_lines else []))
@@ -910,6 +950,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     baseline: set[str] = set()
     checked_tree = False
     test_kwargs = {"sandbox_tests": True, "run": run} if sandbox_tests else {}
+    if cancel is not None:
+        test_kwargs["cancel"] = cancel
     if command and settings.section("tests").get("baseline", True):
         base_log = run.dir / "tests.base.log"
         baseline_base = baseline_sha or base
@@ -930,6 +972,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                 phase = {"phase": "baseline"} if sandbox_tests else {}
                 base_result = run_tests(settings, worktree, base_log, tests_override, **phase, **test_kwargs)
                 checked_tree = True
+            _check_test_cancel(cancel)
             base_passed, base_summary = base_result
             base_outcome = outcome_of(base_result)
             if base_outcome == "blocked" and not stop_on_blocked and not getattr(base_result, "policy", False):
@@ -948,11 +991,13 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                           " (its output does not name every failure, so it excuses none)")
                 run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block{reason}")
 
-    def check_policy() -> ExecOutcome | None:
+    def check_policy(*, backend: bool = False) -> ExecOutcome | None:
         if not sandbox_tests or not command:
             return None
         start = time.time()
         try:
+            if backend and (unavailable := sandbox.unavailable_reason()):
+                raise testbox.PolicyRefused(unavailable)
             testbox.preflight(settings, worktree, command, log=run.test_log)
         except (testbox.PolicyRefused, gitops.SandboxQuarantineError) as exc:
             reason = _test_diagnostic(run.redactor, exc)
@@ -964,7 +1009,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             return tests_blocked(reason, f"BLOCKED — {reason}", policy=True)
         return None
 
-    if not checked_tree and (refusal := check_policy()):
+    if not checked_tree and (refusal := check_policy(backend=True)):  # no test ran in this tree yet
         return refusal
     role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
 
@@ -973,6 +1018,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         return {**role_kwargs, **({"max_tokens": left} if left is not None else {})}
 
     for round_number in range(start_round, start_round + max_rounds + 1):
+        _check_test_cancel(cancel)
         left = tokens_left()
         if left is not None and left <= 0:
             run.log("token budget spent; not starting another executor call")
@@ -988,6 +1034,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         call_usages.append(result.usage)
         executor_calls += 1
         record_calls()
+        _check_test_cancel(cancel)  # a lease lost during the call: commit nothing
         run.save(f"execute.r{round_number}.md", result.text)
         if result.capped:
             run.log("executor call stopped at the token cap")
@@ -1000,6 +1047,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         stage_and_commit(settings, worktree, f"harness {run.id}: round {round_number}", run)
         test_log = run.dir / f"tests.r{round_number}.log"
         test_result = run_tests(settings, worktree, test_log, tests_override, **test_kwargs)
+        _check_test_cancel(cancel)
         passed, summary = test_result
         outcome = outcome_of(test_result)
         if outcome == "blocked" and not stop_on_blocked and not getattr(test_result, "policy", False):
@@ -1048,6 +1096,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             call_usages.append(call.usage)
             reviewer_calls += 1
             record_calls()
+            _check_test_cancel(cancel)  # no second call after an invalid answer either
 
         try:
             review_call, review = review_with_retry(

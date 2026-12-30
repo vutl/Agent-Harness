@@ -1,22 +1,61 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agent_harness import config, gitops
-from agent_harness.core import hostexec
+from agent_harness import config, gitops, testbox
+from agent_harness.core import hostexec, sandbox
+
+# Where tests/own_suite.py reads what became of each test. Absolute now, because tests change the directory.
+RESULTS = os.path.abspath(os.environ["AH_TEST_RESULTS"]) if os.environ.get("AH_TEST_RESULTS") else None
+
+if os.environ.get("AH_TEST_IN_SANDBOX"):
+    # Apple's /usr/bin/git only starts Xcode's, which it does not find there with the bare environment it is given.
+    gitops._HOST_GIT = shutil.which("git")
+
+
+def record_result(*line):
+    if RESULTS:
+        with open(RESULTS, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(line) + "\n")
+
+
+def pytest_collection_finish(session):
+    for item in session.items:
+        record_result(item.nodeid, "collected", item.get_closest_marker("outside_sandbox") is not None)
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" or report.outcome != "passed":
+        errors = [line[1:].strip() for line in report.longreprtext.splitlines() if line.startswith("E ")]
+        record_result(report.nodeid, report.outcome, " ".join(errors)[:300])
 
 
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def use_account_home(monkeypatch, home):
+    """``home`` is the home directory of the account and of HOME: the sandbox keeps its execution records there."""
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(testbox, "pwd", SimpleNamespace(getpwuid=lambda uid: SimpleNamespace(pw_dir=str(home))))
+
+
 @pytest.fixture(autouse=True)
-def isolated_home(tmp_path, monkeypatch):
+def account_home(tmp_path_factory, monkeypatch):
+    """No test reads or writes the real home, nor depends on the git identity in it."""
+    home = tmp_path_factory.mktemp("account").resolve()
+    (home / ".gitconfig").write_text("[user]\n\tname = Test\n\temail = test@example.com\n")
+    use_account_home(monkeypatch, home)
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch, account_home):
     home = tmp_path / "harness-home"
     monkeypatch.setenv("AGENT_HARNESS_HOME", str(home))
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
@@ -59,11 +98,33 @@ def tty(monkeypatch):
 @pytest.fixture
 def foreground(tty):
     """The calling test runs as a foreground ``ah do`` would (``foreground_run`` on this thread, a terminal present),
-    so the opt-in is honoured and a test command runs. A stand-in for the real thing in tests of mechanics that
-    production runs only in a foreground ``ah do`` (or, for orchestrate, once the S3 sandbox exists); what is
-    blocked elsewhere is asserted in ``test_host_gate.py`` and wherever a test checks ``blocked`` itself."""
+    so the opt-in is honoured and a test command runs. Tests of the gate itself live in ``test_host_gate.py``."""
     with hostexec.foreground_run():
         yield
+
+
+@pytest.fixture
+def no_sandbox(monkeypatch):
+    monkeypatch.setattr(sandbox, "_backend", lambda: None)
+
+
+@pytest.fixture
+def stand_in_sandbox(monkeypatch):
+    def run(settings, worktree, command, *, execution_id=None, cancel=None, log=None):
+        if cancel is not None and cancel.is_set():
+            return sandbox.ExecResult("cancelled", backend="stand-in")
+        try:
+            result = subprocess.run(command, shell=True, cwd=worktree, capture_output=True,
+                                    env=hostexec.scrubbed_env(), timeout=config.tests_timeout(settings))
+        except subprocess.TimeoutExpired:
+            return sandbox.ExecResult("timeout", backend="stand-in", admitted=True)
+        output = result.stdout + result.stderr
+        return sandbox.ExecResult("completed", result.returncode, output, backend="stand-in", admitted=True,
+                                  bytes_seen=len(output))
+
+    monkeypatch.setattr(testbox, "run", run)
+    monkeypatch.setattr(testbox, "preflight", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sandbox, "unavailable_reason", lambda: "")
 
 
 @pytest.fixture
