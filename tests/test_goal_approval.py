@@ -238,7 +238,10 @@ def test_a_start_that_a_person_stopped_waits_for_a_person(sup_settings, monkeypa
     ({"phase": "parked", "lease_owner": None, "wake_at": 1001}, False),
     ({"phase": "halted", "lease_owner": None}, False),
     ({"phase": "halted", "lease_owner": "x", "lease_until": 900}, False),
-    ({"phase": "parked", "lease_owner": None, "wake_at": 999, "cancel_requested": 1000}, False),
+    ({"phase": "parked", "lease_owner": None, "wake_at": 1001, "cancel_requested": 1000}, True),  # nobody applied it
+    ({"phase": "run", "lease_owner": "x", "lease_until": 900, "cancel_requested": 890}, True),
+    ({"phase": "run", "lease_owner": "x", "lease_until": 1100, "cancel_requested": 890}, False),
+    ({"phase": "halted", "lease_owner": None, "cancel_requested": 890}, False),
     ({"phase": "ready", "lease_owner": None}, False),
 ])
 def test_due_goals_need_nobody(sup_settings, repo, state, due):  # noqa: F811
@@ -299,6 +302,7 @@ def test_a_lease_that_is_lost_each_time_is_for_a_person(sup_settings, monkeypatc
     with pytest.raises(g.FenceLost):
         boss.resume(goal, wait=True)
     assert len(starts) == supervisor.WAKES and boss.due() == [goal]
+    assert f"ah goal resume {goal}" in boss.events.notifications()[0]["body"]
 
 
 @pytest.mark.parametrize("wait", [True, False])
@@ -316,6 +320,23 @@ def test_a_shutdown_does_not_stop_a_goal_in_the_background(sup_settings, monkeyp
     assert boss.store.goal(goal)["phase"] == "ready"
 
 
+def test_a_cancel_that_a_dead_process_did_not_apply_is_applied(sup_settings, monkeypatch, started):  # noqa: F811
+    now = [1000.0]
+    boss = Supervisor(sup_settings, clock=lambda: now[0])
+    roles = Once(monkeypatch, lambda: (_ for _ in ()).throw(SystemExit(143)))
+    goal = boss.submit(ONE, approve=validate_graph(ONE, sup_settings).graph_hash)
+    with pytest.raises(SystemExit):
+        boss.resume(goal, wait=True)
+    assert boss.store.request_cancel(goal) and boss.due() == []  # the lease of the dead process still counts
+    now[0] += 10_000
+    assert boss.due() == [goal]
+    job = {"state": "cancelled", "started": 0, "cancel_requested": time.time() + 60, "log": "x"}
+    monkeypatch.setattr(jobs, "status", lambda settings, name: job if name.endswith(".r1") else None)
+    assert supervisor.wake(sup_settings, goal) == f"{goal}.r2"
+    boss.resume(goal, wait=True)
+    assert boss.store.goal(goal)["phase"] == "cancelled" and boss.due() == [] and len(roles.executors) == 1
+
+
 def test_what_counts_as_progress(repo, isolated_home, monkeypatch):
     settings, now, graph = no_waiting(repo), [1000.0], graph_of(node("a", ["a"]))
     boss = Supervisor(settings, clock=lambda: now[0])
@@ -329,6 +350,15 @@ def test_what_counts_as_progress(repo, isolated_home, monkeypatch):
     assert boss.store.goal(goal)["phase"] == "ready" and boss.store.progressed(goal) == 1501
 
 
+def test_a_goal_in_the_background_waits_for_the_quota_without_a_limit(repo, isolated_home, monkeypatch):
+    settings, now = no_waiting(repo), [1000.0]
+    boss = Supervisor(settings, clock=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+    Stops(monkeypatch, {0: quota(1500.0)})
+    goal = boss.submit(ONE, approve=validate_graph(ONE, settings).graph_hash)
+    boss.resume(goal, wait=True)
+    assert boss.store.goal(goal)["phase"] == "ready" and 1500 <= now[0] < 1502
+
+
 def test_a_goal_that_gets_somewhere_is_woken_again(sup_settings, started, monkeypatch):  # noqa: F811
     known = {f"g1.r{n}": {"state": "lost", "started": 100 * n, "log": f"log{n}"} for n in (1, 2, 3)}
     monkeypatch.setattr(jobs, "status", lambda settings, name: known.get(name))
@@ -339,6 +369,15 @@ def test_a_goal_that_gets_somewhere_is_woken_again(sup_settings, started, monkey
     known["g1.r4"]["state"] = "cancelled"
     monkeypatch.setattr(g.GraphStore, "progressed", lambda self, goal: 500)
     assert supervisor.wake(sup_settings, "g1") is None and len(started) == 1
+
+
+def test_a_cancelled_job_holds_its_goal_until_somebody_takes_it(sup_settings, started, monkeypatch):  # noqa: F811
+    boss, goal, _asked = waiting(sup_settings)
+    job = {"state": "cancelled", "started": 0, "cancel_requested": time.time(), "log": "x"}
+    monkeypatch.setattr(jobs, "status", lambda settings, name: job if name.endswith(".r1") else None)
+    assert supervisor.wake(sup_settings, goal) is None
+    boss.store.release(boss.store.claim(goal, "a person", 60))
+    assert supervisor.wake(sup_settings, goal) == f"{goal}.r2"
 
 
 def test_a_job_that_never_got_a_process_is_passed_over(sup_settings, started):  # noqa: F811

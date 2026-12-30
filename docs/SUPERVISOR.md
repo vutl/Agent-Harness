@@ -1208,8 +1208,9 @@ Deviations from the design above:
   was killed left at most a worktree and a branch at the base commit: they are removed and made again. A start that
   fails, or that the configuration refuses by now, leaves the goal `halted` with the reason.
   `ah orchestrate --graph FILE --approve HASH` still discards it; with `--detach` it is a goal like the others.
-- **Who goes on.** `Supervisor.due` lists the goals that need nobody: answered, parked with the quota back, or with an
-  expired lease, which only a dead process leaves. A goal that somebody stopped gave its lease up and is not one.
+- **Who goes on.** `Supervisor.due` lists the goals that need nobody: answered, parked with the quota back, with an
+  expired lease, which only a dead process leaves, or with a cancel request that no process has applied. A goal that
+  somebody stopped gave its lease up and is not one.
   `supervisor.wake` runs `ah goal resume <goal> --wait` as a background job `<goal>.r<N>`: one at a time, not within
   10 minutes of the last, and at most three without progress (a task that ended, or a stop to wait for quota); then a
   notification asks for a person. `ah approve`, `--detach` and every round of `ah serve` call it. The goal's lease
@@ -1233,7 +1234,7 @@ Deviations from the design above:
     both modes: the sandbox, the budget, the protected paths, and that nothing leaves the goal's branch.
 - Limits: a planning job holds the MCP server's job slot while it runs; all due goals start at the same time (S5 adds
   slots); write sets are compared with the main checkout as it is when the goal starts; an attempt that was cut off
-  counts as one of `max_attempts`.
+  counts as one of `max_attempts`; a goal whose background job was cancelled is not woken until somebody takes it.
 
 ## S2, part B: implemented
 

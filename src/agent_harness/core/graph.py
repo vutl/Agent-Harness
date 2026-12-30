@@ -415,7 +415,8 @@ class GraphStore:
                 if row is None:
                     raise KeyError(f"no goal {goal!r}")
                 if row["lease_owner"] is not None and row["lease_until"] is not None and row["lease_until"] > now:
-                    raise LeaseHeld(f"goal {goal} is leased until {row['lease_until']:.0f}")
+                    until = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["lease_until"]))
+                    raise LeaseHeld(f"goal {goal} is leased until {until}")
                 token = row["lease_token"] + 1
                 idle_since = row["lease_until"] if row["lease_owner"] is not None else row["idle_since"]
                 idle = max(0.0, now - idle_since) if idle_since is not None else 0.0
@@ -546,6 +547,10 @@ class GraphStore:
             rows = db.execute("SELECT * FROM node_events WHERE goal=?" + (" AND node=?" if node else "")
                               + " ORDER BY seq", (goal, node) if node else (goal,)).fetchall()
         return [_row(row, ("data",)) for row in rows]  # type: ignore[misc]
+
+    def claimed(self, goal: str) -> float:
+        """When somebody last took the goal's lease (0: nobody yet)."""
+        return max((event["ts"] for event in self.events(goal) if event["kind"] == "claim"), default=0.0)
 
     def progressed(self, goal: str) -> float:
         """When the goal last got somewhere: a task that ended, or a stop to wait for quota (0: not yet)."""
