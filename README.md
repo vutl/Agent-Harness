@@ -93,12 +93,13 @@ the pull request. `[tests] integrity = false` in your user config turns this off
 
 ## Orchestrate a task graph
 
-`ah orchestrate` runs a task graph you wrote and approved, one node at a time, on its own branch
+`ah orchestrate` proposes a task graph for a goal, and runs a graph you approved, one node at a time, on its own branch
 `<branch_prefix><goal>`. Your base branch is never written. Governance (the model allowlist
 `[models] allowed`, `[supervisor]` and its `budget`) lives in your user config.
 
 ```bash
-ah orchestrate --graph g.json --dry-run          # validate; print nodes, added edges, budget and graph_hash
+ah orchestrate "add rate limiting to the API"    # plan, validate and review a graph; print it; start nothing
+ah orchestrate --graph g.json --dry-run          # validate; print nodes, added edges, budget, estimate and graph_hash
 ah orchestrate --graph g.json --approve <hash>   # run it (without the right hash: exit 2, nothing runs)
 ah goal status <goal> [--json]
 ah goal resume <goal>                            # continue after a halt, a crash or an empty quota
@@ -107,6 +108,12 @@ ah ship <goal>                                   # pull request, CI and review f
 ah merge <goal>                                  # or merge a ready goal into the local base branch
 ah clean <goal>                                  # remove its worktree
 ```
+
+With a goal, the planner splits it into as few tasks as do the job, the harness validates the answer, and another
+model reviews it. Read the printed graph, then run the command in the last line. Without a valid graph that the
+reviewer approved, the command says why and exits 2. The estimate gives executor and reviewer calls, and quota tokens
+from your own measured calls of the last 60 days ("unknown" with fewer than 3 per role). You can also write the graph
+yourself:
 
 ```json
 {"goal_summary": "add rate limiting", "contract": "no new dependencies",

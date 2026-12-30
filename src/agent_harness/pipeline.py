@@ -669,6 +669,30 @@ def research(settings: Settings, question: str, *, run: Run, context: str = "") 
     return result.text if result.ok else ""
 
 
+def ask_planner(settings: Settings, planner: str, text: str, *, run: Run, schema: Path | None = None) -> Any:
+    """The planner's answer, or ``None`` (logged) when no planner is available or its call failed."""
+    try:
+        result = run_role(settings, planner, text, schema=schema, log_dir=run.dir, wait_for_quota=False)
+    except QuotaExhausted as exc:
+        run.log(f"no planner available: {exc}")
+        return None
+    if not result.ok:
+        run.log(f"planner {result.role} failed; see {result.log_path}")
+        return None
+    return result
+
+
+def review_draft(settings: Settings, name: str, text: str, *, run: Run, round_number: int) -> dict[str, Any]:
+    """The verdict of the ``plan_review`` role. It and the replies are saved as ``<name>.r<N>.*``."""
+    call, verdict = review_with_retry(
+        lambda review_prompt: run_role(settings, "plan_review", review_prompt, schema=VERDICT_SCHEMA, log_dir=run.dir,
+                                       wait_for_quota=False),
+        text, on_invalid=lambda reply: run.save(f"{name}.r{round_number}.invalid.txt", reply))
+    run.save(f"{name}.r{round_number}.raw.txt", call.text)
+    run.save(f"{name}.r{round_number}.json", json.dumps(verdict, indent=1))
+    return verdict
+
+
 def make_plan(settings: Settings, task: str, *, run: Run, planner: str, max_rounds: int,
               research_brief: str = "") -> str | None:
     feedback = ""
@@ -677,24 +701,15 @@ def make_plan(settings: Settings, task: str, *, run: Run, planner: str, max_roun
         if research_brief else ""
     plan_rounds = int(settings.section("pipeline").get("plan_rounds", 2))
     for round_number in range(1, plan_rounds + 1):
-        try:
-            result = run_role(settings, planner, prompt("plan", settings, task=task, feedback=feedback,
-                                                        research=research_block),
-                              log_dir=run.dir, wait_for_quota=False)
-        except QuotaExhausted as exc:
-            run.log(f"no planner available: {exc}")
-            return None
-        if not result.ok:
-            run.log(f"planner {result.role} failed; see {result.log_path}")
+        result = ask_planner(settings, planner, prompt("plan", settings, task=task, feedback=feedback,
+                                                       research=research_block), run=run)
+        if result is None:
             return None
         plan = result.text
         run.save(f"plan.r{round_number}.md", plan)
         try:
-            review_call, review = review_with_retry(
-                lambda text: run_role(settings, "plan_review", text, schema=VERDICT_SCHEMA, log_dir=run.dir,
-                                      wait_for_quota=False),
-                prompt("plan_review", settings, task=task, plan=plan),
-                on_invalid=lambda text, n=round_number: run.save(f"plan_review.r{n}.invalid.txt", text))
+            review = review_draft(settings, "plan_review", prompt("plan_review", settings, task=task, plan=plan),
+                                  run=run, round_number=round_number)
         except BudgetExhausted:
             run.save("plan.md", plan)
             run.log("plan saved unreviewed")
@@ -705,8 +720,6 @@ def make_plan(settings: Settings, task: str, *, run: Run, planner: str, max_roun
             run.save("plan.md", plan)
             run.log(f"plan review unavailable ({exc}); plan saved unreviewed, stopping")
             return None
-        run.save(f"plan_review.r{round_number}.raw.txt", review_call.text)
-        run.save(f"plan_review.r{round_number}.json", json.dumps(review, indent=1))
         issues = blocking(review)
         run.log(f"plan round {round_number} ({result.role}): {review.get('verdict')}, {len(issues)} blocking")
         if approved(review):

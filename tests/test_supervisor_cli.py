@@ -102,8 +102,8 @@ def test_partial_goal_exits_1(repo, isolated_home, tmp_path, monkeypatch, capsys
 
 
 def test_without_graph_and_with_invalid_graph_exit_2(cli_repo, tmp_path, capsys):
-    assert ah("orchestrate", "do something") == 2
-    assert "S2" in capsys.readouterr().err
+    assert ah("orchestrate") == 2  # with a goal and no graph it plans one: test_planner.py
+    assert "--graph" in capsys.readouterr().err
     bad = write_graph(tmp_path, graph_of(node("a", [".github/workflows/x.yml"])))
     assert ah("orchestrate", "--graph", bad, "--dry-run") == 2
     assert "invalid graph" in capsys.readouterr().err
