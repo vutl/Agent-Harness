@@ -1576,10 +1576,13 @@ def test_usage_carried_by_an_exhaustion_exception_is_added_to_the_goal(repo, iso
 
 
 def test_exhaustion_without_usage_adds_nothing(repo, isolated_home, monkeypatch):
-    monkeypatch.setattr(pipeline, "execute", lambda settings, **kw: (_ for _ in ()).throw(
-        engines.QuotaExhausted("no account")))
+    def stop(*args, **kwargs):
+        raise engines.QuotaExhausted("no account")
+
+    monkeypatch.setattr(pipeline, "run_role", stop)
     supervisor, goal, row = run_goal(no_waiting(repo), graph_of(node("a", ["a"])))
     assert row["usage"]["tokens_used"] == 0 and row["usage"]["unmeasured_calls"] == 0
+    assert row["phase"] == "parked" and supervisor.store.node(goal, "a")["status"] == "quota_parked"
 
 
 # --- S1a fix round 2 -----------------------------------------------------------------------------------

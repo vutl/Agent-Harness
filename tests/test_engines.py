@@ -1237,6 +1237,26 @@ def test_the_last_quota_error_speaks_for_every_hop(settings, monkeypatch, tmp_pa
     assert engines.quota_tokens(stop.value.usage) == 150 and stop.value.retry_at == earliest
 
 
+@pytest.mark.parametrize("reason", ["handover", "cancel"])
+def test_a_refused_handover_carries_what_the_first_hop_spent(settings, monkeypatch, tmp_path, reason):
+    stopped = threading.Event()
+
+    class Shell:
+        def check_handover(self):
+            raise engines.WorkerBlocked("changed")
+
+    def codex(s, role, prompt, **kwargs):
+        if reason == "cancel":
+            stopped.set()
+        raise engines.QuotaExhausted("limit", usage={"input": 120, "output": 30, "cached": 0, "total": None})
+
+    fallback_after_partial_usage(settings, monkeypatch, None)
+    monkeypatch.setattr(engines, "run_codex", codex)
+    with pytest.raises(engines.WorkerBlocked if reason == "handover" else engines.CallCancelled) as stop:
+        engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, shell=Shell(), cancel=stopped)
+    assert engines.quota_tokens(stop.value.usage) == 150
+
+
 def test_fallback_is_not_spawned_when_the_failed_hop_spent_the_cap(settings, monkeypatch, tmp_path):
     seen = fallback_after_partial_usage(settings, monkeypatch, {"input": 250, "output": 50, "cached": 0,
                                                                 "total": None})
@@ -1330,7 +1350,8 @@ def test_api_role_exec_grant(settings, tmp_path, monkeypatch, tools, available, 
             assert ("exec" in [spec.name for spec in tools]) == offered
             if offered and messages[-1].role == "user":
                 call = providers.ToolCall("x", "exec", {"command": "check"})
-                return providers.Reply("", [call], providers.Usage(), "tool_use", "m")
+                return providers.Reply("", [call], providers.Usage(), "tool_use", "m",
+                                       reported_usage={"input": 7, "output": 3, "cached": 0, "total": None})
             if offered:
                 assert messages[-1].content == "exit code 2" and not messages[-1].is_error
             return providers.Reply("done", [], providers.Usage(), "end", "m")
@@ -1339,6 +1360,6 @@ def test_api_role_exec_grant(settings, tmp_path, monkeypatch, tools, available, 
     result = engines.run_role(settings, "api_role", "check", log_dir=tmp_path, shell=Shell())
     assert result.ok and calls == ([("check", 120)] if offered else [])
     if offered:
-        with pytest.raises(engines.WorkerBlocked):  # before the model sees the result
+        with pytest.raises(engines.WorkerBlocked) as stop:  # before the model sees the result
             engines.run_role(settings, "api_role", "check", log_dir=tmp_path, shell=Shell())
-        assert len(calls) == 2
+        assert len(calls) == 2 and engines.quota_tokens(stop.value.usage) == 10

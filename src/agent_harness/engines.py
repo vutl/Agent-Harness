@@ -1245,6 +1245,10 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
             raise QuotaExhausted(str(error), reset_at=error.reset_at, usage=partial_usage) from error
         raise QuotaExhausted(str(error), cause="gateway", reset_at=_gateway_reset(route, failed_at),
                              usage=partial_usage) from error
+    except Exception as stopped:  # a cancel, or the worktree may not be worked on: the turns so far still count
+        if turn_usages:
+            stopped.usage = combine_usage(turn_usages, keep_last=False)
+        raise
     finally:
         seconds = round(time.time() - started, 1)
     log_path.write_text("\n".join(transcript + [f"[{result.stop} after {result.turns} turns]"]), encoding="utf-8")
@@ -1327,27 +1331,29 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
                          wait_for_quota=wait_for_quota and not fallback, add_dirs=add_dirs,
                          **codex_kwargs, **cancel_kwargs)
     except (BudgetExhausted, QuotaExhausted, FileNotFoundError) as exc:
-        _check_cancel(cancel)
-        if not fallback or (isinstance(exc, BudgetExhausted) and not exc.fallback):
-            raise
         hop_usage = getattr(exc, "usage", None)
         hop_kwargs: dict[str, Any] = {"read_dirs": read_dirs} if read_dirs else {}
-        if shell is not None:
-            shell.check_handover()
-            hop_kwargs["shell"] = shell
-        if max_tokens is not None:
-            # What the failed hop already spent counts against the cap: the fallback gets the rest.
-            left = max_tokens - ((quota_tokens(hop_usage) or 0) if hop_usage else 0)
-            if left <= 0:
-                return CallResult(ok=False, text=str(exc), role=role, model=str(config.get("model", "")),
-                                  account=None, seconds=0.0, log_path=None,
-                                  usage=hop_usage if hop_usage is not None else empty_usage(), capped=True)
-            hop_kwargs["max_tokens"] = left
         try:
+            _check_cancel(cancel)
+            if not fallback or (isinstance(exc, BudgetExhausted) and not exc.fallback):
+                raise exc
+            if shell is not None:
+                shell.check_handover()
+                hop_kwargs["shell"] = shell
+            if max_tokens is not None:
+                # What the failed hop already spent counts against the cap: the fallback gets the rest.
+                left = max_tokens - ((quota_tokens(hop_usage) or 0) if hop_usage else 0)
+                if left <= 0:
+                    return CallResult(ok=False, text=str(exc), role=role, model=str(config.get("model", "")),
+                                      account=None, seconds=0.0, log_path=None,
+                                      usage=hop_usage if hop_usage is not None else empty_usage(), capped=True)
+                hop_kwargs["max_tokens"] = left
             next_result = run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema,
                                    timeout=timeout, wait_for_quota=wait_for_quota, add_dirs=add_dirs,
                                    on_child=on_child, _seen=(*_seen, role), **hop_kwargs, **cancel_kwargs)
         except Exception as last:  # the caller sees only this one: with what both spent, and when the first is back
+            if last is exc:
+                raise
             if hop_usage is not None:
                 last.usage = combine_usage([hop_usage, getattr(last, "usage", None)], keep_last=False)
             times = [getattr(error, "retry_at", None) for error in (exc, last)]

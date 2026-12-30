@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import failed_tests, gitops, redact, testbox
+from . import failed_tests, gitops, integrity, redact, testbox
 from .config import PACKAGE_DIR, Settings
 from .config import tests_timeout as tests_timeout
 from .core import hostexec, sandbox
@@ -42,6 +42,7 @@ from .engines import (
 
 PROMPTS = PACKAGE_DIR / "prompts"
 VERDICT_SCHEMA = PACKAGE_DIR / "schemas" / "verdict.json"
+CHANGED_TESTS_SCHEMA = PACKAGE_DIR / "schemas" / "changed_tests.json"  # the verdict, plus an answer for each id
 
 
 def prompt(name: str, settings: Settings, **values: Any) -> str:
@@ -96,13 +97,14 @@ def finding(problem: str, fix: str) -> dict[str, Any]:
     return {"severity": "blocking", "file": None, "line": None, "problem": problem, "fix": fix}
 
 
-def verdict_error(text: str, *, ok: bool = True) -> tuple[dict[str, Any] | None, str]:
+def verdict_error(text: str, *, ok: bool = True, schema_file: Path | None = None
+                  ) -> tuple[dict[str, Any] | None, str]:
     """``(verdict, "")`` for a valid verdict reply, else ``(None, why it is invalid)``."""
     try:
         if not ok:
             raise ValueError("reviewer call failed")
         verdict = json.loads(text)
-        schema = json.loads(VERDICT_SCHEMA.read_text(encoding="utf-8"))
+        schema = json.loads((schema_file or VERDICT_SCHEMA).read_text(encoding="utf-8"))
         _check_schema(schema)
         _validate(verdict, schema)
         return verdict, ""
@@ -110,8 +112,8 @@ def verdict_error(text: str, *, ok: bool = True) -> tuple[dict[str, Any] | None,
         return None, str(error)
 
 
-def parse_verdict(text: str, *, ok: bool = True) -> dict[str, Any]:
-    verdict, error = verdict_error(text, ok=ok)
+def parse_verdict(text: str, *, ok: bool = True, schema_file: Path | None = None) -> dict[str, Any]:
+    verdict, error = verdict_error(text, ok=ok, schema_file=schema_file)
     if verdict is not None:
         return verdict
     return {"verdict": "revise", "issues": [finding(
@@ -122,7 +124,8 @@ def parse_verdict(text: str, *, ok: bool = True) -> dict[str, Any]:
 def review_with_retry(call: Callable[[str], Any], review_prompt: str, *,
                       on_call: Callable[[Any], None] | None = None,
                       can_retry: Callable[[], bool] = lambda: True,
-                      on_invalid: Callable[[str], None] | None = None) -> tuple[Any, dict[str, Any]]:
+                      on_invalid: Callable[[str], None] | None = None,
+                      schema_file: Path | None = None) -> tuple[Any, dict[str, Any]]:
     """Run a review call. A reply that is not valid verdict JSON is asked for once more, with the parse error
     appended; only a second invalid reply counts as a blocking finding. A failed or capped call is not retried.
     ``on_invalid`` receives the text of the invalid first reply before the retry (callers save it next to the
@@ -130,7 +133,7 @@ def review_with_retry(call: Callable[[str], Any], review_prompt: str, *,
     result = call(review_prompt)
     if on_call is not None:
         on_call(result)
-    verdict, error = verdict_error(result.text, ok=result.ok)
+    verdict, error = verdict_error(result.text, ok=result.ok, schema_file=schema_file)
     if verdict is None and result.ok and not getattr(result, "capped", False) and can_retry():
         if on_invalid is not None:
             on_invalid(result.text)
@@ -138,7 +141,7 @@ def review_with_retry(call: Callable[[str], Any], review_prompt: str, *,
                       f"({error}). Reply again with only the JSON verdict object that matches the schema.")
         if on_call is not None:
             on_call(result)
-    return result, parse_verdict(result.text, ok=result.ok)
+    return result, parse_verdict(result.text, ok=result.ok, schema_file=schema_file)
 
 
 def blocking(verdict: dict[str, Any]) -> list[dict[str, Any]]:
@@ -933,6 +936,9 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     feedback = feedback_text(open_issues) + "\n\n" if open_issues else ""
     if point:
         feedback += INTERRUPTED
+    # Changes to existing tests that the reviewer accepted: id → reason.
+    accepted: dict[str, str] = {item["id"]: item["reason"] for item in existing_meta.get("changed_tests") or []
+                                if item["accepted"]} if point else {}
     call_usages: list[dict[str, int | None]] = []
     switches: list[str] = list(existing_meta.get("switches") or []) if point else []
     last_round = start_round + min(max_rounds + 1, point.get("rounds_left", max_rounds + 1)) - 1
@@ -1190,11 +1196,16 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             review_prompt = prompt("review_fix", settings, branch=resolved_branch, since=round_start, task=task,
                                    issues=feedback_text(open_issues), tests=test_report, diff=diff)
         review_kwargs: dict[str, Any] = {"read_dirs": read_dirs} if read_dirs else {}
+        changed_tests = integrity.changed_tests(settings, worktree, base)
+        schema = VERDICT_SCHEMA
+        if asked := [item for item in changed_tests if item["id"] not in accepted]:
+            schema = CHANGED_TESTS_SCHEMA
+            review_prompt += "\n" + prompt("changed_tests", settings, findings=json.dumps(asked, indent=1))
 
-        def call_reviewer(text: str, extra: dict[str, Any] = review_kwargs) -> Any:  # bound now: B023
+        def call_reviewer(text: str, extra: dict[str, Any] = review_kwargs, schema: Path = schema) -> Any:  # B023
             if reason := config_changed():
                 raise AgentConfigChanged(reason)
-            return ask("reviewer", text, schema=VERDICT_SCHEMA, **extra, **call_kwargs())
+            return ask("reviewer", text, schema=schema, **extra, **call_kwargs())
 
         def count_review(call: Any) -> None:
             nonlocal reviewer_calls
@@ -1207,7 +1218,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             review_call, review = review_with_retry(
                 call_reviewer, review_prompt, on_call=count_review,
                 can_retry=lambda: (left := tokens_left()) is None or left > 0,
-                on_invalid=lambda text, n=round_number: run.save(f"review.r{n}.invalid.txt", text))
+                on_invalid=lambda text, n=round_number: run.save(f"review.r{n}.invalid.txt", text),
+                schema_file=schema)
         except AgentConfigChanged as changed:
             return config_blocked(str(changed))
         run.save(f"review.r{round_number}.raw.txt", review_call.text)
@@ -1216,6 +1228,22 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             return conclude("budget_stopped")
         run.save(f"review.r{round_number}.json", json.dumps(review, indent=1))
         issues = review_findings(review)
+        # The harness decides: a finding without an accepted reason blocks, whatever the verdict says.
+        # Of two answers to one id the refusal counts.
+        answers = {answer["id"]: answer for answer in sorted(review.get("changed_tests") or [],
+                                                             key=lambda answer: not answer["accepted"])}
+        for item in asked:
+            answer = answers.get(item["id"]) or {"accepted": False, "reason": ""}
+            if answer["accepted"] and answer["reason"].strip():
+                accepted[item["id"]] = answer["reason"].strip()
+            else:
+                issues.append({**finding(
+                    f"changes an existing test without an accepted reason: {integrity.describe(item)}. Reviewer: "
+                    + (answer["reason"].strip() or "no reason"),
+                    "restore what the test checked; if the task needs the change, say why in a comment next to it"),
+                    "file": item["file"] or None})
+        run.meta(changed_tests=[{**item, "accepted": item["id"] in accepted, "reason": accepted.get(item["id"], "")}
+                                for item in changed_tests])
         run.meta(reviewed={"verdict": review.get("verdict"),
                            "notes": [issue for issue in review.get("issues") or [] if issue not in issues]})
         run.log(f"review round {round_number}: {review.get('verdict')}, {len(issues)} blocking")

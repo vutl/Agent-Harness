@@ -39,6 +39,8 @@ command = ""
 timeout = 1800
 # Run the tests on the base first; failures already there do not block a run.
 baseline = true
+# A change to an existing test needs a reason from the reviewer, or it blocks the run (user config only).
+integrity = true
 # Tests use the macOS sandbox by default. A foreground `ah do --host-tests` asks for approval first
 # (`ah approve <id>` from a terminal) unless the user config opts in with
 # [projects."<absolute repo path>".tests] unsandboxed = true, which only a foreground `ah do` honours

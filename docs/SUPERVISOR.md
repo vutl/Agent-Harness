@@ -961,8 +961,8 @@ S1a is the serial runner of S1 without the items that belong to later slices: `a
 `backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
 S1b, part A adds cancel and process cleanup on reclaim; part B adds parking for quota, the takeover of a
 finished attempt after a crash and the crash tests; part C adds `ah ship`, `ah merge` and `ah clean` for a
-goal. Still pending: integrity flags, resolve nodes and escalation (S4), decomposition (S2), the scope
-verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
+goal; part D the test integrity check. Still pending: resolve nodes and escalation (S4), decomposition (S2), the
+scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
 against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
 remain the actual guards.
 
@@ -1157,6 +1157,43 @@ Deviations from the design above:
   - `--merge auto` on the command line works for a goal as for a run, not only `git.merge` of the user layer.
   - Account names are not searched for in the text of a model: a name can be a common word. The harness
     itself never writes one there.
+
+## S1b, part D: implemented
+
+- `integrity.weakened(worktree, base, head)` compares the test files and the test configuration of two commits.
+  It reads blobs, never the worktree, and runs nothing. Findings: `test_deleted`, `test_moved` (and changed on the
+  way), `assert_removed`, `assert_changed`, `skip_added`, `config_changed`, `unreadable`, and `not_compared` or
+  `more` where a limit is reached. Each has an id made from its content, the test, and the old and the new text.
+- Python is compared by syntax tree, function by function: tests, and every helper or fixture of a test directory
+  that checks something or can skip. An assertion counts together with the `if`, `for`, broad `try` or `suppress`
+  around it. The literals that a check reads count too: a local one with its test, a constant of the module or class
+  once, under its own name. Cases of `parametrize` and of a loop over a literal count one by one. What keeps a test
+  from running is a skip: a mark that is not one of pytest's own, a skip in a setup method or an automatic fixture,
+  an early `return`, an `if` around the test, a class or a file that pytest does not collect.
+- A name that a check reads counts as computed, so a literal in place of a call (`result = 3`) is a finding.
+- A new `conftest.py` is compared with an empty one: it can switch off tests that were there.
+- A renamed local variable, new assertions and new cases are no finding. Neither is a renamed or moved test: a new
+  test with the same body, and each new test stands for one old one.
+- JavaScript and TypeScript are compared as text without comments and white space, `test.each` tables case by case.
+- The files are an agent's work. No step takes the square of their size, and a file that cannot be read is a finding
+  of its own; the others are compared all the same.
+- `pipeline.execute` does this for the whole branch after every round. Findings go into the review prompt, and the
+  schema asks for `changed_tests: [{id, accepted, reason}]` in the same call. The harness decides: a missing,
+  refused or empty answer is a blocking issue. An accepted id is not asked again, also after a resume. Without
+  findings, prompt and schema stay as they were.
+- The end of a goal compares every merged node with its own start, as the node's reviewer saw it. A change that was
+  not accepted there makes the goal `partial` with `tests_changed:<n>`. The pull request lists the changed tests with
+  their reasons. `ah ship` does not merge by policy when a CI fix changed a test that nobody was asked about.
+- `[tests] integrity` (default true) belongs to the user's configuration.
+- Deviations from §6.1:
+  - There is no stored manifest. The base commit is one: it cannot change and the goal records it.
+  - The reviewer that reads the diff answers; there is no second reviewer call.
+  - Nothing is collected or run, so `collected_drop` and `mock_added` are not detected. Neither are another input
+    for the same assertion, a value that a call, a fixture or another file gives, helpers outside the test
+    directories, and in JavaScript an early `return` or an `if` around an assertion.
+  - A renamed helper or constant is a finding in each test that uses it.
+  - `assert_changed` replaces `assert_weakened`: whether a change is weaker is the reviewer's question.
+  - The goal is not compared as a whole: a test that one node renames and the next one changes would look deleted.
 
 ## Resolved review issues
 

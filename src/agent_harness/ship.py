@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import gitops, redact
+from . import gitops, integrity, redact
 from .config import Settings
 from .engines import WorkerBlocked, run_role
 from .pipeline import (
@@ -106,6 +106,10 @@ def pr_body(meta: dict[str, Any]) -> str:
     for node in meta.get("nodes") or []:
         lines += [f"- {node['id']} ({node['kind']}): {node['status']}, {format_tests(node['tests'] or 'unknown')}"]
         lines += review(node.get("reviewed"), "  ")
+    if changed := meta.get("changed_tests"):
+        lines += ["", "Changed tests:", ""] + [
+            f"- {integrity.describe(item)}. Reviewer: {item['reason'] or '**not accepted**'}" for item in changed[:30]]
+        lines += [f"- and {len(changed) - 30} more, in the record of the run"] * (len(changed) > 30)
     if (status := meta.get("status")) not in (None, "ready"):
         # Not a run's own reason: that is the text of an error, which names accounts, models and costs.
         why = meta["reason"] if meta.get("kind") == "goal" else f"the run ended with status {status}"
@@ -330,6 +334,15 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
             raise ShipError("CI fix left no changes against the base; work kept")
         guard(settings, worktree, base)
         push(settings, worktree, branch)
+    accepted = {item["id"] for item in run_meta.get("changed_tests") or [] if item["accepted"]}
+    # The nodes of a goal were compared one by one, so only what came after its verified head can be new.
+    since = run_meta.get("verified_head") or base
+    if "changed_tests" not in run_meta:  # it ended in a version that did not compare
+        since = base
+    if unread := [item for item in integrity.changed_tests(settings, worktree, since) if item["id"] not in accepted]:
+        policy = "manual"  # a CI fix changed a test: nobody was asked for the reason
+        for item in unread:
+            run.log(f"changed test without an accepted reason: {integrity.describe(item)}")
     verdict = review_pr(settings, pr, cwd=worktree, log_dir=run.dir, post=True)
     issues = blocking(verdict)
     run.log(f"PR review: {verdict.get('verdict')}, {len(issues)} blocking")
