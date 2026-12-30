@@ -1139,20 +1139,23 @@ class DiffEntry:
     path: str
     old_mode: str
     new_mode: str
+    old: str  # blob ids
+    new: str
 
 
 def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
     for ref in (base, head):
         check_ref(ref, "diff ref")
-    raw = git("diff", "--raw", "-z", "--no-renames", SUBMODULES_SEE, f"{base}..{head}", cwd=cwd)  # tree against tree
+    raw = git("diff", "--raw", "--no-abbrev", "-z", "--no-renames", SUBMODULES_SEE, f"{base}..{head}",
+              cwd=cwd)  # tree against tree
     fields = raw.split("\0")
     entries = []
     for index in range(0, len(fields) - 1, 2):
         meta, path = fields[index], fields[index + 1]
         if not meta.startswith(":"):
             continue
-        old_mode, new_mode, _old, _new, status = meta[1:].split()
-        entries.append(DiffEntry(status=status, path=path, old_mode=old_mode, new_mode=new_mode))
+        old_mode, new_mode, old, new, status = meta[1:].split()
+        entries.append(DiffEntry(status=status, path=path, old_mode=old_mode, new_mode=new_mode, old=old, new=new))
     return entries
 
 
