@@ -1229,7 +1229,9 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         run.save(f"review.r{round_number}.json", json.dumps(review, indent=1))
         issues = review_findings(review)
         # The harness decides: a finding without an accepted reason blocks, whatever the verdict says.
-        answers = {answer["id"]: answer for answer in review.get("changed_tests") or []}
+        # Of two answers to one id the refusal counts.
+        answers = {answer["id"]: answer for answer in sorted(review.get("changed_tests") or [],
+                                                             key=lambda answer: not answer["accepted"])}
         for item in asked:
             answer = answers.get(item["id"]) or {"accepted": False, "reason": ""}
             if answer["accepted"] and answer["reason"].strip():

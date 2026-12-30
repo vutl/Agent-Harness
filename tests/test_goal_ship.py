@@ -163,6 +163,42 @@ def test_a_changed_test_reaches_the_pull_request_with_its_reason(repo, sup_setti
     assert github.count("pr", "merge") == int(known)
 
 
+def test_each_node_answers_for_its_own_changes(repo, sup_settings, github, monkeypatch):  # noqa: F811
+    """One node renames a test, the next one changes it: over the whole goal that is a deleted test."""
+    (repo / "test_value.py").write_text(GOOD)
+    git(repo, "add", "test_value.py")
+    git(repo, "commit", "-qm", "test")
+    renamed = GOOD.replace("test_value", "test_number")
+    roles = Reviewer(monkeypatch, [{"test_value.py": renamed}, {"test_value.py": renamed.replace("== 1", "== 2")}],
+                     lambda ids: [{"id": each, "accepted": True, "reason": "asked for"} for each in ids])
+    graph = graph_of(node("a", ["test_value.py"]), node("b", ["test_value.py"], deps=["a"]))
+    supervisor, goal, row = run_goal(sup_settings, graph)
+    assert (row["phase"], row["status"]) == ("ready", "final tests passed") and len(roles.prompts) == 2
+    [item] = supervisor.record(goal)["changed_tests"]
+    assert (item["test"], item["accepted"], item["reason"]) == ("test_number", True, "asked for")
+    assert cli.main(["ship", goal, "--merge", "auto"]) == 0 and github.count("pr", "merge") == 1
+
+
+def test_a_ci_fix_that_weakens_a_test_leaves_the_goal_to_a_person(repo, finished, github, monkeypatch, capsys):
+    (repo / "test_value.py").write_text(GOOD)
+    git(repo, "add", "test_value.py")
+    git(repo, "commit", "-qm", "test")
+    goal, _worktree, _branch = finished()
+    github.ci = "fail"
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "executor":
+            (cwd / "test_value.py").write_text(WEAK)
+            github.ci = "pass"
+        return engines.CallResult(True, '{"verdict": "approve", "issues": []}', role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    for _again in range(2):  # the second time the fix is already there
+        assert cli.main(["ship", goal, "--merge", "auto"]) == 0
+        assert "without an accepted reason: `test_value.py::test_value`" in capsys.readouterr().out
+    assert github.count("pr", "merge") == 0
+
+
 def test_a_ready_goal_is_merged_locally(finished, repo):
     goal, _worktree, branch = finished()
     assert cli.main(["merge", goal]) == 0

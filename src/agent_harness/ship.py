@@ -108,7 +108,8 @@ def pr_body(meta: dict[str, Any]) -> str:
         lines += review(node.get("reviewed"), "  ")
     if changed := meta.get("changed_tests"):
         lines += ["", "Changed tests:", ""] + [
-            f"- {integrity.describe(item)}. Reviewer: {item['reason'] or '**not accepted**'}" for item in changed]
+            f"- {integrity.describe(item)}. Reviewer: {item['reason'] or '**not accepted**'}" for item in changed[:30]]
+        lines += [f"- and {len(changed) - 30} more, in the record of the run"] * (len(changed) > 30)
     if (status := meta.get("status")) not in (None, "ready"):
         # Not a run's own reason: that is the text of an error, which names accounts, models and costs.
         why = meta["reason"] if meta.get("kind") == "goal" else f"the run ended with status {status}"
@@ -334,7 +335,9 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
         guard(settings, worktree, base)
         push(settings, worktree, branch)
     accepted = {item["id"] for item in run_meta.get("changed_tests") or [] if item["accepted"]}
-    if unread := [item for item in integrity.changed_tests(settings, worktree, base) if item["id"] not in accepted]:
+    # The nodes of a goal were compared one by one, so only what came after its verified head can be new.
+    since = run_meta.get("verified_head") or base
+    if unread := [item for item in integrity.changed_tests(settings, worktree, since) if item["id"] not in accepted]:
         policy = "manual"  # a CI fix changed a test: nobody was asked for the reason
         for item in unread:
             run.log(f"changed test without an accepted reason: {integrity.describe(item)}")
