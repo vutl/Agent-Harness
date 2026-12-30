@@ -104,7 +104,7 @@ PARKED = "parked"
 READY, PARTIAL, GOAL_FAILED, GOAL_CANCELLED, GOAL_NEEDS_HUMAN = "ready", "partial", "failed", "cancelled", "needs_human"
 PHASES = (PLAN, REVIEW, APPROVE, RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED)
 GOAL_TERMINAL = frozenset({READY, PARTIAL, GOAL_FAILED, GOAL_CANCELLED, GOAL_NEEDS_HUMAN})
-RESUMABLE = frozenset({RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED})
+RESUMABLE = frozenset({APPROVE, RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED})
 
 EFFECT_ORDER = {"started": 0, "verified": 1, "done": 2}
 GOAL_FIELDS = frozenset({"status", "phase", "verified_head", "usage", "baseline", "budget", "graph_version",
@@ -392,15 +392,15 @@ class GraphStore:
 
     # --- goals and leases ------------------------------------------------------
 
-    def create_goal(self, goal: str, *, spec: str, graph: dict[str, Any], graph_hash: str, approved_hash: str,
-                    approval_mode: str, base_sha: str, budget: dict[str, Any]) -> None:
+    def create_goal(self, goal: str, *, spec: str, graph: dict[str, Any], graph_hash: str, approved_hash: str | None,
+                    approval_mode: str, base_sha: str, budget: dict[str, Any], approval_id: str | None = None) -> None:
         now = self.clock()
         with self._db() as db:
             db.execute(
-                "INSERT INTO goals (id, spec, phase, graph, graph_hash, approved_hash, approval_mode, base_sha, "
-                "verified_head, budget, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (goal, spec, APPROVE, _dump(graph), graph_hash, approved_hash, approval_mode, base_sha, base_sha,
-                 _dump(budget), now, now))
+                "INSERT INTO goals (id, spec, phase, graph, graph_hash, approved_hash, approval_mode, approval_id, "
+                "base_sha, verified_head, budget, created, updated, idle_since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (goal, spec, APPROVE, _dump(graph), graph_hash, approved_hash, approval_mode, approval_id, base_sha,
+                 base_sha, _dump(budget), now, now, now))  # idle until somebody claims it
             db.execute("INSERT INTO node_events (goal, node, ts, kind, data) VALUES (?,?,?,?,?)",
                        (goal, "", now, "goal_created", _dump({"graph_hash": graph_hash})))
 
@@ -415,7 +415,8 @@ class GraphStore:
                 if row is None:
                     raise KeyError(f"no goal {goal!r}")
                 if row["lease_owner"] is not None and row["lease_until"] is not None and row["lease_until"] > now:
-                    raise LeaseHeld(f"goal {goal} is leased until {row['lease_until']:.0f}")
+                    until = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["lease_until"]))
+                    raise LeaseHeld(f"goal {goal} is leased until {until}")
                 token = row["lease_token"] + 1
                 idle_since = row["lease_until"] if row["lease_owner"] is not None else row["idle_since"]
                 idle = max(0.0, now - idle_since) if idle_since is not None else 0.0
@@ -502,6 +503,12 @@ class GraphStore:
         with self._db() as db:
             return _row(db.execute("SELECT * FROM goals WHERE id=?", (goal,)).fetchone(), JSON_GOAL)
 
+    def unfinished(self) -> list[dict[str, Any]]:
+        """The goals that have not ended, oldest first."""
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM goals ORDER BY created").fetchall()
+        return [_row(row, JSON_GOAL) for row in rows if row["phase"] not in GOAL_TERMINAL]  # type: ignore[misc]
+
     def nodes(self, goal: str) -> list[dict[str, Any]]:
         with self._db() as db:
             rows = db.execute("SELECT * FROM nodes WHERE goal=? ORDER BY idx", (goal,)).fetchall()
@@ -540,6 +547,19 @@ class GraphStore:
             rows = db.execute("SELECT * FROM node_events WHERE goal=?" + (" AND node=?" if node else "")
                               + " ORDER BY seq", (goal, node) if node else (goal,)).fetchall()
         return [_row(row, ("data",)) for row in rows]  # type: ignore[misc]
+
+    def claimed(self, goal: str) -> float:
+        """When somebody last took the goal's lease (0: nobody yet)."""
+        return max((event["ts"] for event in self.events(goal) if event["kind"] == "claim"), default=0.0)
+
+    def progressed(self, goal: str) -> float:
+        """When the goal last got somewhere: a task that ended, or a stop to wait for quota (0: not yet)."""
+        for event in reversed(self.events(goal)):
+            data = event["data"]
+            if event["kind"] == "node" and data["to"] in TERMINAL or (
+                    event["kind"] == "goal" and data.get("phase") == PARKED):
+                return event["ts"]
+        return 0.0
 
     # --- single-operation conveniences --------------------------------------------
 

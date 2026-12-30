@@ -6,9 +6,12 @@ is hit stops dispatch; the goal ends ``needs_human`` with status ``budget:<limit
 
 from __future__ import annotations
 
+import statistics
+from collections.abc import Iterable
 from typing import Any
 
 from .config import Settings
+from .engines import quota_tokens
 
 LIMITS: dict[str, Any] = {
     "max_subtasks": 6,          # nodes in an approved graph
@@ -72,6 +75,37 @@ def keep_ignored(settings: Settings) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError("[supervisor] keep_ignored must be a list of paths")
     return list(value)  # normalised (and empty entries dropped) where it is used
+
+
+MIN_MEASURED = 3  # calls of a role below which its median is a guess
+
+
+def estimate(settings: Settings, validated: Any, rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Calls and quota tokens a validated graph will need: ``low`` without fix rounds, ``high`` with all of them.
+
+    ``validated`` is a ``ValidatedGraph``, ``rows`` are ledger rows. Tokens are calls x the median of the role's
+    measured calls, ``None`` when a role has fewer than ``MIN_MEASURED``; ``basis`` says how many calls each has.
+    """
+    limit, roles = validated.limits, [node["role"] for node in validated.nodes]
+    measured: dict[str, list[int]] = {role: [] for role in [*roles, "reviewer"]}
+    for row in rows:
+        tokens = quota_tokens({"input": row["input_tokens"], "output": row["output_tokens"],
+                               "cached": row["cache_read_tokens"], "total": row["total_tokens"]})
+        if row["role"] in measured and row["outcome"] == "ok" and tokens is not None:
+            measured[row["role"]].append(tokens)
+    known = all(len(calls) >= MIN_MEASURED for calls in measured.values())
+    median = {role: statistics.median(calls) for role, calls in measured.items()} if known else {}
+
+    def need(rounds: int) -> dict[str, int | None]:
+        executor = min(len(roles) * rounds, limit["max_executor_rounds"], limit["max_model_calls"]["executor"])
+        reviewer = min(len(roles) * rounds, limit["max_review_rounds"], limit["max_model_calls"]["reviewer"])
+        # Each node runs in its own role, so an executor call costs what the nodes' roles cost on average.
+        tokens = (round(executor * sum(median[role] for role in roles) / len(roles) + reviewer * median["reviewer"])
+                  if known else None)
+        return {"executor": executor, "reviewer": reviewer, "tokens": tokens}
+
+    return {"low": need(1), "high": need(1 + int(option(settings, "node_rounds"))),
+            "basis": {role: len(calls) for role, calls in measured.items()}}
 
 
 def empty_usage() -> dict[str, int]:

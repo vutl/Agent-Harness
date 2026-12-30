@@ -102,8 +102,8 @@ def test_partial_goal_exits_1(repo, isolated_home, tmp_path, monkeypatch, capsys
 
 
 def test_without_graph_and_with_invalid_graph_exit_2(cli_repo, tmp_path, capsys):
-    assert ah("orchestrate", "do something") == 2
-    assert "S2" in capsys.readouterr().err
+    assert ah("orchestrate") == 2  # with a goal and no graph it plans one: test_planner.py
+    assert "--graph" in capsys.readouterr().err
     bad = write_graph(tmp_path, graph_of(node("a", [".github/workflows/x.yml"])))
     assert ah("orchestrate", "--graph", bad, "--dry-run") == 2
     assert "invalid graph" in capsys.readouterr().err
@@ -155,7 +155,7 @@ def test_git_errors_print_a_clean_message_and_exit_2(cli_repo, tmp_path, monkeyp
     assert roles.calls == [] and count_goals(config.load(cli_repo)) == 0
     from agent_harness.supervisor import Supervisor
 
-    monkeypatch.setattr(Supervisor, "resume", lambda self, goal, announce=None: (_ for _ in ()).throw(
+    monkeypatch.setattr(Supervisor, "resume", lambda self, goal, announce=None, wait=False: (_ for _ in ()).throw(
         gitops.GitError("worktree gone")))
     assert ah("goal", "resume", "g1") == 2
     assert "ah goal: worktree gone" in capsys.readouterr().err
@@ -189,7 +189,7 @@ def test_git_error_after_the_goal_exists_exits_1_and_names_the_resume_command(cl
     assert phase == "halted" and "ah orchestrate: transient: index.lock exists" in err
     assert f"ah goal resume {goal}" in err and "Traceback" not in err
     # the same for a GitError raised while resuming that goal; an unknown goal is still a refusal
-    monkeypatch.setattr(Supervisor, "resume", lambda self, goal, announce=None: (_ for _ in ()).throw(
+    monkeypatch.setattr(Supervisor, "resume", lambda self, goal, announce=None, wait=False: (_ for _ in ()).throw(
         gitops.GitError("worktree gone")))
     assert ah("goal", "resume", goal) == 1
     assert f"ah goal resume {goal}" in capsys.readouterr().err

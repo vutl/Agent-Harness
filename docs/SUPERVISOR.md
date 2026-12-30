@@ -271,12 +271,12 @@ class ApprovalPolicy(Protocol):
 | Mode | Meaning | Status |
 |---|---|---|
 | `always` (default) | Every task graph, and every graph change listed in §8.1, needs a human approval. | Implemented (S1 CLI confirmation, S2 approvals table) |
-| `risk_based` | Approval only when the graph exceeds configured scope, budget or risk thresholds (for example a write-set outside allowed dirs, an estimate over a limit, a higher-tier role, a new backend). | Interface only. Needs a configured goal budget and calibrated estimates (S6: within 2× of actual). |
+| `risk_based` | Approval only when the graph exceeds configured scope, budget or risk thresholds (for example a write-set outside allowed dirs, an estimate over a limit, a higher-tier role, a new backend). | Implemented for write sets and the number of tasks (S2, part A). Thresholds on cost need calibrated estimates (S6: within 2× of actual). |
 | `preauthorized` | Runs without a prompt inside a pre-approved workflow template (user layer: template hash, allowed backends, roles, write scopes and maximum budget), for recurring work. Any deviation from the template goes to the human. | Interface only. |
 
 - The mode is a user-layer key; a repo layer cannot set it.
-- Until the other modes are implemented, `ah orchestrate` refuses any value other than `always`
-  (fail-closed), rather than silently treating it as `always`.
+- `ah orchestrate` refuses a value it does not know, `preauthorized` included (fail-closed), rather than silently
+  treating it as `always`.
 - **S1 approval.** S1 has no approvals-table flow yet. For a CLI `--graph` file, `always` is
   satisfied by an interactive confirmation that shows the graph hash, baseline hashes, estimate
   and budget, or by `--approve <graph_hash>` matching the computed hash. The confirmation is stored
@@ -942,7 +942,7 @@ Rules:
 **Out of scope:**
 - ML or bandit routing.
 - Any self-approval.
-- Implementing `risk_based` and `preauthorized` approval (interface only).
+- Implementing `preauthorized` approval (interface only).
 - Backends other than `coding` and `research` (registry entries only).
 - Auto-merge outside policy.
 - Worker-spawned workers.
@@ -961,8 +961,9 @@ S1a is the serial runner of S1 without the items that belong to later slices: `a
 `backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
 S1b, part A adds cancel and process cleanup on reclaim; part B adds parking for quota, the takeover of a
 finished attempt after a crash and the crash tests; part C adds `ah ship`, `ah merge` and `ah clean` for a
-goal; part D the test integrity check. Still pending: resolve nodes and escalation (S4), decomposition (S2), the
-scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
+goal; part D the test integrity check. S2 adds approval and wake-up (part A) and decomposition (part B). Still
+pending: resolve nodes and escalation
+(S4), the scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
 against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
 remain the actual guards.
 
@@ -1195,6 +1196,80 @@ Deviations from the design above:
   - `assert_changed` replaces `assert_weakened`: whether a change is weaker is the reviewer's question.
   - The goal is not compared as a whole: a test that one node renames and the next one changes would look deleted.
 
+## S2, part A: implemented
+
+- **A goal that waits.** `Supervisor.submit` validates a graph and stores it as a goal in phase `approve`, with the
+  graph, its hash and the base commit. `approval.reasons` says why a person has to decide: always with
+  `approve_plan = "always"`; with `"risk_based"` when a write set leaves `[supervisor] auto_approve.write` or there are
+  more than `max_nodes` tasks. The question is an approval of action `goal_plan` in session `goal:<id>` whose text is
+  the whole graph. It is answered by `ah approve`, at the terminal that planned the goal, or on the web page; a
+  terminal shows the graph and then asks for a `yes`. `ah notifications` shows it whole too. An answer counts for the
+  graph hash it was asked about, and for no other. `ah approve` refuses a client of the MCP server, but an agent with
+  a shell on the host can still call it: the sandbox, not this check, is what keeps workers from it.
+- **The start is part of the resume.** `ah goal resume` starts an approved goal that has no nodes yet. A start that
+  was killed left at most a worktree and a branch at the base commit: they are removed and made again. A start that
+  fails, or that the configuration refuses by now, leaves the goal `halted` with the reason.
+  `ah orchestrate --graph FILE --approve HASH` still discards it; with `--detach` it is a goal like the others.
+- **Who goes on.** `Supervisor.due` lists the goals that need nobody: answered, parked with the quota back, with an
+  expired lease, which only a dead process leaves, or with a cancel request that no process has applied. A goal that
+  somebody stopped gave its lease up and is not one.
+  `supervisor.wake` runs `ah goal resume <goal> --wait` as a background job `<goal>.r<N>`: one at a time, not within
+  10 minutes of the last, and at most three without progress (a task that ended, or a stop to wait for quota); then a
+  notification asks for a person. `ah approve`, `--detach` and every round of `ah serve` call it. The goal's lease
+  decides between two of them.
+- **Sleep and shutdown.** A background run whose lease ran out while the machine slept claims the goal again, three
+  times without progress. SIGTERM ends it without giving the lease up, so after a restart the goal is due. A job that
+  was cancelled is not started again by itself.
+- **Telling.** The end of a goal, a halt, a quarantine and a background run that was refused are entries of the outbox
+  with the next command. `ah serve` and the background run put them on the desktop, each once, and no question that
+  was answered meanwhile.
+- **MCP.** `harness_goal(goal, dry_run?)` plans in the background and submits; `harness_goal_status` reads;
+  `harness_cancel` also cancels a goal. There is no tool that approves.
+- Deviations from §2.1 and §10:
+  - No `goal.wake` timer and no handler for `goal_*` answers: the goal rows say what is due, so nothing can be lost
+    between a row and a timer.
+  - `harness_goal` takes no graph, `max_parallel` or `budget`: a graph file is the business of a person, limits
+    belong to the user config.
+  - `goal_replan` comes with the resolve nodes (S4), window admission and shared quota accounting (`core/quota.py`)
+    with parallel goals (S5).
+  - `risk_based` looks at write sets and the number of tasks. What bounds a goal that nobody watches is the same in
+    both modes: the sandbox, the budget, the protected paths, and that nothing leaves the goal's branch.
+- Limits: a planning job holds the MCP server's job slot while it runs; all due goals start at the same time (S5 adds
+  slots); write sets are compared with the main checkout as it is when the goal starts; an attempt that was cut off
+  counts as one of `max_attempts`; a goal whose background job was cancelled is not woken until somebody takes it.
+
+## S2, part B: implemented
+
+`ah orchestrate "<goal>"` turns a goal into a reviewed task graph (`planner.py`) and submits it. With `--dry-run` it
+ends with the command that starts it, `ah orchestrate --graph <run>/graph.json --approve <hash>`.
+
+- **Loop.** The `planner` role answers in the flat schema `task_plan.json`. Each task in it becomes a `code` node with
+  the default role, and `validate_graph` decides. What is printed, stored and hashed is always the validated graph.
+  An invalid answer goes back once in the whole proposal, with every problem. The `plan_review` role then judges
+  goal and graph (`graph_review.md`); blocking findings go back to the planner, at most `[pipeline] plan_rounds`
+  rounds in all. `make_plan` and this loop share `pipeline.ask_planner` and `pipeline.review_draft`.
+- **Outcome.** Only `ready` is submitted. `unreviewed` (valid, but no reviewer was available) and `no_plan` say why
+  and exit 2. So do `budget` (a role budget is spent) and `blocked` (a refused worker, or a role whose
+  model is outside the allowlist).
+- **Files** in `runs/plan-<time>-<id>/`: `graph.r<N>.json` for every valid proposal, `graph_review.r<N>.json`, and
+  `graph.json`, the last valid one, also when nobody approved it. `run.json` has `kind: "plan"`. The run has no
+  branch: `ah ship` and `ah merge` refuse it, `ah clean` has nothing to remove. `goal` names the goal made from it.
+- **Data.** Goal, graph and the previous answer reach a model through `core/wrap.py`, and are never cut: a reviewer
+  would approve what it was not shown. `planner.review` reviews a graph that somebody else wrote.
+- **Estimate** (`budget.estimate`, also printed by `--graph FILE --dry-run`). Low: one executor and one reviewer
+  call per node. High: `1 + node_rounds` of each. Neither exceeds the limits of the goal. Tokens are calls x the
+  median quota tokens of the role's measured, successful calls of the last 60 days, in every project. With fewer than
+  3 such calls for a role they are unknown.
+- Deviations from §2:
+  - Only `code` nodes are proposed, with a backend and role the planner does not choose. Read and synthesize nodes,
+    `file:` inputs and `shared_files` are not.
+  - The prompt has no `repo_map` and no `stats_hint`: the planner reads the repository itself.
+  - One review with all questions, not one per lens.
+  - The estimate does not look at the size of a write set. `stats.py` (S6) replaces it.
+  - The ledger session is the run id, since there is no goal yet. The limits of §8.3 for planner and `plan_review`
+    calls are not separate settings: `plan_rounds` bounds them.
+  - No baseline is stored before the approval.
+
 ## Resolved review issues
 
 ### State lens
@@ -1238,7 +1313,7 @@ Deviations from the design above:
 | Secrets via planner-chosen paths (major) | **Resolved.** Path containment plus secret, credential, protect and link rejection in `validate_graph` and `claims`; tests for `.env` and `~/.ssh`. |
 | PR body leaks account names, paths, costs (major) | **Resolved.** Sanitised template, a test for it, no accounts in `node_result`. |
 | Tests weakened to pass (added) | **Resolved.** Acceptance baseline and test manifest before execution; deterministic integrity flags; dedicated reviewer check with a stated reason (§6.1). |
-| Minors: MCP-graph bypass, approval-mode gaming, wrapper only in the consumer app | **Resolved.** MCP and API graphs are agent-provided; only `always` is accepted until `risk_based` has a required budget and calibrated estimates; `core/wrap.py` used for every cross-node prompt. |
+| Minors: MCP-graph bypass, approval-mode gaming, wrapper only in the consumer app | **Resolved.** MCP and API graphs are agent-provided; `risk_based` starts only what the user's own `auto_approve` limits cover; `core/wrap.py` used for every cross-node prompt. |
 
 ## Decisions and open questions
 
@@ -1246,7 +1321,7 @@ Deviations from the design above:
 
 | # | Question | Decision |
 |---|---|---|
-| 1 | Default `approve_plan` | `always`, the only mode implemented. The policy interface supports `risk_based` and `preauthorized` later (§2.1). |
+| 1 | Default `approve_plan` | `always`. `risk_based` came with S2, `preauthorized` may follow (§2.1). |
 | 2 | Concurrency and reserve | One background coding job per account at first. Interactive reserve is configurable (default 30%). Slots and usage quota are tracked separately. Interactive requests get admission priority; running workers are not interrupted (§3.3). |
 | 3 | Shared quota accounting | Yes. One quota manager for the consumer app's gateway calls and AH's direct CLI calls, mapped to the same account identity; remaining quota is `reported`, `estimated` or `unknown`, never assumed exact (§3.4). |
 | 4 | 5 h / 7 d caps | No global cap yet. Every goal has a bounded execution budget from S1 (§8.3). |

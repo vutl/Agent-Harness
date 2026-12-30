@@ -93,7 +93,7 @@ def test_invalid_user_allowlist(repo, isolated_home, allowed):
 
 
 @pytest.mark.parametrize(("mode", "message"), [
-    ("risk_based", "not implemented yet"), ("preauthorized", "not implemented yet"), ("other", "invalid"),
+    ("preauthorized", "not implemented yet"), ("other", "invalid"),
 ])
 def test_supervisor_rejects_unavailable_approval_modes(repo, isolated_home, mode, message):
     isolated_home.mkdir()

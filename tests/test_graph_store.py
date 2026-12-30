@@ -82,7 +82,7 @@ def test_release_and_reclaim_count_idle_from_release_or_lease_expiry(store, cloc
     goal = make_goal(store)
     clock.now += 10
     first = store.claim(goal, "o1", 100)
-    assert store.goal(goal)["idle"] == 0
+    assert store.goal(goal)["idle"] == 10  # until its first runner came
     clock.now += 5
     store.release(first)
     released = store.goal(goal)
@@ -95,7 +95,7 @@ def test_release_and_reclaim_count_idle_from_release_or_lease_expiry(store, cloc
     assert store.goal(goal) == released
     second = store.claim(goal, "o2", 100)
     row = store.goal(goal)
-    assert row["idle"] == 20 and row["idle_since"] is None
+    assert row["idle"] == 30 and row["idle_since"] is None
     store.release(first)
     assert store.goal(goal) == row
     clock.now += 130
@@ -103,7 +103,7 @@ def test_release_and_reclaim_count_idle_from_release_or_lease_expiry(store, cloc
     assert store.goal(goal) == row
     third = store.claim(goal, "o3", 100)
     assert third.token == second.token + 1
-    assert store.goal(goal)["idle"] == 50
+    assert store.goal(goal)["idle"] == 60
 
 
 def test_cancel_request_keeps_first_timestamp_and_refuses_terminal_goals(store, clock):

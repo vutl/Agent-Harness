@@ -16,6 +16,9 @@ Handlers:
   the session resumes when the answer arrives.
 - ``approval``: push the CI fix, or resume the waiting chat session.
 
+Goals (``ah orchestrate``) need no event: the service goes on, in a background job, with every goal that can, one
+that was approved, whose quota is back, or whose process died. The goals themselves say so.
+
 What the user should see goes to the outbox (``ah notifications``), and on macOS also to the
 notification centre. Progress is not reported, only outcomes and questions.
 
@@ -36,7 +39,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -111,11 +114,22 @@ def sessions_for(settings: Settings) -> SessionStore:
 
 
 def notify_desktop(title: str, body: str) -> None:
-    """macOS notification centre; silently nothing elsewhere."""
+    """macOS notification centre; silently nothing elsewhere, and when it does not work."""
     if platform.system() != "Darwin":
         return
-    script = f"display notification {json.dumps(body[:200])} with title {json.dumps('ah: ' + title[:80])}"
-    subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10, check=False)
+    # The texts are arguments of the script, not a part of it: AppleScript has no escapes for most characters.
+    script = ("on run argv", "display notification (item 2 of argv) with title (item 1 of argv)", "end run")
+    command = ["osascript", *(part for line in script for part in ("-e", line)),
+               "ah: " + hostexec.printable(title[:80]), hostexec.printable(body[:200], multiline=True)]
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(command, capture_output=True, timeout=10, check=False)
+
+
+def deliver(store: EventStore, config: dict[str, Any], desktop: Callable[[str, str], None] | None) -> None:
+    """Push new outbox entries to the desktop (approvals and outcomes only)."""
+    for note in store.take_undelivered():
+        if desktop and config.get("notify", "desktop") == "desktop":
+            desktop(note["title"], note["body"])
 
 
 class Service:
@@ -214,12 +228,26 @@ class Service:
         self.store.notify(kind, title, body, session=session, ref=ref)
 
     def deliver(self) -> None:
-        """Push new outbox entries to the desktop (approvals and outcomes only)."""
-        pending = self.store.undelivered()
-        if self.desktop and self.config.get("notify", "desktop") == "desktop":
-            for note in pending:
-                self.desktop(note["title"], note["body"])
-        self.store.mark_delivered([note["id"] for note in pending])
+        deliver(self.store, self.config, self.desktop)
+
+    def wake_goals(self) -> None:
+        """Go on with the goals that can (see ``Supervisor.due``), and show what goals had to say."""
+        from .supervisor import Supervisor, wake
+
+        @contextmanager
+        def logged(what: str) -> Iterator[None]:
+            try:
+                yield
+            except Exception as exc:  # the service and the other goals go on; the next round tries again
+                self.log(f"{what}: {type(exc).__name__}: {exc}"[:300])
+
+        with logged("goals"):
+            for goal in Supervisor(self.settings).due():
+                with logged(f"goal {goal}"):
+                    if job := wake(self.settings, goal):
+                        self.log(f"goal {goal} goes on in the background (job {job})")
+        with logged("notifications"):
+            self.deliver()
 
     @contextmanager
     def _stop_on_sigterm(self) -> Iterator[Callable[[], bool]]:
@@ -241,6 +269,8 @@ class Service:
             handled = 0
             while not stopped() and self.tick():
                 handled += 1
+            if not stopped():
+                self.wake_goals()
             return found, handled
 
     def run_forever(self, *, poll_seconds: float | None = None, github: bool = True) -> None:
@@ -256,6 +286,7 @@ class Service:
                     break
                 if self.tick():
                     continue
+                self.wake_goals()
                 wake = self.store.next_wake()
                 deadline = min(next_poll if github else time.time() + 60, wake if wake else time.time() + 60)
                 # Short naps pick up external inbox writes and SIGTERM. The web chat wakes the loop at once.

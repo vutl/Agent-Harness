@@ -6,7 +6,8 @@
   ah run <role> [prompt]         one role call (prompt from argument, --prompt-file or stdin)
   ah research "<question>"       web research brief with sources
   ah do --task task.md           plan → review → execute → test → review (worktree branch)
-  ah orchestrate --graph g.json  run an approved task graph serially (--dry-run, --approve <hash>)
+  ah orchestrate "<goal>"        plan a reviewed task graph for a goal, ask for approval, run it (--dry-run, --detach)
+  ah orchestrate --graph g.json  run your own task graph (--dry-run, --approve <hash>)
   ah goal status|resume|cancel <id>  show, resume or cancel an orchestrated goal
   ah ship <run>                  push, open PR, wait for CI (fix failures), review, merge per policy
   ah review [--pr N] [--post]    review a PR (or the current branch against base)
@@ -21,6 +22,7 @@ import argparse
 import csv
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -534,27 +536,52 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
 
 @pipeline_sigterm(stop_goal)
 def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
+    from . import approval
     from .core.graph import FenceLost, GraphError, LeaseHeld
     from .decompose import parse_graph, validate_graph
     from .supervisor import ApprovalRefused, StartRefused, Supervisor
 
     _need_root(settings)
+    text, run = args.task.read_text(encoding="utf-8") if args.task else args.goal or "", None
     if args.graph is None:
-        print("ah orchestrate: decomposition arrives in S2; give a task graph with --graph FILE", file=sys.stderr)
-        return 2
-    try:
-        graph = parse_graph(args.graph.read_text(encoding="utf-8"))
-        validated = validate_graph(graph, settings)
-    except (OSError, ValueError) as exc:
-        errors = getattr(exc, "errors", None) or [str(exc)]
-        print("ah orchestrate: invalid graph:\n  " + "\n  ".join(errors), file=sys.stderr)
-        return 2
-    _print_graph(validated)
-    if args.dry_run:
-        return 0
+        if args.approve or not text.strip():
+            print("ah orchestrate: give a goal to plan, or a task graph with --graph FILE (and its --approve HASH)",
+                  file=sys.stderr)
+            return 2
+        run, validated = _propose(settings, text, args.run_id)
+        if validated is None:
+            return 2
+        if args.dry_run:
+            print(f"start it: ah orchestrate --graph {shlex.quote(str(run.dir / 'graph.json'))} "
+                  f"--approve {validated.graph_hash}")
+            return 0
+    else:
+        try:
+            graph = parse_graph(args.graph.read_text(encoding="utf-8"))
+            validated = validate_graph(graph, settings)
+        except (OSError, ValueError) as exc:
+            errors = getattr(exc, "errors", None) or [str(exc)]
+            print("ah orchestrate: invalid graph:\n  " + "\n  ".join(errors), file=sys.stderr)
+            return 2
+        print(_graph_text(validated))
+        if args.dry_run:
+            print(_estimate_text(settings, validated))
+            return 0
     supervisor = Supervisor(settings)
     try:
-        goal = supervisor.start(graph, approve=args.approve, spec=args.goal or "")
+        # The person who wrote a graph file approves it with its hash; only a graph that nobody wrote is asked about.
+        by_hash = args.graph and (args.approve or approval.reasons(settings, validated))
+        if by_hash and not args.detach:
+            goal = supervisor.start(graph, approve=args.approve, spec=text)
+        else:
+            goal = supervisor.submit(
+                validated.graph, spec=text, approve=(args.approve or "") if by_hash else None,
+                summary="\n".join([_graph_text(validated), _estimate_text(settings, validated)]))
+            if run is not None:
+                run.meta(goal=goal)
+            if (code := _wait_or_detach(settings, supervisor, goal, detach=args.detach)) is not None:
+                return code
+            supervisor.resume(goal)
     except ApprovalRefused as exc:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
         print(validated.graph_hash)
@@ -574,30 +601,100 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
     return _print_goal(settings, goal)
 
 
+def _by_agent() -> bool:
+    """Started for a client of the MCP server: whoever answers here is not a person."""
+    return os.environ.get("AGENT_HARNESS_SURFACE") == "mcp"
+
+
+def _start_it() -> bool:
+    """Ask the person at the terminal, who has just read the graph."""
+    return hostexec.read_tty_line("Start it now? Type yes: ") == "yes"
+
+
+def _wait_or_detach(settings: Settings, supervisor: Any, goal: str, *, detach: bool) -> int | None:
+    """The exit code when ``goal`` is not run in this process: it waits for its approval, or runs in the background."""
+    from . import serve
+    from .supervisor import wake
+
+    asked = supervisor.status(goal)["approval"]
+    if asked and not detach and not _by_agent() and hostexec.tty_available() and _start_it():
+        supervisor.events.decide(asked, True, "at the terminal")
+        asked = None
+    if asked:
+        print(f"goal {goal} waits for your approval: ah approve {asked}    (ah deny {asked} drops it)")
+    elif detach:
+        wake(settings, goal)
+        print(f"goal {goal} runs in the background: ah goal status {goal}")
+    if detach:
+        serve.deliver(supervisor.events, settings.section("serve"), serve.notify_desktop)
+        return 0
+    return 2 if asked else None
+
+
+def _propose(settings: Settings, goal: str, run_id: str | None = None) -> tuple[Run, Any]:
+    """Goal → reviewed task graph in a run directory of its own, and ``None`` instead of a graph that nobody approved.
+    Starts nothing."""
+    from .config import ConfigError
+    from .engines import BudgetExhausted, WorkerBlocked
+    from .planner import Proposal, propose
+
+    run = Run.new(settings, run_id, prefix="plan-")
+    run.meta(id=run.id, kind="plan", task=goal, status="planning")
+    try:
+        proposal = propose(settings, goal, run=run)
+    except (BudgetExhausted, WorkerBlocked, ConfigError) as exc:
+        proposal = Proposal("budget" if isinstance(exc, BudgetExhausted) else "blocked",
+                            reason=hostexec.reason_text(exc))
+    except BaseException as exc:
+        run.meta(status="blocked" if isinstance(exc, Exception) else "cancelled",
+                 reason=hostexec.reason_text(f"{type(exc).__name__}: {exc}"))
+        raise
+    run.meta(status=proposal.status, reason=proposal.reason)
+    run.finish([f"- {proposal.status}: {proposal.reason or 'approved by the reviewer'}"])
+    if proposal.validated is not None:
+        print(_graph_text(proposal.validated))
+        print(_estimate_text(settings, proposal.validated))
+    path = run.dir / "graph.json"
+    if path.exists():
+        print(f"task graph: {path}")
+    if proposal.status != "ready":
+        print(f"ah orchestrate: {proposal.status}: {proposal.reason}; report {run.dir / 'report.md'}", file=sys.stderr)
+        return run, None
+    return run, proposal.validated
+
+
+def _estimate_text(settings: Settings, validated: Any) -> str:
+    from . import budget
+
+    estimate = budget.estimate(settings, validated, ledger(settings).rows(since=usage.since_timestamp("60d")))
+    low, high = estimate["low"], estimate["high"]
+    tokens = "tokens unknown" if low["tokens"] is None else f"{low['tokens']:,}-{high['tokens']:,} quota tokens"
+    basis = ", ".join(f"{count} {role}" for role, count in estimate["basis"].items())
+    return (f"estimate: {low['executor']}-{high['executor']} executor and {low['reviewer']}-{high['reviewer']} "
+            f"reviewer calls, {tokens} (measured calls in 60 days: {basis})")
+
+
 def _text(value: Any) -> str:
-    """Graph text for the approver: JSON-escaped, so control and bidirectional characters cannot hide anything."""
-    return json.dumps(str(value))
+    """Graph text for the approver, quoted on one line: letters of every language as they are, control and
+    bidirectional characters as escapes, so that they cannot hide anything."""
+    return hostexec.printable(json.dumps(str(value), ensure_ascii=False))
 
 
-def _print_graph(validated: Any) -> None:
+def _graph_text(validated: Any) -> str:
     """What the approver signs: the hash and every field that tells an agent what to do."""
     graph = validated.graph
-    print(f"graph {validated.graph_hash}")
-    print(f"  goal: {_text(graph['goal_summary'])}")
+    lines = [f"graph {validated.graph_hash}", f"  goal: {_text(graph['goal_summary'])}"]
     if graph.get("contract"):
-        print(f"  contract: {_text(graph['contract'])}")
-    for item in graph.get("acceptance") or []:
-        print(f"  acceptance: {_text(item)}")
+        lines.append(f"  contract: {_text(graph['contract'])}")
+    lines += [f"  acceptance: {_text(item)}" for item in graph.get("acceptance") or []]
     for node in validated.nodes:
-        print(f"  {node['id']} [{node['kind']}, {node['role']}] deps={node['deps']} "
-              f"write_set={node['params']['write_set']}")
-        print(f"    task: {_text(node['task'])}")
-        print(f"    done_when: {_text(node['done_when'])}")
-    for src, dst in validated.overlap_edges:
-        print(f"  added overlap edge {src} -> {dst}")
+        lines += [f"  {node['id']} [{node['kind']}, {node['role']}] deps={node['deps']} "
+                  f"write_set={node['params']['write_set']}",
+                  f"    task: {_text(node['task'])}", f"    done_when: {_text(node['done_when'])}"]
+    lines += [f"  added overlap edge {src} -> {dst}" for src, dst in validated.overlap_edges]
     if graph.get("shared_files"):
-        print(f"  shared_files: {graph['shared_files']}")
-    print("budget " + json.dumps(validated.limits, sort_keys=True))
+        lines.append(f"  shared_files: {graph['shared_files']}")
+    return "\n".join([*lines, "budget " + json.dumps(validated.limits, sort_keys=True)])
 
 
 def _halted(goal: str) -> int:
@@ -616,6 +713,8 @@ def _goal_state(status: dict[str, Any]) -> str:
     if status["wake_at"]:
         until = time.strftime("%Y-%m-%d %H:%M", time.localtime(status["wake_at"]))
         lines += f"\n  waiting for quota until {until}; to go on now or later: ah goal resume {status['goal']}"
+    if status["approval"]:
+        lines += f"\n  waiting for your approval: ah approve {status['approval']}"
     return lines
 
 
@@ -631,12 +730,17 @@ def _print_goal(settings: Settings, goal: str, success: str = "ready") -> int:
 
 @pipeline_sigterm(stop_goal)
 def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
-    from .core.graph import FenceLost
+    from .core.graph import FenceLost, GraphError
     from .supervisor import StartRefused, Supervisor
 
     _need_root(settings)
     supervisor = Supervisor(settings)
     try:
+        if args.goal_command == "status" and not args.id:
+            goals = [supervisor.status(row["id"]) for row in supervisor.store.unfinished()]
+            print(json.dumps(goals, indent=1, sort_keys=True) if args.json
+                  else "\n".join(map(_goal_state, goals)) or "no unfinished goal")
+            return 0
         if args.goal_command == "status":
             status = supervisor.status(args.id)
             if args.json:
@@ -652,23 +756,29 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
             return 0
         if args.goal_command == "cancel":
             if not supervisor.cancel(args.id):
-                print(f"goal {args.id}: cancel request recorded and will be applied")
+                print(f"goal {args.id}: cancel request recorded and will be applied by the process that has the goal, "
+                      f"or by `ah serve` or `ah goal resume {args.id}` when that process is gone")
             return _print_goal(settings, args.id, success="cancelled")
         goal = supervisor.resume(args.id, announce=lambda: print(
             "resuming: finished attempts are merged; a parked one goes on; attempts that did not finish are discarded "
-            "and re-run as N+1"))
+            "and re-run as N+1"), wait=args.wait)
     except gitops.SandboxQuarantineError as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
         _quarantine_help(args.id)
         return 1 if args.goal_command == "cancel" else 2
-    except (StartRefused, gitops.GitError) as exc:
+    except (StartRefused, GraphError, gitops.GitError) as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
-        if isinstance(exc, gitops.GitError) and supervisor.resumable(args.id):
+        if not isinstance(exc, StartRefused) and supervisor.resumable(args.id):
             return _halted(args.id)
         return 1 if args.goal_command == "cancel" else 2
     except FenceLost as exc:
         print(f"ah goal: {exc}; stopped without further writes", file=sys.stderr)
         return 1
+    finally:
+        if args.goal_command == "resume" and args.wait:  # in the background: nobody reads what this prints
+            from . import serve
+
+            serve.deliver(supervisor.events, settings.section("serve"), serve.notify_desktop)
     return _print_goal(settings, goal)
 
 
@@ -685,9 +795,14 @@ def _goals(settings: Settings, name: str) -> Any:
 
 
 def _load(settings: Settings, name: str, *, merging: bool = False) -> dict[str, Any]:
-    """The metadata of a finished goal or of a run."""
+    """The metadata of a finished goal or of a run that has a branch."""
+    from .supervisor import StartRefused
+
     goals = _goals(settings, name)
-    return goals.delivery(name, merging=merging) if goals else load_run(settings, name)
+    meta = goals.delivery(name, merging=merging) if goals else load_run(settings, name)
+    if not meta.get("branch"):  # a plan, a review, or a run that ended before its worktree
+        raise StartRefused(f"{name} ({meta.get('kind', 'run')}) has no branch: there is nothing to ship or merge")
+    return meta
 
 
 def cmd_ship(args: argparse.Namespace, settings: Settings) -> int:
@@ -770,7 +885,8 @@ def cmd_runs(args: argparse.Namespace, settings: Settings) -> int:
         alive = Path(meta["worktree"]).exists() if meta.get("worktree") else False
         print(f"{meta.get('id', path.parent.name):24s} {meta.get('status', meta.get('kind', '?')):10s} "
               f"{meta.get('pr', '') or ('worktree' if alive else '')} "
-              f"{format_tests(meta.get('tests_status', 'unknown'))}")
+              + ("task graph, nothing was run" if meta.get("kind") == "plan"
+                 else format_tests(meta.get("tests_status", "unknown"))))
     return 0
 
 
@@ -810,6 +926,8 @@ def cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
                 skipped = True
                 continue
             print(hostexec.reason_text(f"removed worktree {meta['worktree']}"))
+        elif path.parent.name in names:
+            print(f"{path.parent.name}: no worktree to remove (its logs are kept)")
     try:
         gitops.prune_worktrees(settings.root)
     except gitops.SandboxQuarantineError as exc:
@@ -974,6 +1092,7 @@ def cmd_send(args: argparse.Namespace, settings: Settings) -> int:
 
 def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
     from . import serve
+    from .approval import ACTION
 
     store = serve.store_for(settings)
     approval = store.approval(args.id)
@@ -986,7 +1105,7 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
     if approve and human_only(approval):
         # Running the repository's test command or a chat session's shell command on the host, or a write to a
         # protected path: only a person at a terminal can allow it.
-        if os.environ.get("AGENT_HARNESS_SURFACE") == "mcp" or not hostexec.tty_available():
+        if _by_agent() or not hostexec.tty_available():
             sys.exit(f"approval {args.id} runs code on this machine unsandboxed or changes what runs later (the "
                      "repository's test command, a shell command or a write to a protected path); approve it "
                      "yourself from an interactive terminal (`ah approve` needs a tty), not from a script, an "
@@ -1000,8 +1119,28 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
         if hostexec.read_tty_line(f"Type 'approve {args.id}' to allow it: ") != f"approve {args.id}":
             sys.exit("not approved: the confirmation did not match")
         human = True
+    if approve and approval["action"] == ACTION:
+        if _by_agent():
+            sys.exit(f"approval {args.id} starts a goal: that is for a person, not for an agent or MCP")
+        print(hostexec.describe_approval(approval))
+        if hostexec.tty_available() and not _start_it():
+            sys.exit("not approved: the goal still waits")
     if not store.decide(args.id, approve, args.note or "", human=human):
         sys.exit(f"approval {args.id} was already answered ({approval['status']})")
+    if approval["action"] == ACTION:
+        from .supervisor import StartRefused, Supervisor, wake
+
+        goal = approval["detail"]["goal"]
+        if approve:
+            wake(settings, goal)
+            print(f"approved: goal {goal} runs in the background: ah goal status {goal}")
+            return 0
+        try:
+            Supervisor(settings).cancel(goal)
+        except StartRefused as exc:
+            sys.exit(f"denied: {exc}")
+        print(f"denied: goal {goal} was dropped")
+        return 0
     waiting = "ah do continues" if approval["action"] == hostexec.ACTION else "ah serve continues"
     print(f"{'approved' if approve else 'denied'}: {hostexec.printable(approval['title'])} ({waiting})")
     return 0
@@ -1016,10 +1155,9 @@ def cmd_notifications(args: argparse.Namespace, settings: Settings) -> int:
         print("Waiting for you:")
         for approval in pending:
             print(f"  [{approval['id']}] {hostexec.printable(approval['title'])} ({_ago(approval['created'])})")
-            structured = hostexec.structured_tool_approval(approval)
-            summary = hostexec.describe_approval(approval, title_fallback=False)
-            # A tool call is shown whole (a command cut at some line is not what will run).
-            for line in summary.strip().splitlines()[: None if structured else 8]:
+            # Always whole: who answers has to know what was left out, and a command or a plan cut at some line is not
+            # what will run.
+            for line in hostexec.describe_approval(approval, title_fallback=False).strip().splitlines():
                 print(f"      {line}")
             print(f"      ah approve {approval['id']}   ·   ah deny {approval['id']}")
         print()
@@ -1027,9 +1165,9 @@ def cmd_notifications(args: argparse.Namespace, settings: Settings) -> int:
     for note in notes:
         if note["kind"] == "approval":
             continue
-        print(f"- {note['title']} ({_ago(note['created'])})")
+        print(f"- {hostexec.printable(note['title'])} ({_ago(note['created'])})")
         if note["body"]:
-            print("  " + note["body"].strip().replace("\n", "\n  ")[:3000])
+            print("  " + hostexec.printable(note["body"].strip(), multiline=True).replace("\n", "\n  ")[:3000])
     if not pending and not notes:
         print("nothing new" + ("" if args.all else " (--all shows earlier ones)"))
     return 0
@@ -1160,20 +1298,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ship", action="store_true", help="ship when ready")
     p.set_defaults(func=cmd_do)
 
-    p = sub.add_parser("orchestrate", help="run an approved task graph serially on a goal branch")
-    p.add_argument("goal", nargs="?", help="goal description (optional)")
+    p = sub.add_parser("orchestrate", help="plan a goal as a task graph and run it on a goal branch")
+    p.add_argument("goal", nargs="?", help="what to do: without --graph, plans a reviewed task graph for it, asks for "
+                                           "your approval and runs it")
+    p.add_argument("--task", type=Path, help="file with the goal")
     p.add_argument("--graph", type=Path, help="task graph JSON file")
-    p.add_argument("--approve", metavar="HASH", help="the graph hash printed by a dry run")
-    p.add_argument("--dry-run", action="store_true", help="validate and print the graph, dispatch nothing")
+    p.add_argument("--approve", metavar="HASH", help="the hash of --graph, printed by a dry run")
+    p.add_argument("--dry-run", action="store_true", help="print the graph, start nothing")
+    p.add_argument("--detach", action="store_true", help="run the goal in the background, once it is approved")
+    p.add_argument("--run-id", help="name of the planning run")
     p.set_defaults(func=cmd_orchestrate)
 
     p = sub.add_parser("goal", help="show, resume or cancel an orchestrated goal")
     goal_sub = p.add_subparsers(dest="goal_command", required=True)
-    q = goal_sub.add_parser("status", help="print a goal's state")
-    q.add_argument("id")
+    q = goal_sub.add_parser("status", help="print a goal's state, or every unfinished goal's")
+    q.add_argument("id", nargs="?")
     q.add_argument("--json", action="store_true")
-    q = goal_sub.add_parser("resume", help="claim a released or expired lease and continue")
+    q = goal_sub.add_parser("resume", help="start an approved goal, or claim a released or expired lease and continue")
     q.add_argument("id")
+    q.add_argument("--wait", action="store_true", help="stay for as long as the quota takes, and notify at the end")
     q = goal_sub.add_parser("cancel", help="request cancellation and wait for the goal to stop")
     q.add_argument("id")
     p.set_defaults(func=cmd_goal)
