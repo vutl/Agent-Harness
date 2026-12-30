@@ -76,7 +76,8 @@ ah doctor          # check everything is wired
 ah research "How do I stream responses with FastAPI and SSE in 2026?"
 ah do --task task.md --research    # plan → … → reviewed branch in a worktree
 ah runs
-ah ship <run>                      # push, PR, CI with auto-fix rounds, agent review
+ah ship <run>                      # push, PR, CI with auto-fix rounds, agent review; the PR text names no
+                                   # account and no path of this machine (runs/<run>/report.md stays here)
 ah review --pr 42 --post           # review any PR and comment on it
 ah review                          # review the checkout or worktree you are in against the base branch
 ```
@@ -96,6 +97,9 @@ ah orchestrate --graph g.json --approve <hash>   # run it (without the right has
 ah goal status <goal> [--json]
 ah goal resume <goal>                            # continue after a halt, a crash or an empty quota
 ah goal cancel <goal>                            # record a request and wait up to 30 seconds for the runner
+ah ship <goal>                                   # pull request, CI and review for a ready or partial goal
+ah merge <goal>                                  # or merge a ready goal into the local base branch
+ah clean <goal>                                  # remove its worktree
 ```
 
 ```json
@@ -117,6 +121,8 @@ ah goal cancel <goal>                            # record a request and wait up 
 - **Test outcomes** are `passed|failed|blocked|not_configured|skipped`. A command that cannot run
   (exit 126/127) is `blocked`: the node ends `env_blocked`, with no retry, and the goal is never
   `ready`. A goal is `ready` only if its final tests passed; otherwise `partial`.
+- **Shipping** takes the branch only where the final tests left it, plus CI fixes that `ah ship` made
+  itself. A `partial` goal gets a pull request that says what is missing, and `ah ship` never merges it.
 - **Budget** (`[supervisor.budget]`): nodes, executor and review rounds, model calls, wall time and
   `max_tokens`. Token use is counted as uncached input + output + 0.1 x cached input where the CLI
   reports it; calls without usage are listed as `unmeasured`, so the token total is then a lower

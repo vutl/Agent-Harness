@@ -314,6 +314,31 @@ def test_merge_refuses_regular_file_over_ignored_directory(repo, settings):
     assert (repo / "data" / "keep.txt").exists()
 
 
+def test_a_conflict_leaves_the_checkout_as_it_was(repo, settings):
+    worktree, _base, branch = gitops.create_worktree(settings, "conflict")
+    for tree in (worktree, repo):
+        (tree / "app.py").write_text(f"print({tree.name!r})\n")
+        git(tree, "commit", "-qam", "change")
+    head = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(gitops.GitError, match="failed and was undone.*app.py"):
+        gitops.merge_locally(settings, branch)
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+
+
+def test_a_merge_of_the_user_is_left_alone(repo, settings):
+    worktree, _base, branch = gitops.create_worktree(settings, "other")
+    (worktree / "feature.py").write_text("y = 2\n")
+    git(worktree, "add", "feature.py")
+    git(worktree, "commit", "-qm", "feature")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "main goes on")
+    git(repo, "merge", "-q", "-s", "ours", "--no-commit", "--no-ff", branch)
+    assert git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+    with pytest.raises(gitops.GitError, match="merge in progress"):
+        gitops.merge_locally(settings, branch)
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+
+
 def test_clean_branch_merges(repo, settings):
     worktree, _base, branch = gitops.create_worktree(settings, "clean")
     (worktree / "feature.py").write_text("y = 2\n")

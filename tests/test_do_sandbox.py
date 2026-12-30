@@ -405,7 +405,7 @@ def test_worktree_guards_and_release(settings, account, monkeypatch, state, tty,
         lambda: gitops.remove_worktree(settings, tree, branch, force=True),
         lambda: gitops.git_environment(tree),
         lambda: ship.push(settings, tree, branch),
-        lambda: ship.open_pr(settings, tree, branch, "title", tree / "new"),
+        lambda: ship.open_pr(settings, tree, branch, "title", "body", tree / "new"),
         lambda: service.workspace("chat", {"worktree": str(tree)}),
         lambda: engines.run_role(settings, "executor", "task", cwd=tree),
     ]

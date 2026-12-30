@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS goals (
     baseline TEXT NOT NULL DEFAULT '{}',
     created REAL NOT NULL, updated REAL NOT NULL,
     lease_owner TEXT, lease_token INTEGER NOT NULL DEFAULT 0, lease_until REAL,
-    cancel_requested REAL, idle REAL NOT NULL DEFAULT 0, idle_since REAL, wake_at REAL
+    cancel_requested REAL, idle REAL NOT NULL DEFAULT 0, idle_since REAL, wake_at REAL,
+    delivery TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS nodes (
     goal TEXT NOT NULL, id TEXT NOT NULL, idx INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1,
@@ -70,7 +71,7 @@ CREATE TABLE IF NOT EXISTS node_events (
 
 NEW_COLUMNS = {
     "goals": {"cancel_requested": "REAL", "idle": "REAL NOT NULL DEFAULT 0", "idle_since": "REAL",
-              "wake_at": "REAL"},
+              "wake_at": "REAL", "delivery": "TEXT NOT NULL DEFAULT '{}'"},
     "nodes": {"pid_start": "TEXT"},
 }
 
@@ -107,9 +108,9 @@ RESUMABLE = frozenset({RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED})
 
 EFFECT_ORDER = {"started": 0, "verified": 1, "done": 2}
 GOAL_FIELDS = frozenset({"status", "phase", "verified_head", "usage", "baseline", "budget", "graph_version",
-                         "approved_hash", "approval_id", "wake_at"})
+                         "approved_hash", "approval_id", "wake_at", "delivery"})
 NODE_FIELDS = frozenset({"result", "params", "pid", "pgid", "pid_start", "idem_key", "started", "ended"})
-JSON_GOAL = ("graph", "budget", "usage", "baseline")
+JSON_GOAL = ("graph", "budget", "usage", "baseline", "delivery")
 
 
 class GraphError(ValueError):

@@ -1423,6 +1423,47 @@ def test_chat_works_in_its_own_worktree_and_ships_a_pr_after_one_approval(chat_s
     assert any(n["title"].startswith("PR opened") and "pull/9" in n["body"] for n in svc.store.notifications())
 
 
+def test_a_chat_pull_request_names_no_path_of_this_machine(chat_service, remote, repo):
+    svc = chat_service
+    serve.send(svc.settings, "add the new behaviour", "web-9")
+    while svc.tick():
+        pass
+    worktree = svc.sessions.load("web-9")[1]["worktree"]
+    serve.request_ship(svc.settings, "web-9", f"Change {worktree}/feature.txt like {repo}/app.py")
+    svc.tick()
+    [approval] = svc.store.approvals()
+    svc.store.decide(approval["id"], True)
+    svc.tick()
+    [created] = svc.created
+    assert created[created.index("--title") + 1] == "Change feature.txt like app.py"
+    assert git(remote, "log", "-1", "--format=%B", approval["detail"]["branch"]) == "Change feature.txt like app.py"
+    assert str(repo.parent) not in Path(created[created.index("--body-file") + 1]).read_text()
+
+
+def test_a_long_first_line_is_masked_before_it_is_cut(chat_service, repo):
+    svc = chat_service
+    start = "x" * 60  # the cut at 72 falls into the path
+    serve.send(svc.settings, f"{start} {repo}/app.py needs work", "web-10")
+    while svc.tick():
+        pass
+    serve.request_ship(svc.settings, "web-10")
+    svc.tick()
+    [approval] = svc.store.approvals()
+    assert approval["detail"]["title"] == f"{start} app.py needs work"[:72]
+
+
+def test_the_commit_of_a_ci_fix_names_no_path_of_this_machine(service):
+    def fixer(worktree, task):
+        (worktree / "app.py").write_text("VALUE = 2\n")
+        return f"changed {worktree}/app.py"
+
+    service.fixer = fixer
+    service.poll_github()
+    service.tick()
+    [approval] = service.store.approvals()
+    assert git(approval["detail"]["worktree"], "log", "-1", "--format=%b") == "changed app.py"
+
+
 def test_declined_ship_keeps_the_session_and_pushes_nothing(chat_service, remote):
     svc = chat_service
     serve.send(svc.settings, "add the new behaviour", "web-2")

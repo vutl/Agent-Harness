@@ -1443,6 +1443,9 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
             raise GitError(f"main checkout is on {current!r}, not {target!r}")
         if git("status", "--porcelain", "--untracked-files=no", SUBMODULES_SKIP, cwd=root):
             raise GitError("main checkout has uncommitted changes to tracked files")
+        # A merge of the user's own can leave no change to see; the abort below would throw it away.
+        if git("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=root, check=False):
+            raise GitError("main checkout has a merge in progress")
         merge_base = git("merge-base", "--end-of-options", target, branch, cwd=root)
         problems = unsafe_changes(settings, root, merge_base, branch)
         risky = local_paths_at_risk(settings, branch, merge_base)
@@ -1450,7 +1453,11 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
             problems += [f"{path}: exists locally (untracked/ignored); the merge would overwrite it" for path in risky]
         if problems:
             raise GitError("refusing to merge:\n  " + "\n  ".join(problems))
-        git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options", branch, cwd=root)
+        try:
+            git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options", branch, cwd=root)
+        except GitError as exc:  # the checkout is the user's: never left inside a merge
+            undone = git_process("merge", "--abort", cwd=root).returncode == 0
+            raise GitError(f"merging {branch} failed{' and was undone' if undone else ''}: {exc}") from exc
         return git("rev-parse", "--short", "HEAD", cwd=root)
 
 

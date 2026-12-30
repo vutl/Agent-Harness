@@ -674,10 +674,28 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
 
 # --- ship / review / merge ---------------------------------------------------------
 
+def _goals(settings: Settings, name: str) -> Any:
+    """The supervisor when ``name`` is a goal, else ``None``."""
+    from .supervisor import Supervisor
+
+    if not (settings.state_dir / "serve.db").exists():
+        return None
+    supervisor = Supervisor(settings)
+    return supervisor if supervisor.store.goal(name) else None
+
+
+def _load(settings: Settings, name: str, *, merging: bool = False) -> dict[str, Any]:
+    """The metadata of a finished goal or of a run."""
+    goals = _goals(settings, name)
+    return goals.delivery(name, merging=merging) if goals else load_run(settings, name)
+
+
 def cmd_ship(args: argparse.Namespace, settings: Settings) -> int:
+    from .supervisor import StartRefused
+
     try:
-        pr = ship(settings, load_run(settings, args.run), executor=args.executor, merge=args.merge)
-    except (ShipError, gitops.GitError, FileNotFoundError) as exc:
+        pr = ship(settings, _load(settings, args.run), executor=args.executor, merge=args.merge)
+    except (ShipError, StartRefused, gitops.GitError, FileNotFoundError) as exc:
         print(f"ah ship: {exc}", file=sys.stderr)
         return 1
     print(pr)
@@ -729,12 +747,14 @@ def cmd_review(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_merge(args: argparse.Namespace, settings: Settings) -> int:
-    meta = load_run(settings, args.run)
+    from .supervisor import StartRefused
+
     try:
+        meta = _load(settings, args.run, merging=True)
         if meta.get("worktree"):
             gitops.check_quarantine(Path(meta["worktree"]))
         head = gitops.merge_locally(settings, meta["branch"])
-    except gitops.GitError as exc:
+    except (StartRefused, gitops.GitError, FileNotFoundError) as exc:
         print(f"ah merge: {exc}", file=sys.stderr)
         return 1
     print(f"merged {meta['branch']} → {head}")
@@ -755,10 +775,21 @@ def cmd_runs(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
+    from .supervisor import StartRefused
+
     _need_root(settings)
-    runs = sorted((settings.state_dir / "runs").glob("*/run.json"))
-    targets = [p for p in runs if args.all or p.parent.name in args.runs]
     skipped = False
+    names = set(args.runs)
+    for name in args.runs:
+        try:
+            if goals := _goals(settings, name):
+                goals.record(name)
+        except StartRefused as exc:
+            print(f"skipped {name}: {exc}")
+            names.discard(name)
+            skipped = True
+    runs = sorted((settings.state_dir / "runs").glob("*/run.json"))
+    targets = [p for p in runs if args.all or p.parent.name in names]
     try:
         for reason in testbox.clean_scratch(settings):
             print(hostexec.reason_text(reason))
@@ -1148,7 +1179,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_goal)
 
     p = sub.add_parser("ship", help="push, PR, CI, review, merge per policy")
-    p.add_argument("run")
+    p.add_argument("run", help="a run, or a goal that is ready or partial")
     p.add_argument("--executor", default="executor")
     p.add_argument("--merge", choices=["manual", "auto"])
     p.set_defaults(func=cmd_ship)
@@ -1160,7 +1191,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-id")
     p.set_defaults(func=cmd_review)
 
-    p = sub.add_parser("merge", help="guarded local merge of a run's branch")
+    p = sub.add_parser("merge", help="guarded local merge of a run's or a ready goal's branch")
     p.add_argument("run")
     p.set_defaults(func=cmd_merge)
 

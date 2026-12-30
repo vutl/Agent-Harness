@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import budget, gitops, integrate, pipeline
+from . import budget, gitops, integrate, pipeline, redact
 from .backends import get_backend
 from .config import Settings
 from .core import graph as g
@@ -129,6 +129,8 @@ class Supervisor:
             ctx = self._context(fence, worktree, branch)
             with self.store.transaction(fence) as tx:
                 self._add_nodes(tx, validated, base_sha)
+                # What ``ah ship`` compares with before anything starts in this worktree again.
+                tx.set_goal(delivery={"agent_config": gitops.agent_config_fingerprint(worktree)})
                 tx.set_phase(g.RUN)
             self._alive(fence)
             yield ctx
@@ -775,8 +777,11 @@ class Supervisor:
         if not any(node["status"] == g.DONE for node in nodes):
             self._end(fence, g.GOAL_FAILED, "no node was merged")
             return
-        outcome, _summary = integrate.final_verify(ctx)
+        outcome, summary = integrate.final_verify(ctx)
         self._alive(fence)
+        with self.store.transaction(fence) as tx:
+            tx.set_goal(delivery={**tx.goal()["delivery"], "tests_status": outcome.replace("_", " "),
+                                  "tests_summary": summary})
         reasons = [f"{node['id']}:{node['status']}" for node in unresolved]
         if outcome != "passed":
             reasons.append(f"final_tests:{outcome}")
@@ -790,6 +795,48 @@ class Supervisor:
     def _end(self, fence: g.Fence, phase: str, status: str) -> None:
         with self.store.transaction(fence) as tx:
             tx.set_phase(phase, status)
+
+    # --- what leaves the goal --------------------------------------------------------------------
+
+    def record(self, goal: str) -> dict[str, Any]:
+        """Describe an ended goal in ``runs/<goal>/run.json`` like a run, and return that."""
+        row = self.store.goal(goal)
+        if row is None:
+            raise StartRefused(f"no goal {goal!r}")
+        if row["phase"] not in g.GOAL_TERMINAL:
+            raise StartRefused(f"goal {goal} is {row['phase']}: go on with `ah goal resume {goal}` or end it with "
+                               f"`ah goal cancel {goal}`")
+        nodes = []
+        for node in self.status(goal)["nodes"]:
+            try:
+                attempt = pipeline.load_run(self.settings, g.attempt_name(goal, node["id"], node["attempt"]))
+            except (OSError, ValueError):  # never started, or its logs were removed
+                attempt = {}
+            nodes.append({**{key: node[key] for key in ("id", "kind", "status", "tests")},
+                          "reviewed": attempt.get("reviewed")})
+        worktree, branch = integrate.integration_names(self.settings, goal)
+        pipeline.Run.new(self.settings, goal).meta(
+            id=goal, kind="goal", worktree=str(worktree), branch=branch, base=row["base_sha"],
+            task=redact.clip(row["spec"], 2000), status=row["phase"], reason=row["status"], nodes=nodes,
+            **row["delivery"])
+        return pipeline.load_run(self.settings, goal)
+
+    def delivery(self, goal: str, *, merging: bool = False) -> dict[str, Any]:
+        """What ``ah ship``, or with ``merging`` ``ah merge``, needs of a finished goal, checked against its branch."""
+        meta = self.record(goal)
+        if meta["status"] != g.READY and (merging or meta["status"] != g.PARTIAL):
+            way = f"; `ah ship {goal}` opens a pull request for a person" if meta["status"] == g.PARTIAL else ""
+            raise StartRefused(f"goal {goal} is {meta['status']} ({meta['reason']}), not ready{way}")
+        worktree = gitops.validate_resume_worktree(self.settings, Path(meta["worktree"]), meta["branch"])
+        head = gitops.git("rev-parse", "HEAD", cwd=worktree)
+        verified = self.store.goal(goal)["verified_head"]
+        # A CI fix that ``ah ship`` committed was tested by the CI of its pull request, so only there it goes on.
+        if head != verified and (merging or head != meta.get("shipped_head")):
+            raise gitops.GitError(f"{meta['branch']} is at {head[:12]}, not at the verified head {verified[:12]}")
+        base = gitops.configured_base(self.settings)
+        if merging and not gitops.is_ancestor(worktree, meta["base"], f"refs/heads/{base}"):
+            raise gitops.GitError(f"{base} no longer contains {meta['base'][:12]}, where the goal started")
+        return meta
 
     # --- status ----------------------------------------------------------------------------------
 

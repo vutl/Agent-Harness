@@ -1,12 +1,13 @@
 """Shipping with local git transport and a stateful GitHub CLI fake."""
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from agent_harness import engines, pipeline, ship
+from agent_harness import engines, pipeline, redact, ship
 from conftest import TAMPER_MODES, commit, git, make_run, tamper_git_dir
 
 URL = "https://github.com/example/project/pull/1"
@@ -143,6 +144,98 @@ def test_repeated_shipping_reuses_branch_and_open_pr(shipping):
     for call in lists:
         assert call == ("pr", "list", "--state", "open", "--head", meta["branch"], "--base", "main", "--json", "url")
     assert pipeline.load_run(settings, "ship")["branch"] == meta["branch"]
+
+
+def sent(fake):
+    """Title, body and review comment that went to GitHub."""
+    [create] = [call for call in fake.calls if call[:2] == ("pr", "create")]
+    [review] = [call for call in fake.calls if call[:2] == ("pr", "review")]
+    files = [Path(call[call.index("--body-file") + 1]).read_text() for call in (create, review)]
+    return [create[create.index("--title") + 1], *files]
+
+
+@pytest.mark.parametrize("private", ["", "/private"])
+def test_nothing_private_goes_to_github(shipping, monkeypatch, private):
+    """Changed: the body of a pull request was the run's ``report.md``, with its worktree path and account names."""
+    settings, meta, fake = shipping
+    home = settings.root.parent
+    monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("DEPLOY_TOKEN", "hunter2-hunter2")
+
+    def spelled(path):  # macOS has two names for the same temporary directory
+        return private + str(path).removeprefix("/private")
+
+    text = f"{spelled(meta['worktree'])}/a.py {spelled(settings.root)}/b.py {spelled(home)}/c.txt hunter2-hunter2"
+    issue = {"severity": "minor", "file": f"{spelled(meta['worktree'])}/a.py", "line": 1, "problem": text, "fix": text}
+    run = pipeline.Run(settings, "ship", settings.state_dir / "runs" / "ship", [])
+    run.meta(task=f"See {text}\nmore", tests_status="failed", tests_summary=text,
+             reviewed={"verdict": "approve", "notes": [issue]})
+    run.save("report.md", f"- worktree: {meta['worktree']}\n- account: somebody\n")
+    monkeypatch.setattr(ship, "run_role", lambda s, role, *a, **k: engines.CallResult(
+        True, json.dumps({"verdict": "approve", "issues": [issue]}), role, "f", "somebody", 0, None))
+    ship.ship(settings, pipeline.load_run(settings, "ship"))
+    title, body, review = sent(fake)
+    clean = "a.py b.py ~/c.txt [REDACTED]"
+    assert title == f"See {clean}"
+    assert body == (f"See {clean}\nmore\n\n- tests: failed — {clean}\n- review: approve\n  - a.py: {clean}\n\n"
+                    "Prepared with agent-harness, run ship\n")
+    assert f"`a.py:1`: {clean}" in review and f"Fix: {clean}" in review
+    for part in (title, body, review):
+        assert str(home).removeprefix("/private") not in part and "hunter2" not in part and "somebody" not in part
+
+
+def test_public_text_only_shortens_whole_paths(settings, monkeypatch):
+    root, home = settings.root, settings.root.parent
+    monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: home))
+    worktree = settings.state_dir / "wt" / "run-1"
+    for text, public in ((f"in {worktree}", "in ."), (f"'{root}'", "'.'"), (f"{home}: x", "~: x"),
+                         (f"{root}-old/x", f"~/{root.name}-old/x"), (f"{home}-b/x", f"{home}-b/x"),
+                         (f"{root}.old/x", f"~/{root.name}.old/x"), (f"see {root}.", "see .."),
+                         (f"\\n{root}/x", "\\nx"),
+                         (f"/tmp/claude/{re.sub('[^A-Za-z0-9]', '-', str(root))}/x", f"/tmp/claude/~-{root.name}/x"),
+                         ("src/app.py and /usr/bin/git", "src/app.py and /usr/bin/git")):
+        assert ship.public_text(settings, text) == public
+    monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: Path("/")))  # a container: not every path is private
+    assert ship.public_text(settings, "/usr/bin/git") == "/usr/bin/git"
+    monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: Path("/root")))
+    assert ship.public_text(settings, "/root/x src/root/x as-root") == "~/x src/root/x as-root"
+
+
+def test_a_cut_never_leaves_half_a_word():
+    assert redact.clip("one two", 7) == "one two"
+    assert redact.clip("see /Users/somebody/x now", 12) == "see "
+    assert redact.clip("at /Users/somebody/x now", 12, tail=True) == " now"
+    assert pipeline._test_summary("x" * 100 + "/Users/somebody/" + "y" * 290 + " broke", 1) == "broke"
+
+
+@pytest.mark.parametrize("meta,says", [
+    ({"status": "ready"}, ""),
+    ({"status": "budget", "reason": "budget reached: route=somebody, model=m per day: 5 tokens / $12.00"},
+     "**Not finished:** the run ended with status budget\n"),
+    ({"kind": "goal", "status": "partial", "reason": "partial:a"}, "**Not finished:** partial:a\n"),
+    ({"status": "changes", "outcome": {"open_issues": [{"file": "a.py", "problem": "wrong value"}]}},
+     "**Not finished:** the run ended with status changes\n- open: a.py: wrong value\n"),
+])
+def test_the_pull_request_says_when_the_run_did_not_finish(meta, says):
+    body = ship.pr_body({"id": "x", "branch": "b", "tests_status": "passed", **meta})
+    assert ("Not finished" in body) == bool(says) and says in body
+    assert "somebody" not in body and "$" not in body
+
+
+def test_a_commit_that_appears_while_the_checks_run_is_not_pushed(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    checks = ship.wait_for_checks
+
+    def wait(worktree, pr):
+        commit(worktree, "late.py")
+        return checks(worktree, pr)
+
+    monkeypatch.setattr(ship, "wait_for_checks", wait)
+    monkeypatch.setattr(ship, "run_role", lambda *args, **kwargs: pytest.fail("a model was called"))
+    with pytest.raises(ship.ShipError, match="moved while the checks ran"):
+        ship.ship(settings, meta)
+    assert "late.py" not in git(settings.root, "ls-tree", "--name-only", f"origin/{meta['branch']}")
 
 
 @pytest.mark.parametrize("unusable", [False, True])

@@ -1173,6 +1173,25 @@ def test_the_invalid_first_reply_is_saved_next_to_the_run_log(settings, monkeypa
     assert not list(run.dir.glob("*.invalid.txt"))
 
 
+def test_a_verdict_is_dropped_when_the_next_round_starts(settings, monkeypatch):
+    """The pull request of a run that stopped in round 2 must not show the approval of round 1's code."""
+    def run_role(settings, role, prompt, *, cwd=None, **kwargs):
+        if role == "reviewer":
+            if (cwd / "f.py").read_text() == "2":
+                raise engines.QuotaExhausted("limit")
+            text = '{"verdict":"changes","issues":[]}'
+        else:
+            (cwd / "f.py").write_text("2" if (cwd / "f.py").exists() else "1")
+            text = "done"
+        return engines.CallResult(True, text, role, "m", "a", 0, None)
+
+    monkeypatch.setattr(pipeline, "run_role", run_role)
+    run = pipeline.Run.new(settings, "stopped")
+    with pytest.raises(engines.QuotaExhausted):
+        pipeline.execute(settings, run=run, task="t", plan="p", executor="executor", max_rounds=1)
+    assert pipeline.load_run(settings, "stopped")["reviewed"] is None
+
+
 def test_review_with_retry_calls_on_invalid_only_before_a_retry():
     seen = []
 
