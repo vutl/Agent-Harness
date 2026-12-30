@@ -2,14 +2,38 @@
 
 import json
 import re
+import subprocess
 import time
 
 import pytest
 from test_mcp import call
 from test_planner import APPROVE, answer
-from test_supervisor import Roles, graph_of, make_goal, node, reload, sup_settings, write_node_file  # noqa: F401
+from test_supervisor import (  # noqa: F401
+    Roles,
+    Stops,
+    graph_of,
+    make_goal,
+    no_waiting,
+    node,
+    quota,
+    reload,
+    sup_settings,
+    write_node_file,
+)
 
-from agent_harness import approval, cli, config, engines, gitops, integrate, jobs, pipeline, serve, supervisor
+from agent_harness import (
+    approval,
+    cli,
+    config,
+    engines,
+    gitops,
+    integrate,
+    jobs,
+    pipeline,
+    planner,
+    serve,
+    supervisor,
+)
 from agent_harness.core import graph as g
 from agent_harness.core import hostexec
 from agent_harness.decompose import validate_graph
@@ -19,6 +43,7 @@ from conftest import commit, git
 pytestmark = pytest.mark.usefixtures("stand_in_sandbox")
 
 ONE = graph_of(node("a", ["src/a"]))
+NOTIFY = serve.notify_desktop  # the ``desktop`` fixture replaces it
 AUTO = '[supervisor]\napprove_plan = "risk_based"\nauto_approve = {{ write = {write}, max_nodes = 2 }}\n'
 
 
@@ -157,10 +182,45 @@ def test_a_start_that_was_killed_is_made_again(sup_settings, monkeypatch, repo):
     with pytest.raises(StartRefused, match="is not at"):  # somebody worked there
         boss.resume(goal)
     assert (worktree / "mine.py").exists()
+    row, [note, *_question] = boss.store.goal(goal), boss.events.notifications()
+    assert row["phase"] == "halted" and "is not at" in row["status"] and "is not at" in note["body"]
     git(worktree, "reset", "-q", "--hard", "HEAD~1")
-    assert boss.store.goal(goal)["phase"] == "approve"
     boss.resume(goal)
     assert boss.store.goal(goal)["phase"] == "ready"
+
+
+def test_a_goal_that_the_configuration_forbids_since_says_so(sup_settings, monkeypatch, desktop, capsys):  # noqa: F811
+    roles = Roles(monkeypatch, write_node_file)
+    boss, goal, asked = waiting(sup_settings)
+    boss.events.decide(asked, True)
+    (config.user_dir() / "config.toml").write_text('[models]\nallowed = ["haiku"]\n')
+    assert cli.main(["goal", "resume", goal, "--wait"]) == 1
+    assert f"ah goal resume {goal}" in (err := capsys.readouterr().err) and "outside [models] allowed" in err
+    assert boss.store.goal(goal)["phase"] == "halted" and f"goal {goal}: halted" in desktop
+    assert "outside [models] allowed" in boss.events.notifications()[0]["body"] and roles.calls == []
+
+
+def test_a_refusal_that_nobody_sees_is_a_notification(sup_settings, repo, monkeypatch):  # noqa: F811
+    Roles(monkeypatch, write_node_file)
+    _boss, goal, asked = waiting(sup_settings)
+    boss = Supervisor(reload(repo, supervisor="[supervisor]\nheartbeat_seconds = 0\n"))
+    boss.events.decide(asked, True)
+    for wait, notes in ((False, 0), (True, 1), (True, 1)):  # the same reason is told once
+        with pytest.raises(StartRefused, match="heartbeat_seconds"):
+            boss.resume(goal, wait=wait)
+        told = [note for note in boss.events.notifications() if note["kind"] == "outcome"]
+        assert len(told) == notes and boss.due() == [goal]
+    assert told[0]["title"] == f"goal {goal} did not go on" and "heartbeat_seconds" in told[0]["body"]
+
+
+def test_a_start_that_a_person_stopped_waits_for_a_person(sup_settings, monkeypatch):  # noqa: F811
+    boss, goal, asked = waiting(sup_settings)
+    boss.events.decide(asked, True)
+    monkeypatch.setattr(gitops, "create_worktree", lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        boss.resume(goal)
+    row = boss.store.goal(goal)
+    assert (row["phase"], row["lease_owner"]) == ("approve", None) and boss.due() == []
 
 
 # --- without a terminal --------------------------------------------------------------------------------
@@ -183,6 +243,102 @@ def test_due_goals_need_nobody(sup_settings, repo, state, due):  # noqa: F811
     with store._db() as db:
         db.execute(f"UPDATE goals SET {', '.join(f'{name}=?' for name in state)}", list(state.values()))
     assert boss.due() == [goal] * due
+
+
+class Once(Roles):
+    """``Roles`` whose first executor call runs ``event`` when its work is done."""
+
+    def __init__(self, monkeypatch, event):
+        def writer(cwd):
+            write_node_file(cwd)
+            if len(self.executors) == 1:
+                event()
+
+        super().__init__(monkeypatch, writer)
+
+
+@pytest.mark.parametrize("wait,cut_off,calls", [(True, False, 1), (True, True, 2), (False, True, 1)])
+def test_a_goal_in_the_background_goes_on_after_the_machine_slept(sup_settings, monkeypatch, wait, cut_off,  # noqa: F811
+                                                                  calls):
+    now = [1000.0]
+    boss = Supervisor(sup_settings, clock=lambda: now[0])
+
+    def sleep():
+        now[0] += 10_000
+        if cut_off:  # the heartbeat saw it before the call was over; else the finished work counts
+            raise g.CallCancelled
+
+    roles = Once(monkeypatch, sleep)
+    goal = boss.submit(ONE, approve=validate_graph(ONE, sup_settings).graph_hash)
+    if wait:
+        boss.resume(goal, wait=True)
+        assert boss.store.goal(goal)["phase"] == "ready"
+    else:
+        with pytest.raises(g.FenceLost):
+            boss.resume(goal)
+        assert boss.store.goal(goal)["phase"] == "run" and boss.due() == [goal]
+    assert len(roles.executors) == calls
+
+
+def test_a_lease_that_is_lost_each_time_is_for_a_person(sup_settings, monkeypatch):  # noqa: F811
+    now, starts, real = [1000.0], [], gitops.create_worktree
+    boss = Supervisor(sup_settings, clock=lambda: now[0])
+
+    def slow(*args, **kwargs):
+        now[0] += 10_000
+        starts.append(now[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gitops, "create_worktree", slow)
+    goal = boss.submit(ONE, approve=validate_graph(ONE, sup_settings).graph_hash)
+    with pytest.raises(g.FenceLost):
+        boss.resume(goal, wait=True)
+    assert len(starts) == supervisor.WAKES and boss.due() == [goal]
+
+
+@pytest.mark.parametrize("wait", [True, False])
+def test_a_shutdown_does_not_stop_a_goal_in_the_background(sup_settings, monkeypatch, wait):  # noqa: F811
+    now = [1000.0]
+    boss = Supervisor(sup_settings, clock=lambda: now[0])
+    Once(monkeypatch, lambda: (_ for _ in ()).throw(SystemExit(143)))
+    goal = boss.submit(ONE, approve=validate_graph(ONE, sup_settings).graph_hash)
+    with pytest.raises(SystemExit):
+        boss.resume(goal, wait=wait)
+    assert boss.store.goal(goal)["phase"] == "run" and boss.due() == []
+    now[0] += 10_000
+    assert boss.due() == ([goal] if wait else [])  # a person who sends SIGTERM to a command stops the goal
+    boss.resume(goal)
+    assert boss.store.goal(goal)["phase"] == "ready"
+
+
+def test_what_counts_as_progress(repo, isolated_home, monkeypatch):
+    settings, now = no_waiting(repo), [1000.0]
+    boss = Supervisor(settings, clock=lambda: now[0])
+    Stops(monkeypatch, {0: quota(1500.0)})
+    goal = boss.submit(ONE, approve=validate_graph(ONE, settings).graph_hash)
+    assert boss.store.progressed(goal) == 0
+    boss.resume(goal)
+    assert boss.store.goal(goal)["phase"] == "parked" and boss.store.progressed(goal) == 1000
+    now[0] = 1501.0
+    boss.resume(goal)
+    assert boss.store.goal(goal)["phase"] == "ready" and boss.store.progressed(goal) == 1501
+
+
+def test_a_goal_that_gets_somewhere_is_woken_again(sup_settings, started, monkeypatch):  # noqa: F811
+    known = {f"g1.r{n}": {"state": "lost", "started": 100 * n, "log": f"log{n}"} for n in (1, 2, 3)}
+    monkeypatch.setattr(jobs, "status", lambda settings, name: known.get(name))
+    monkeypatch.setattr(g.GraphStore, "progressed", lambda self, goal: 150)
+    assert supervisor.wake(sup_settings, "g1") == "g1.r4"
+    known["g1.r4"] = {"state": "lost", "started": 400, "log": "log4"}
+    assert supervisor.wake(sup_settings, "g1") is None  # three since
+    known["g1.r4"]["state"] = "cancelled"
+    monkeypatch.setattr(g.GraphStore, "progressed", lambda self, goal: 500)
+    assert supervisor.wake(sup_settings, "g1") is None and len(started) == 1
+
+
+def test_a_job_that_never_got_a_process_is_passed_over(sup_settings, started):  # noqa: F811
+    (jobs.jobs_dir(sup_settings) / "g1.r1.json").touch()
+    assert supervisor.wake(sup_settings, "g1") == "g1.r2"
 
 
 def test_wake_starts_one_job_and_gives_up_after_three(sup_settings, started, monkeypatch):  # noqa: F811
@@ -214,6 +370,44 @@ def test_the_service_goes_on_with_due_goals_only(sup_settings, started):  # noqa
     boss.events.decide(asked, True)
     service.run_once(github=False)
     assert [name for name, *_ in started] == [f"{goal}.r1"] and f"goal {goal} goes on" in lines[-1]
+
+
+def test_the_service_shows_what_goals_say_and_no_answered_question(sup_settings, started, monkeypatch):  # noqa: F811
+    boss, goal, asked = waiting(sup_settings)
+    boss.events.decide(asked, True)
+    monkeypatch.setattr(jobs, "status", lambda settings, name: {"state": "lost", "started": 0, "log": "x"}
+                        if name[-1] in "123" else None)
+    shown = []
+    service = serve.Service(sup_settings, desktop=lambda title, body: shown.append(title), log=lambda line: None)
+    for _round in range(2):
+        service.run_once(github=False)
+        assert shown == [f"goal {goal} does not go on by itself"] and started == []
+
+
+def test_one_goal_that_fails_does_not_hold_up_the_others(sup_settings, monkeypatch):  # noqa: F811
+    goals = []
+    for _ in range(2):
+        boss, goal, asked = waiting(sup_settings)
+        boss.events.decide(asked, True)
+        goals.append(goal)
+    first, lines = boss.due()[0], []
+    monkeypatch.setattr(supervisor, "wake", lambda settings, goal: 1 / 0 if goal == first else "job")
+    serve.Service(sup_settings, desktop=None, log=lines.append).run_once(github=False)
+    assert "ZeroDivisionError" in lines[0] and "goes on in the background (job job)" in lines[1] and len(goals) == 2
+
+
+def test_a_desktop_text_is_never_a_part_of_the_script(monkeypatch):
+    found = []
+    monkeypatch.setattr(serve.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(serve.subprocess, "run", lambda command, **options: found.append(command))
+    NOTIFY('kế hoạch "x"\u202e', "dòng một \\\ndòng hai\x1b[2J")
+    [command] = found
+    assert command[0] == "osascript" and command[-2:] == [
+        'ah: kế hoạch "x"\\u202e', "dòng một \\\ndòng hai\\x1b[2J"]
+    assert "kế" not in "".join(command[:-2])
+    for error in (OSError("no osascript"), subprocess.TimeoutExpired("osascript", 10)):
+        monkeypatch.setattr(serve.subprocess, "run", lambda *args, error=error, **options: (_ for _ in ()).throw(error))
+        NOTIFY("title", "body")
 
 
 def test_a_goal_that_cannot_be_read_does_not_stop_the_service(sup_settings, monkeypatch):  # noqa: F811
@@ -279,6 +473,51 @@ def test_a_sentence_becomes_a_goal_that_runs_after_ah_approve(sup_settings, plan
     assert cli.main(["goal", "status"]) == 0 and "no unfinished goal" in capsys.readouterr().out
 
 
+def test_a_person_reads_the_whole_plan_before_the_answer(sup_settings, started, tty, monkeypatch, capsys):  # noqa: F811
+    task = "đo tốc độ\u202e, rồi sửa"
+    graph = graph_of(*({**node(name, [f"src/{name}"]), "task": task, "done_when": "xong"} for name in "abcd"))
+    validated = validate_graph(graph, sup_settings)
+    boss, goal, asked = waiting(sup_settings, graph)
+    with boss.events._db() as db:
+        detail = boss.events.approval(asked)["detail"] | {"summary": cli._graph_text(validated)}
+        db.execute("UPDATE approvals SET detail=?", (json.dumps(detail),))
+    lines = cli._graph_text(validated).splitlines()
+    assert len(lines) > 12 and '    task: "đo tốc độ\\u202e, rồi sửa"' in lines
+    assert cli.main(["notifications"]) == 0
+    out = capsys.readouterr().out
+    assert all(line in out for line in lines)
+
+    for typed in ("", "y", "yes"):
+        seen = []
+        monkeypatch.setattr(hostexec, "read_tty_line", lambda question, typed=typed, seen=seen: seen.append(
+            capsys.readouterr().out) or typed)
+        if typed == "yes":
+            assert cli.main(["approve", asked]) == 0
+        else:
+            with pytest.raises(SystemExit, match="still waits"):
+                cli.main(["approve", asked])
+            assert boss.events.approval(asked)["status"] == "pending" and started == []
+        assert all(line in seen[0] for line in lines)  # before the question
+    assert [name for name, *_ in started] == [f"{goal}.r1"]
+
+
+def test_an_agent_cannot_approve_a_goal(sup_settings, started, monkeypatch):  # noqa: F811
+    boss, _goal, asked = waiting(sup_settings)
+    monkeypatch.setenv("AGENT_HARNESS_SURFACE", "mcp")
+    with pytest.raises(SystemExit, match="for a person"):
+        cli.main(["approve", asked])
+    assert boss.events.approval(asked)["status"] == "pending" and started == []
+
+
+@pytest.mark.parametrize("error,status", [(KeyboardInterrupt(), "cancelled"), (OSError("disk full"), "blocked")])
+def test_a_planning_run_that_stops_says_so(sup_settings, monkeypatch, error, status):  # noqa: F811
+    monkeypatch.setattr(planner, "propose", lambda *args, **kwargs: (_ for _ in ()).throw(error))
+    with pytest.raises(type(error)):
+        cli.cmd_orchestrate(cli.build_parser().parse_args(["orchestrate", "add one"]), sup_settings)
+    [run] = (sup_settings.state_dir / "runs").glob("plan-*/run.json")
+    assert json.loads(run.read_text())["status"] == status
+
+
 def test_ah_deny_drops_the_goal(sup_settings, planned, started, capsys):  # noqa: F811
     assert cli.main(["orchestrate", "add one"]) == 2
     row = the_goal(sup_settings)
@@ -325,6 +564,20 @@ def test_a_detached_goal_asks_through_the_notifications(sup_settings, planned, s
     assert cli.main(["orchestrate", "--detach", "add one"]) == 0
     [title] = desktop
     assert the_goal(sup_settings)["approval_id"] in title and started == []
+
+
+def test_a_graph_with_its_hash_runs_in_the_background(sup_settings, started, tmp_path, capsys):  # noqa: F811
+    file = tmp_path / "graph.json"
+    file.write_text(json.dumps(ONE))
+    for wrong in ([], ["--approve", "no"]):  # a graph file is approved with its hash, also here
+        assert cli.main(["orchestrate", "--detach", "--graph", str(file), *wrong]) == 2
+    boss = Supervisor(sup_settings)
+    assert boss.store.unfinished() == [] and boss.events.approvals() == [] and started == []
+    digest = capsys.readouterr().out.splitlines()[-1]
+    assert cli.main(["orchestrate", "--detach", "--graph", str(file), "--approve", digest]) == 0
+    row = the_goal(sup_settings)
+    assert (row["approved_hash"], row["approval_mode"]) == (digest, "cli_flag")
+    assert [name for name, *_ in started] == [f"{row['id']}.r1"]
 
 
 # --- other agents -----------------------------------------------------------------------------------------

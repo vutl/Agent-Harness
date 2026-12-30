@@ -305,13 +305,20 @@ class EventStore:
                 db.executemany("UPDATE outbox SET seen=1 WHERE id=?", [(row["id"],) for row in rows])
         return rows
 
-    def undelivered(self) -> list[dict[str, Any]]:
+    def take_undelivered(self) -> list[dict[str, Any]]:
+        """The entries that no desktop has shown, without questions answered meanwhile. Each is given out once, also
+        to two processes that ask at the same time."""
+        new = "FROM outbox WHERE delivered=0"
         with self._db() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM outbox WHERE delivered=0 ORDER BY id")]
-
-    def mark_delivered(self, ids: list[int]) -> None:
-        with self._db() as db:
-            db.executemany("UPDATE outbox SET delivered=1 WHERE id=?", [(i,) for i in ids])
+            if not db.execute(f"SELECT 1 {new} LIMIT 1").fetchone():
+                return []
+            db.execute("BEGIN IMMEDIATE")
+            rows = [dict(row) for row in db.execute(
+                f"SELECT * {new} AND (kind != 'approval' OR ref IN (SELECT id FROM approvals WHERE status='pending')) "
+                "ORDER BY id")]
+            db.execute("UPDATE outbox SET delivered=1 WHERE delivered=0")
+            db.execute("COMMIT")
+        return rows
 
     # --- approvals -----------------------------------------------------------------
 
