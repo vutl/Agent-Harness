@@ -104,7 +104,7 @@ PARKED = "parked"
 READY, PARTIAL, GOAL_FAILED, GOAL_CANCELLED, GOAL_NEEDS_HUMAN = "ready", "partial", "failed", "cancelled", "needs_human"
 PHASES = (PLAN, REVIEW, APPROVE, RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED)
 GOAL_TERMINAL = frozenset({READY, PARTIAL, GOAL_FAILED, GOAL_CANCELLED, GOAL_NEEDS_HUMAN})
-RESUMABLE = frozenset({RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED})
+RESUMABLE = frozenset({APPROVE, RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED})
 
 EFFECT_ORDER = {"started": 0, "verified": 1, "done": 2}
 GOAL_FIELDS = frozenset({"status", "phase", "verified_head", "usage", "baseline", "budget", "graph_version",
@@ -392,15 +392,15 @@ class GraphStore:
 
     # --- goals and leases ------------------------------------------------------
 
-    def create_goal(self, goal: str, *, spec: str, graph: dict[str, Any], graph_hash: str, approved_hash: str,
-                    approval_mode: str, base_sha: str, budget: dict[str, Any]) -> None:
+    def create_goal(self, goal: str, *, spec: str, graph: dict[str, Any], graph_hash: str, approved_hash: str | None,
+                    approval_mode: str, base_sha: str, budget: dict[str, Any], approval_id: str | None = None) -> None:
         now = self.clock()
         with self._db() as db:
             db.execute(
-                "INSERT INTO goals (id, spec, phase, graph, graph_hash, approved_hash, approval_mode, base_sha, "
-                "verified_head, budget, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (goal, spec, APPROVE, _dump(graph), graph_hash, approved_hash, approval_mode, base_sha, base_sha,
-                 _dump(budget), now, now))
+                "INSERT INTO goals (id, spec, phase, graph, graph_hash, approved_hash, approval_mode, approval_id, "
+                "base_sha, verified_head, budget, created, updated, idle_since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (goal, spec, APPROVE, _dump(graph), graph_hash, approved_hash, approval_mode, approval_id, base_sha,
+                 base_sha, _dump(budget), now, now, None if approved_hash else now))  # waiting for a person is idle
             db.execute("INSERT INTO node_events (goal, node, ts, kind, data) VALUES (?,?,?,?,?)",
                        (goal, "", now, "goal_created", _dump({"graph_hash": graph_hash})))
 
@@ -501,6 +501,12 @@ class GraphStore:
     def goal(self, goal: str) -> dict[str, Any] | None:
         with self._db() as db:
             return _row(db.execute("SELECT * FROM goals WHERE id=?", (goal,)).fetchone(), JSON_GOAL)
+
+    def unfinished(self) -> list[dict[str, Any]]:
+        """The goals that have not ended, oldest first."""
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM goals ORDER BY created").fetchall()
+        return [_row(row, JSON_GOAL) for row in rows if row["phase"] not in GOAL_TERMINAL]  # type: ignore[misc]
 
     def nodes(self, goal: str) -> list[dict[str, Any]]:
         with self._db() as db:

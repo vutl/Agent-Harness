@@ -626,10 +626,18 @@ def load(start: Path | None = None) -> Settings:
     if keep is not None and (not isinstance(keep, list) or not all(isinstance(item, str) for item in keep)):
         raise ConfigError("supervisor.keep_ignored must be a list of paths")
     approval = supervisor["approve_plan"]
-    if approval in ("risk_based", "preauthorized"):
+    if approval == "preauthorized":
         raise ConfigError(f"supervisor.approve_plan {approval!r}: not implemented yet")
-    if approval != "always":
+    if approval not in ("always", "risk_based"):
         raise ConfigError(f"invalid supervisor.approve_plan: {approval!r}")
+    auto = supervisor.get("auto_approve", {})
+    if not isinstance(auto, dict) or auto.keys() - {"write", "max_nodes"}:
+        raise ConfigError("supervisor.auto_approve must be a table with write and max_nodes")
+    write, most = auto.get("write", []), auto.get("max_nodes", 1)
+    if not isinstance(write, list) or not all(isinstance(item, str) and item.strip("/") for item in write):
+        raise ConfigError("supervisor.auto_approve.write must be a list of directories (\".\": the whole repository)")
+    if type(most) is not int or most < 1:
+        raise ConfigError("supervisor.auto_approve.max_nodes must be a positive number")
     fallback = supervisor.get("fallback")
     if not isinstance(fallback, dict) or any(
         not isinstance(value, str) or value not in ("route", "park")

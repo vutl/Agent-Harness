@@ -14,6 +14,10 @@ ended just before the crash, and discards attempts that were still running.
 Quarantine and unexpected errors during the run park the goal in the resumable phase ``halted``.
 An empty quota parks it in ``parked``: the work so far is committed, the lease is released, and the
 process waits up to ``park_hold`` seconds to go on by itself.
+
+``Supervisor.submit`` stores a goal in phase ``approve`` with everything a start needs, and asks a person when
+``approval.reasons`` finds any. ``resume`` starts it once it is approved, so a start that dies is started again.
+``due`` lists the goals that can go on without a person, and ``wake`` goes on with one in the background.
 """
 
 from __future__ import annotations
@@ -24,17 +28,19 @@ import json
 import os
 import secrets
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import budget, gitops, integrate, integrity, pipeline, redact
+from . import approval, budget, gitops, integrate, integrity, jobs, pipeline, redact
 from .backends import get_backend
 from .config import Settings
 from .core import graph as g
 from .core import quarantine
+from .core.events import EventStore
 from .core.tools import _defer_sigterm
 from .decompose import ValidatedGraph, validate_graph
 from .engines import BudgetExhausted, QuotaExhausted
@@ -69,6 +75,29 @@ class ApprovalRefused(StartRefused):
         super().__init__(f"approval required: rerun with --approve {graph_hash}")
 
 
+def wake(settings: Settings, goal: str) -> str | None:
+    """Go on with ``goal`` in a background job; the job's id, or ``None`` when one is on it or three were killed.
+
+    The goal's lease decides who runs it. This only saves a process that would find it taken, and stops a goal that
+    takes its process (or the machine) down each time.
+    """
+    ended = []
+    while (job := jobs.status(settings, f"{goal}.r{len(ended) + 1}")) is not None:
+        if job["state"] in jobs.ACTIVE_STATES:
+            return None
+        ended.append(job["state"])
+    if ended.count("lost") >= 3:
+        return None
+    name = f"{goal}.r{len(ended) + 1}"
+    # -P -E: see jobs.start
+    command = [sys.executable, "-P", "-E", "-m", "agent_harness.cli", "goal", "resume", goal, "--wait"]
+    try:
+        jobs.start(settings, name, "goal", command, cwd=gitops._root(settings))
+    except jobs.JobCollision:  # started by somebody else since
+        return None
+    return name
+
+
 class Supervisor:
     """Runs one goal at a time: a second one needs its own instance."""
 
@@ -78,45 +107,102 @@ class Supervisor:
         self.settings = settings
         self.clock, self.sleep = clock, sleep
         self.store = store or g.GraphStore(settings.state_dir / "serve.db", clock)
+        self.events = EventStore(self.store.path, clock)
         self.owner = owner or f"supervisor-{os.getpid()}-{secrets.token_hex(3)}"
         self._cancel = g.GoalCancellation()
         self.last_goal: str | None = None  # the goal row ``start`` created, once it exists
 
     # --- start / resume -------------------------------------------------------------
 
-    def start(self, graph: dict[str, Any], *, approve: str | None = None, spec: str = "") -> str:
-        """Validate, check the approval, create the goal and run it to a stopping point; returns the goal id."""
+    def _check_graph(self, graph: dict[str, Any]) -> tuple[ValidatedGraph, str]:
+        """The validated graph and the commit it would start from."""
         settings = self.settings
         if not settings.section("models").get("allowed"):
             raise StartRefused("[models] allowed is empty: set the model allowlist in the user config")
-        if settings.section("supervisor").get("approve_plan") != "always":
-            raise StartRefused("supervisor.approve_plan must be 'always'")
         self._check_options()
-        validated = validate_graph(graph, settings)
+        base = gitops.configured_base(settings)
+        return validate_graph(graph, settings), gitops.git(
+            "rev-parse", "--verify", "--end-of-options", f"refs/heads/{base}^{{commit}}", cwd=gitops._root(settings))
+
+    def _create(self, goal: str, validated: ValidatedGraph, base_sha: str, spec: str, *, mode: str,
+                asked: str | None = None) -> None:
+        self.store.create_goal(
+            goal, spec=spec or validated.graph["goal_summary"], graph=validated.graph,
+            graph_hash=validated.graph_hash, approved_hash=None if asked else validated.graph_hash, approval_mode=mode,
+            approval_id=asked, base_sha=base_sha, budget=validated.limits)
+        self.last_goal = goal
+
+    def submit(self, graph: dict[str, Any], *, spec: str = "", summary: str = "") -> str:
+        """Store ``graph`` as a goal that ``resume`` starts once it is approved; ``summary`` is what a person reads.
+
+        The question comes first: a goal that nobody was asked about could never be approved.
+        """
+        validated, base_sha = self._check_graph(graph)
+        goal = g.new_goal_id(self.clock())
+        if why := approval.reasons(self.settings, validated):
+            asked = self.events.request_approval(
+                f"goal:{goal}", approval.ACTION, f"start goal {goal}: {validated.graph['goal_summary'][:80]}",
+                {"goal": goal, "graph_hash": validated.graph_hash, "base_sha": base_sha, "reasons": why,
+                 "summary": "\n".join([summary, *(f"asked because: {reason}" for reason in why)]).strip()})
+            self._create(goal, validated, base_sha, spec, mode="approval", asked=asked)
+        else:
+            self._create(goal, validated, base_sha, spec, mode="risk_based")
+        return goal
+
+    def answer(self, row: dict[str, Any]) -> str:
+        """``approved``, ``pending`` or ``denied`` for the graph the goal holds now."""
+        if row["approved_hash"] == row["graph_hash"]:
+            return "approved"
+        asked = self.events.approval(row["approval_id"]) if row["approval_id"] else None
+        if asked is None or asked["detail"].get("graph_hash") != row["graph_hash"]:
+            return "denied"
+        return asked["status"] if asked["status"] in ("approved", "pending") else "denied"
+
+    def start(self, graph: dict[str, Any], *, approve: str | None = None, spec: str = "") -> str:
+        """Validate, check the approval, create the goal and run it to a stopping point; returns the goal id."""
+        validated, base_sha = self._check_graph(graph)
         if approve is None or not hmac.compare_digest(str(approve), validated.graph_hash):
             raise ApprovalRefused(validated.graph_hash)
-        root = gitops._root(settings)
-        base_branch = gitops.configured_base(settings)
-        base_sha = gitops.git("rev-parse", "--verify", "--end-of-options", f"refs/heads/{base_branch}^{{commit}}",
-                              cwd=root)
         goal = g.new_goal_id(self.clock())
         with contextlib.ExitStack() as lease:
             with contextlib.ExitStack() as init:
                 with _defer_sigterm():  # Make the new goal resumable before handling SIGTERM.
-                    self.store.create_goal(
-                        goal, spec=spec or validated.graph["goal_summary"], graph=validated.graph,
-                        graph_hash=validated.graph_hash, approved_hash=approve, approval_mode="cli_flag",
-                        base_sha=base_sha, budget=validated.limits)
-                    self.last_goal = goal
+                    self._create(goal, validated, base_sha, spec, mode="cli_flag")
                     fence = lease.enter_context(self._lease(goal))
                     ctx = init.enter_context(self._initialize(fence, validated, base_sha))
                 self._baseline(ctx, base_sha)
             self._run(fence)
-        self._stay(goal)
+        self.follow(goal)
         return goal
 
+    def _begin(self, fence: g.Fence, row: dict[str, Any]) -> None:
+        """Start an approved goal that has no nodes yet, also after an earlier start that died or failed."""
+        if (answer := self.answer(row)) != "approved":
+            raise StartRefused(f"goal {fence.goal}: its graph is not approved ({answer})")
+        validated = validate_graph(row["graph"], self.settings)  # the configuration may have changed since
+        if validated.graph_hash != row["graph_hash"]:
+            raise StartRefused(f"goal {fence.goal}: its graph is not the one that was approved")
+        self._clear_start(fence.goal, row["base_sha"])
+        with self._initialize(fence, validated, row["base_sha"], keep=True):
+            pass
+
+    def _clear_start(self, goal: str, base_sha: str) -> None:
+        """Remove the worktree and branch of a start that died. No work was done there, so a branch that moved is
+        not the harness's."""
+        root = gitops._root(self.settings)
+        worktree, branch = integrate.integration_names(self.settings, goal)
+        mine = gitops.branch_exists(root, branch)
+        if mine and gitops.git("rev-parse", f"refs/heads/{branch}", cwd=root) != base_sha:
+            raise StartRefused(f"goal {goal}: branch {branch} exists and is not at {base_sha[:12]}")
+        if gitops.path_occupied(worktree):
+            gitops.remove_worktree(self.settings, worktree, None, delete_branch=False, force=True)
+        if mine:
+            gitops.git("branch", "-D", branch, cwd=root)
+
     @contextlib.contextmanager
-    def _initialize(self, fence: g.Fence, validated: ValidatedGraph, base_sha: str) -> Iterator[integrate.Context]:
+    def _initialize(self, fence: g.Fence, validated: ValidatedGraph, base_sha: str, *,
+                    keep: bool = False) -> Iterator[integrate.Context]:
+        """The goal's worktree, branch and nodes. A failure removes them, and the goal too unless ``keep``."""
         settings = self.settings
         root = gitops._root(settings)
         wt_path, branch = integrate.integration_names(settings, fence.goal)
@@ -130,7 +216,8 @@ class Supervisor:
             with self.store.transaction(fence) as tx:
                 self._add_nodes(tx, validated, base_sha)
                 # What ``ah ship`` compares with before anything starts in this worktree again.
-                tx.set_goal(delivery={"agent_config": gitops.agent_config_fingerprint(worktree)})
+                tx.set_goal(delivery={"agent_config": gitops.agent_config_fingerprint(worktree)},
+                            approved_hash=validated.graph_hash)
                 tx.set_phase(g.RUN)
             self._alive(fence)
             yield ctx
@@ -141,7 +228,7 @@ class Supervisor:
             if quarantined and self.store.goal(fence.goal)["phase"] == g.RUN:
                 raise  # the baseline's: the goal is parked and goes on after the release
             self._alive(fence)
-            self._abandon(fence, owned_path, owned_branch)
+            self._abandon(fence, owned_path, owned_branch, f"error:{type(exc).__name__}: {exc}"[:200] if keep else "")
             if quarantined:
                 raise gitops.SandboxQuarantineError(f"{wt_path}: {exc}") from exc
             raise
@@ -152,10 +239,14 @@ class Supervisor:
         with self.store.transaction(ctx.fence) as tx:
             tx.set_goal(baseline=baseline)
 
-    def _abandon(self, fence: g.Fence, worktree: Path | None, branch: str | None) -> None:
-        """Best effort: remove the worktree and branch this start created (when it did) and the goal row."""
+    def _abandon(self, fence: g.Fence, worktree: Path | None, branch: str | None, halted: str) -> None:
+        """Best effort: remove the worktree and branch this start created (when it did) and the goal row, which stays
+        with the reason ``halted`` when there is one."""
         with self.store.transaction(fence) as tx:
-            tx.discard_goal()
+            if halted:
+                tx.set_phase(g.HALTED, halted)
+            else:
+                tx.discard_goal()
         root = gitops._root(self.settings)
         if worktree is not None and gitops.path_occupied(worktree):
             with contextlib.suppress(Exception):
@@ -185,21 +276,51 @@ class Supervisor:
             raise StartRefused(f"goal {goal} is {row['phase']}; only {', '.join(sorted(g.RESUMABLE))} can resume")
         return row
 
-    def resume(self, goal: str, announce: Callable[[], None] | None = None) -> str:
+    def due(self) -> list[str]:
+        """Goals that can go on without a person and that no process has.
+
+        One that was stopped gave up its lease and waits for ``ah goal resume``. An expired lease was left by a runner
+        that died."""
+        now, found = self.store.clock(), []
+        for row in self.store.unfinished():
+            held = row["lease_owner"] is not None and row["lease_until"] is not None
+            if held and row["lease_until"] > now or row["cancel_requested"] is not None:
+                continue
+            if row["phase"] in (g.APPROVE, g.PARKED):
+                ready = self._over(row)
+            else:
+                ready = held and row["phase"] != g.HALTED
+            if ready:
+                found.append(row["id"])
+        return found
+
+    def _over(self, row: dict[str, Any]) -> bool:
+        """The wait of a goal for a person or for quota is over."""
+        if row["phase"] == g.APPROVE:
+            return self.answer(row) != "pending"
+        return row["wake_at"] <= self.clock()
+
+    def resume(self, goal: str, announce: Callable[[], None] | None = None, *, wait: bool = False) -> str:
         """Claim a released or expired lease and continue.
 
         A node whose attempt finished (``ready``) and was being merged resumes into integration: the merge
         runs again, idempotent by its key, with no new model call. An attempt that was still running is
         discarded and re-run as attempt N+1, unless its run had ended: then its result counts. A parked attempt
         goes on from its checkpoint, also before its ``wake_at``. ``announce`` is called once the lease is held.
+        ``wait``: stay for as long as the quota takes, not only ``park_hold`` seconds.
         """
         self._go_on(goal, announce)
-        self._stay(goal)
+        self.follow(goal, wait=wait)
         return goal
 
     def _go_on(self, goal: str, announce: Callable[[], None] | None = None) -> None:
         row = self.check_resumable(goal)
         if row["cancel_requested"] is None:
+            if row["phase"] == g.APPROVE and (answer := self.answer(row)) != "approved":
+                if answer == "denied":
+                    self.cancel(goal)
+                    raise StartRefused(f"goal {goal}: its graph was not approved")
+                raise StartRefused(f"goal {goal} waits for approval: ah approve {row['approval_id']}")
             self._check_quarantine(goal)
         self._check_options()
         try:
@@ -210,7 +331,9 @@ class Supervisor:
                 if announce is not None:
                     announce()
                 self._check_quarantine(goal)  # The last owner could start a test until the claim.
-                if row["phase"] in (g.HALTED, g.PARKED):
+                if not self.store.nodes(goal):
+                    self._begin(fence, row)
+                elif row["phase"] in (g.HALTED, g.PARKED):
                     self._alive(fence)
                     with self.store.transaction(fence) as tx:
                         tx.set_goal(wake_at=None)
@@ -219,31 +342,32 @@ class Supervisor:
         except g.LeaseHeld as exc:
             raise StartRefused(str(exc)) from exc
 
-    def _stay(self, goal: str) -> None:
-        """Wait for the quota of a parked goal and go on, for at most ``park_hold`` seconds in this process.
+    def follow(self, goal: str, *, wait: bool = False) -> None:
+        """Wait for the approval or the quota that ``goal`` needs and go on, for at most ``park_hold`` seconds in this
+        process (``wait``: without a limit).
 
         The lease is free meanwhile: a cancel or another ``ah goal resume`` takes the goal at once, and the wait does
         not count as run time.
         """
-        hold = float(budget.option(self.settings, "park_hold"))
-        while True:
-            row = self.store.goal(goal)
-            if row is None or row["phase"] != g.PARKED:
+        hold = float("inf") if wait else float(budget.option(self.settings, "park_hold"))
+        while (row := self.store.goal(goal)) is not None and row["phase"] in (g.APPROVE, g.PARKED):
+            since, state = self.clock(), (row["phase"], row["wake_at"])
+            if row["phase"] == g.PARKED and row["wake_at"] - since > hold:
                 return
-            since, wake_at = self.clock(), row["wake_at"]
-            if wake_at - since > hold:
-                return
-            while (left := wake_at - self.clock()) > 0 and row["cancel_requested"] is None:
-                self.sleep(min(1.0, left))
+            while not self._over(row) and row["cancel_requested"] is None:
+                if self.clock() - since >= hold:
+                    return
+                self.sleep(min(1.0, row["wake_at"] - self.clock()) if row["phase"] == g.PARKED else 1.0)
                 row = self.store.goal(goal)
-                if (row is None or row["phase"] != g.PARKED or row["lease_owner"] is not None
-                        or row["wake_at"] != wake_at):
+                if row is None or row["lease_owner"] is not None or (row["phase"], row["wake_at"]) != state:
                     return  # another process has it
             hold -= self.clock() - since
             try:
                 self._go_on(goal)
             except StartRefused:
-                return  # another process has it
+                if goal in self.due():  # nobody has it: it was refused for a reason
+                    raise
+                return
 
     def cancel(self, goal: str) -> bool:
         if not self.store.request_cancel(goal):
@@ -446,6 +570,7 @@ class Supervisor:
                 if node["status"] not in g.TERMINAL:
                     tx.set_node(node["id"], g.CANCELLED, ended=tx.now)
             tx.set_phase(g.GOAL_CANCELLED, "cancelled by request")
+        self.events.expire(f"goal:{goal}", approval.ACTION)
 
     def _run(self, fence: g.Fence) -> None:
         try:
@@ -889,6 +1014,7 @@ class Supervisor:
         return {
             "goal": goal, "phase": row["phase"], "status": row["status"], "graph_hash": row["graph_hash"],
             "wake_at": row["wake_at"] if row["phase"] == g.PARKED else None,
+            "approval": row["approval_id"] if row["phase"] == g.APPROVE and self.answer(row) == "pending" else None,
             "base_sha": row["base_sha"], "verified_head": row["verified_head"],
             "branch": integrate.integration_names(self.settings, goal)[1],
             "budget": {"limits": limit, "used": usage, "remaining": budget.remaining(limit, usage)},
