@@ -943,6 +943,7 @@ def test_sigterm_during_start_baseline_releases_a_resumable_goal(repo, monkeypat
     assert supervisor.store.goal(goal)["phase"] == g.READY
 
 
+@pytest.mark.outside_sandbox("the start time of another process")
 @pytest.mark.parametrize("operation", ["resume", "cancel"])
 @pytest.mark.parametrize("matching_start", [True, False])
 def test_reclaim_only_stops_a_matching_model_process(sup_settings, monkeypatch, repo, operation, matching_start):
