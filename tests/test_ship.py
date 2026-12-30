@@ -210,13 +210,16 @@ def test_a_cut_never_leaves_half_a_word():
 
 @pytest.mark.parametrize("meta,says", [
     ({"status": "ready"}, ""),
-    ({"status": "quota"}, "**Not finished:** the run ended with status quota\n"),
+    ({"status": "budget", "reason": "budget reached: route=somebody, model=m per day: 5 tokens / $12.00"},
+     "**Not finished:** the run ended with status budget\n"),
+    ({"kind": "goal", "status": "partial", "reason": "partial:a"}, "**Not finished:** partial:a\n"),
     ({"status": "changes", "outcome": {"open_issues": [{"file": "a.py", "problem": "wrong value"}]}},
      "**Not finished:** the run ended with status changes\n- open: a.py: wrong value\n"),
 ])
 def test_the_pull_request_says_when_the_run_did_not_finish(meta, says):
     body = ship.pr_body({"id": "x", "branch": "b", "tests_status": "passed", **meta})
     assert ("Not finished" in body) == bool(says) and says in body
+    assert "somebody" not in body and "$" not in body
 
 
 def test_a_commit_that_appears_while_the_checks_run_is_not_pushed(shipping, monkeypatch):

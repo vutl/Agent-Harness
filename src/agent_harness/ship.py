@@ -110,7 +110,9 @@ def pr_body(meta: dict[str, Any]) -> str:
         lines += ["", "Changed tests:", ""] + [
             f"- {integrity.describe(item)}. Reviewer: {item['reason'] or '**not accepted**'}" for item in changed]
     if (status := meta.get("status")) not in (None, "ready"):
-        lines += ["", f"**Not finished:** {meta.get('reason') or f'the run ended with status {status}'}"]
+        # Not a run's own reason: that is the text of an error, which names accounts, models and costs.
+        why = meta["reason"] if meta.get("kind") == "goal" else f"the run ended with status {status}"
+        lines += ["", f"**Not finished:** {why}"]
         lines += [f"- open: {issue.get('file') or 'general'}: {issue.get('problem')}"
                   for issue in (meta.get("outcome") or {}).get("open_issues") or []]
     return "\n".join([*lines, "", f"Prepared with agent-harness, run {meta['id']}"]) + "\n"
@@ -308,7 +310,7 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
         check_agent_config(worktree, config_before, "not running the CI fixer; work kept")
         round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
         if round_start != pushed:  # pushed with the fix, it would pass for the harness's own work
-            raise ShipError(f"{branch} moved while the checks ran; look at it and ship again")
+            raise ShipError(f"{branch} moved while the checks ran; look at it before you ship again")
         result = run_role(settings, executor, fix_ci_prompt(
             settings, worktree, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),
             bases=[base]),
