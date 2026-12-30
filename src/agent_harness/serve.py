@@ -602,6 +602,7 @@ class Service:
         check_chat_worktree(worktree, state)
         asks = [m.content for m in messages if m.role == "user" and m.content.strip()]
         title = title or (asks[0].strip().splitlines()[0][:72] if asks else f"Changes from {session}")
+        title = ship.public_text(self.settings, title)  # it is the commit message too
         run = Run.new(self.settings, prefix=f"ship-{session}-")
         refused = stage_and_commit(self.settings, worktree, title, run)
         if self._git("rev-list", "--count", f"{state['base']}..HEAD", cwd=worktree) == "0":
@@ -641,8 +642,8 @@ class Service:
             return "stale"
         check_chat_worktree(worktree, self.sessions.load(session)[1])  # a later command may have blocked the session
         ship.push(self.settings, worktree, detail["branch"])
-        body = Run.new(self.settings, detail["run"]).save("pr-body.md", detail["body"])
-        url = ship.open_pr(self.settings, worktree, detail["branch"], detail["title"], body)
+        url = ship.open_pr(self.settings, worktree, detail["branch"], detail["title"], detail["body"],
+                           Run.new(self.settings, detail["run"]).dir / "pr-body.md")
         self.tell("outcome", f"PR opened: {detail['title']}", url, session=session, ref=url)
         return url
 

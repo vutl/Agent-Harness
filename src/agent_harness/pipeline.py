@@ -1204,6 +1204,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             return conclude("budget_stopped")
         run.save(f"review.r{round_number}.json", json.dumps(review, indent=1))
         issues = review_findings(review)
+        run.meta(reviewed={"verdict": review.get("verdict"),
+                           "notes": [issue for issue in review.get("issues") or [] if issue not in issues]})
         run.log(f"review round {round_number}: {review.get('verdict')}, {len(issues)} blocking")
         failures = []
         if not executor_ok:

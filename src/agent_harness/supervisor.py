@@ -141,6 +141,8 @@ class Supervisor:
             ctx = self._context(fence, worktree, branch)
             with self.store.transaction(fence) as tx:
                 self._add_nodes(tx, validated, base_sha)
+                # What ``ah ship`` compares with before anything starts in this worktree again.
+                tx.set_goal(delivery={"agent_config": gitops.agent_config_fingerprint(worktree)})
                 tx.set_phase(g.RUN)
             self._alive(fence)
             yield ctx
@@ -789,8 +791,11 @@ class Supervisor:
         if not any(node["status"] == g.DONE for node in nodes):
             self._end(fence, g.GOAL_FAILED, "no node was merged")
             return
-        outcome, _summary = integrate.final_verify(ctx)
+        outcome, summary = integrate.final_verify(ctx)
         self._alive(fence)
+        with self.store.transaction(fence) as tx:
+            tx.set_goal(delivery={**tx.goal()["delivery"], "tests_status": outcome.replace("_", " "),
+                                  "tests_summary": summary})
         reasons = [f"{node['id']}:{node['status']}" for node in unresolved]
         if outcome != "passed":
             reasons.append(f"final_tests:{outcome}")
@@ -804,6 +809,44 @@ class Supervisor:
     def _end(self, fence: g.Fence, phase: str, status: str) -> None:
         with self.store.transaction(fence) as tx:
             tx.set_phase(phase, status)
+
+    # --- what leaves the goal --------------------------------------------------------------------
+
+    def record(self, goal: str) -> dict[str, Any]:
+        """Describe an ended goal in ``runs/<goal>/run.json`` like a run, and return that."""
+        row = self.store.goal(goal)
+        if row is None:
+            raise StartRefused(f"no goal {goal!r}")
+        if row["phase"] not in g.GOAL_TERMINAL:
+            raise StartRefused(f"goal {goal} is {row['phase']}: go on with `ah goal resume {goal}` or end it with "
+                               f"`ah goal cancel {goal}`")
+        nodes = []
+        for node in self.status(goal)["nodes"]:
+            try:
+                attempt = pipeline.load_run(self.settings, g.attempt_name(goal, node["id"], node["attempt"]))
+            except (OSError, ValueError):  # never started, or its logs were removed
+                attempt = {}
+            nodes.append({**{key: node[key] for key in ("id", "kind", "status", "tests")},
+                          "reviewed": attempt.get("reviewed")})
+        worktree, branch = integrate.integration_names(self.settings, goal)
+        pipeline.Run.new(self.settings, goal).meta(
+            id=goal, kind="goal", worktree=str(worktree), branch=branch, base=row["base_sha"], task=row["spec"][:2000],
+            status=row["phase"], reason=row["status"], nodes=nodes, **row["delivery"])
+        return pipeline.load_run(self.settings, goal)
+
+    def delivery(self, goal: str) -> dict[str, Any]:
+        """What ``ah ship`` and ``ah merge`` need of a finished goal, checked against its integration branch."""
+        meta = self.record(goal)
+        if meta["status"] not in (g.READY, g.PARTIAL):
+            raise StartRefused(f"goal {goal} is {meta['status']} ({meta['reason']}); only a ready or partial goal can "
+                               "be shipped")
+        worktree = gitops.validate_resume_worktree(self.settings, Path(meta["worktree"]), meta["branch"])
+        head = gitops.git("rev-parse", "HEAD", cwd=worktree)
+        verified = self.store.goal(goal)["verified_head"]
+        if head not in (verified, meta.get("shipped_head")):  # the second: a CI fix that ``ah ship`` committed
+            raise gitops.GitError(f"{meta['branch']} is at {head[:12]}, not at the verified head {verified[:12]}; "
+                                  "nothing that was not verified is shipped or merged")
+        return meta
 
     # --- status ----------------------------------------------------------------------------------
 
