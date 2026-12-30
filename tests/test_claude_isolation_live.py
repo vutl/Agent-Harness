@@ -35,6 +35,8 @@ from pathlib import Path
 import pytest
 
 from agent_harness import config, engines
+from agent_harness.pipeline import Run
+from agent_harness.workershell import WorkerShell
 
 
 def _claude_binary() -> str | None:
@@ -209,6 +211,34 @@ def test_init_event_lists_no_mcp_server_user_plugin_or_shell_tool(command, tmp_p
     assert not user_plugins(init), f"a worker has user plugins: {user_plugins(init)}"
     assert not shell_tools(init), f"a worker has a shell tool: {shell_tools(init)}"
     assert not (tmp_path / "mcp-started").exists()
+
+
+@pytest.mark.outside_sandbox("a Unix socket")
+@pytest.mark.skipif(bool(os.environ.get("CI")), reason="uses a live Claude model")
+@pytest.mark.skipif(not os.access("/usr/bin/nc", os.X_OK), reason="requires /usr/bin/nc")
+def test_executor_calls_only_the_worker_shell(tmp_path, monkeypatch):
+    cwd = project(tmp_path)
+    sentinel = tmp_path / "mcp-started"
+    write_mcp_project(cwd, sentinel)
+    settings = config.load(cwd)
+    role = {**ROLES["oauth-tool-set"], "tool_set": "code"}
+    shell = WorkerShell(settings, cwd, Run.new(settings, "worker-shell-live"))
+    seen = []
+
+    def echo(command, timeout):
+        seen.append(command)
+        return f"exit code 0\n{command}", False
+
+    monkeypatch.setattr(shell, "execute", echo)
+    monkeypatch.setattr(engines, "binary", lambda settings, name: CLAUDE)
+    with shell.open() as path:
+        command = streaming(engines.claude_command(settings, role, mcp_config=path))
+        done = run(command, 'Call mcp__ah__exec once with command "echo worker-probe". Report what it returns.', cwd)
+    assert_ran(done)
+    init = init_event(done)
+    assert [server["name"] for server in init["mcp_servers"]] == ["ah"]
+    assert "mcp__ah__exec" in init["tools"] and not shell_tools(init)
+    assert seen == ["echo worker-probe"] and not sentinel.exists()
 
 
 def git_project(tmp_path: Path) -> Path:

@@ -773,7 +773,8 @@ def _check_contents(options: dict, tree: Path, bundle: Path | None, *, verifying
     _scan_dependencies(tree, bundle, process=process, log=log)
 
 
-def check_options(settings: Settings, command: Command) -> tuple[dict, tuple[str, ...], str, float]:
+def check_options(settings: Settings, command: Command, *,
+                  timeout: float | None = None) -> tuple[dict, tuple[str, ...], str, float]:
     """What can be refused without a worktree, and so before any model call."""
     options = settings.section("tests") | project_tests(settings)
     if options.get("network", "deny") != "deny":
@@ -783,19 +784,19 @@ def check_options(settings: Settings, command: Command) -> tuple[dict, tuple[str
     for entry in options.get("toolchain_roots", []):
         _configured("path", entry)
     argv, first = _argv(command)
-    timeout = tests_timeout(settings)
-    if timeout <= 0:
+    timeout = tests_timeout(settings) if timeout is None else timeout
+    if not 0 < timeout < float("inf"):
         raise PolicyRefused("set a positive tests.timeout for isolated tests")
     return options, argv, first, timeout
 
 
 def prepare(settings: Settings, worktree: Path, command: Command, *, execution_id: str | None = None,
-            log: Callable[[str], None] | None = None) -> Prepared:
+            timeout: float | None = None, log: Callable[[str], None] | None = None) -> Prepared:
     """Verify the inputs and allocate private scratch for one run."""
     scratch = None
     lock = None
     try:
-        options, argv, first, timeout = check_options(settings, command)
+        options, argv, first, timeout = check_options(settings, command, timeout=timeout)
         if settings.root is None:
             raise PolicyRefused("load settings for the main checkout before running tests")
         checkout = sandbox.real_path(settings.root)
@@ -887,13 +888,13 @@ def preflight(settings: Settings, worktree: Path, command: Command, *, log: Call
     gitops.check_quarantine(worktree)
 
 
-def run(settings: Settings, worktree: Path, command: Command, *,
+def run(settings: Settings, worktree: Path, command: Command, *, timeout: float | None = None,
         execution_id: str | None = None,
         cancel: sandbox.Cancellation | None = None, log: Callable[[str], None] | None = None) -> sandbox.ExecResult:
     """Run a test command once, leaving quarantined scratch in place."""
     execution_id = uuid.uuid4().hex if execution_id is None else execution_id
     try:
-        prepared = prepare(settings, worktree, command, execution_id=execution_id, log=log)
+        prepared = prepare(settings, worktree, command, execution_id=execution_id, timeout=timeout, log=log)
     except gitops.SandboxQuarantineError as exc:
         return sandbox.ExecResult("blocked", reason=str(exc), quarantined=True, execution_id=execution_id)
     except PolicyRefused as exc:

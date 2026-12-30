@@ -451,21 +451,25 @@ worktree's own git directory.
 #### Claude workers
 
 Every `claude -p` worker, for every role (OAuth or gateway, lean or not), runs with `--restricted`,
-`--strict-mcp-config` (no `--mcp-config` is ever passed) and `--tools <the built-ins the role may use>`.
+`--strict-mcp-config` and `--tools <the built-ins the role may use>`.
 That means no project or local hook (a hook in a worktree's `.claude/settings.json` would run on your machine
 as soon as the worker started), no project `.mcp.json` server, none of your plugins, MCP servers or claude.ai
 connectors, and writes outside the working directory or into `.git` are refused. Managed (organisation)
 plugins still load; they are outside the harness's control.
 
-**A Claude worker gets no shell at all (until the sandbox, S3):** not `Bash`, not even `Bash(git log:*)`.
-`--restricted` confines only the file tools, and `git log --format=... --output=<path outside the worktree>` was
-confirmed to write that file. `--tools` and `--allowedTools` are an **allowlist**: only `Read`, `Glob`, `Grep`,
-`Edit`, `MultiEdit` and `Write` (and `WebSearch`, `WebFetch` for a role with `web = true`) can appear, whatever a tool
-set or your config says. `Bash` and every other entry (`PowerShell`, `Monitor`, `Task`, `Skill`, `mcp__*`...) is
-dropped with a warning in the call's log and on stderr; a worker reads and edits files. The harness runs git, the tests and every other command itself: a reviewer gets the branch diff in its
-prompt (computed with `git diff --no-ext-diff --no-textconv`). A diff over 200,000 characters is written whole to a file in
-the run's log directory; the prompt carries the stat and a truncated diff and names the path (a Claude reviewer
-gets the directory with `--add-dir`, read-only; a Codex reviewer reads it in its read-only sandbox).
+Set `tool_set = "code"` on your Claude executor role in your user config to grant `Exec`. A custom tool set can
+grant it with the exact entry `"Exec"` and either `Edit` or `Write`. A repository can only narrow your tool sets
+and role permissions. On macOS, when the pipeline uses sandboxed tests, the harness gives that executor one
+MCP command tool, `mcp__ah__exec`, for tests and builds. Commands use the test sandbox with network denied,
+read-only git, and writes limited to the worktree and fresh scratch space. The call log records any reason
+the tool was unavailable.
+
+Claude's built-in allowlist is `Read`, `Glob`, `Grep`, `Edit`, `MultiEdit`, and `Write`, with `WebSearch` and
+`WebFetch` for roles with `web = true`. `Bash` and other unsupported entries are dropped with a warning in
+the call log and on stderr. The harness gives reviewers the branch diff, computed with
+`git diff --no-ext-diff --no-textconv`. For diffs over 200,000 characters, the prompt carries the stat and a
+truncated diff. The full diff goes in the run's log directory, readable by a Claude reviewer through
+`--add-dir` and by a Codex reviewer in its read-only sandbox.
 
 Codex workers run with `-c notify=[]`, and with every MCP server a `.codex/config.toml` declares (the main checkout's
 and the worktree's) disabled unless the role lists it. Before each agent call in a worktree the harness checks that
