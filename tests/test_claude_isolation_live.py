@@ -214,7 +214,6 @@ def test_init_event_lists_no_mcp_server_user_plugin_or_shell_tool(command, tmp_p
     assert not (tmp_path / "mcp-started").exists()
 
 
-@pytest.mark.outside_sandbox("a Unix socket")
 @pytest.mark.skipif(bool(os.environ.get("CI")), reason="uses a live Claude model")
 @pytest.mark.skipif(not os.access("/usr/bin/nc", os.X_OK), reason="requires /usr/bin/nc")
 def test_executor_calls_only_the_worker_shell(tmp_path, monkeypatch, request):
