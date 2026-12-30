@@ -494,20 +494,42 @@ def test_claude_opens_the_shell_around_the_cli(settings, monkeypatch, tmp_path, 
             mode] in log
 
 
-def test_codex_fallback_passes_the_worker_shell_to_claude(settings, monkeypatch, tmp_path):
-    shell = object()
+def test_exec_in_the_web_set_grants_nothing(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    settings.data["claude_tool_sets"]["web"] = ["WebSearch", "Exec", "Edit"]
+    for name in ("read", "edit"):
+        role = {**settings.role("coder_claude"), "tool_set": name, "web": True}
+        assert "--mcp-config" not in engines.claude_command(settings, role, mcp_config=tmp_path / "mcp.json")
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_codex_fallback_passes_the_worker_shell_to_claude(settings, monkeypatch, tmp_path, safe):
+    checked = []
+
+    class Shell:
+        def check_handover(self):
+            checked.append(True)
+            if not safe:
+                raise engines.WorkerBlocked("changed")
+
+    shell = Shell()
 
     def missing(*args, **kwargs):
         assert "shell" not in kwargs
         raise FileNotFoundError("codex CLI not found")
 
     def claude(s, role, prompt, **kwargs):
-        assert kwargs["shell"] is shell
+        assert kwargs["shell"] is shell and safe
         return engines.CallResult(ok=True, text="ok", role=role, model="m", account="claude", seconds=0, log_path=None)
 
     monkeypatch.setattr(engines, "run_codex", missing)
     monkeypatch.setattr(engines, "run_claude", claude)
-    assert engines.run_role(settings, "reviewer", "review", log_dir=tmp_path, shell=shell).ok
+    if safe:
+        assert engines.run_role(settings, "reviewer", "review", log_dir=tmp_path, shell=shell).ok
+    else:
+        with pytest.raises(engines.WorkerBlocked):
+            engines.run_role(settings, "reviewer", "review", log_dir=tmp_path, shell=shell)
+    assert checked == [True]
 
 
 def test_claude_plan_roles_may_read_the_directories_given_and_nothing_else_changes(settings, monkeypatch, tmp_path):

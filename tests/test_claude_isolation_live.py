@@ -30,11 +30,12 @@ writing; a missing field reads as empty, so a probe that sees no ``system/init``
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
 
-from agent_harness import config, engines
+from agent_harness import config, engines, testbox
 from agent_harness.pipeline import Run
 from agent_harness.workershell import WorkerShell
 
@@ -216,7 +217,7 @@ def test_init_event_lists_no_mcp_server_user_plugin_or_shell_tool(command, tmp_p
 @pytest.mark.outside_sandbox("a Unix socket")
 @pytest.mark.skipif(bool(os.environ.get("CI")), reason="uses a live Claude model")
 @pytest.mark.skipif(not os.access("/usr/bin/nc", os.X_OK), reason="requires /usr/bin/nc")
-def test_executor_calls_only_the_worker_shell(tmp_path, monkeypatch):
+def test_executor_calls_only_the_worker_shell(tmp_path, monkeypatch, request):
     cwd = project(tmp_path)
     sentinel = tmp_path / "mcp-started"
     write_mcp_project(cwd, sentinel)
@@ -229,6 +230,9 @@ def test_executor_calls_only_the_worker_shell(tmp_path, monkeypatch):
         seen.append(command)
         return f"exit code 0\n{command}", False
 
+    short = tempfile.mkdtemp(prefix="ah-", dir="/tmp")  # the path of a Unix socket has about 100 characters at most
+    request.addfinalizer(lambda: os.rmdir(short))
+    monkeypatch.setattr(testbox, "private_directory", lambda: Path(short))
     monkeypatch.setattr(shell, "execute", echo)
     monkeypatch.setattr(engines, "binary", lambda settings, name: CLAUDE)
     with shell.open() as path:

@@ -16,15 +16,17 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import mcp, testbox
+from . import gitops, mcp, testbox
 from .config import Settings, tests_timeout
 from .core import sandbox
-from .pipeline import Run, _ran_to_its_end, _test_diagnostic
+from .engines import WorkerBlocked
+from .pipeline import Run, _ran_to_its_end, _test_diagnostic, tests_command
 
 _NC = "/usr/bin/nc"
 _COMMAND_LIMIT = 20_000
 _OUTPUT_LIMIT = 30_000
 _DEFAULT_TIMEOUT = 120
+_LINE_LIMIT = 1024 * 1024
 _TOOLS = [{
     "name": "exec",
     "description": ("Run one shell command in the worktree in a sandbox. Use it for tests and builds. "
@@ -51,7 +53,8 @@ class WorkerShell:
         self._closing = threading.Event()
         self._lock = threading.Lock()
         self._connection: socket.socket | None = None
-        self._quarantine = ""
+        self._refusal: sandbox.ExecResult | None = None  # set once: no command runs after it
+        self._config = gitops.agent_config_fingerprint(worktree)
 
     def unavailable(self) -> str:
         return sandbox.unavailable_reason() or ("" if os.access(_NC, os.X_OK) else f"{_NC} is unavailable")
@@ -61,7 +64,8 @@ class WorkerShell:
         self._closing.clear()
         finished = threading.Event()
         listener = thread = None
-        directory = Path(tempfile.mkdtemp(prefix="ah-"))
+        # Claude starts the program that mcp.json names, on the host: keep it out of every worker's reach.
+        directory = Path(tempfile.mkdtemp(prefix="ah-", dir=testbox.private_directory()))
         try:
             address = directory / "s"
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -117,7 +121,7 @@ class WorkerShell:
                         self._connection = connection
                     try:
                         with connection.makefile("rb") as source, connection.makefile("w", encoding="utf-8") as sink:
-                            mcp.serve(source, sink, handler=self.handle)
+                            mcp.serve(source, sink, handler=self.handle, line_limit=_LINE_LIMIT)
                     except OSError:
                         pass  # The client disconnected.
                     finally:
@@ -127,7 +131,25 @@ class WorkerShell:
             finished.set()
 
     def is_set(self) -> bool:
-        return self._closing.is_set() or (self.cancel is not None and self.cancel.is_set())
+        return self._closing.is_set() or (self.cancel is not None and self.cancel.is_set()) or self._client_left()
+
+    def _client_left(self) -> bool:
+        with self._lock:
+            if self._connection is None:
+                return False
+            try:
+                return self._connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+
+    def check_handover(self) -> None:
+        """Raise if no other worker may go on in this worktree after a call that used the shell."""
+        gitops.check_quarantine(self.worktree)
+        if changed := gitops.agent_config_changes(self.worktree, self._config):
+            raise WorkerBlocked("agent/shell configuration appeared or changed in the worktree during the call ("
+                                + ", ".join(changed[:10]) + "); not running another agent")
 
     def handle(self, message: dict[str, Any]) -> dict[str, Any] | None:
         return mcp.handle(message, tools=_TOOLS, call=self._call, instructions=_TOOLS[0]["description"],
@@ -148,23 +170,24 @@ class WorkerShell:
         return self.execute(command, timeout)
 
     def _refuse(self, command: str, reason: str) -> tuple[str, bool]:
-        result = sandbox.ExecResult("blocked", reason=self._quarantine or reason, quarantined=bool(self._quarantine),
-                                    execution_id=uuid.uuid4().hex)
-        return self._reply(command, time.time(), result, 0)
+        result = self._refusal or sandbox.ExecResult("blocked", reason=reason)
+        return self._reply(command, time.time(), replace(result, execution_id=uuid.uuid4().hex), 0)
 
     def execute(self, command: str, timeout: int) -> tuple[str, bool]:
         start = time.time()
         execution_id = uuid.uuid4().hex
         seconds = 0.0
         try:
-            if self._quarantine:
-                result = sandbox.ExecResult("blocked", reason=self._quarantine, quarantined=True)
+            if self._refusal:
+                result = self._refusal
             else:
                 seconds = min(timeout, tests_timeout(self.settings))
                 if self.is_set():
                     result = sandbox.ExecResult("blocked", reason="cancelled")
                 else:
+                    # A worker must not make a program readable by naming it: the test command decides that.
                     result = testbox.run(self.settings, self.worktree, command, timeout=seconds,
+                                         program_of=tests_command(self.settings) or "sh",
                                          execution_id=execution_id, cancel=self, log=self.run.test_log)
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
             result = sandbox.ExecResult("blocked", reason=f"{type(exc).__name__}: {exc}")
@@ -173,13 +196,17 @@ class WorkerShell:
     def _reply(self, command: str, start: float, result: sandbox.ExecResult, timeout: float) -> tuple[str, bool]:
         reason = _test_diagnostic(self.run.redactor, result.reason)
         if result.quarantined:
-            reason = self._quarantine = reason or "sandbox quarantined"
+            reason = reason or "sandbox quarantined"
+            self._refusal = sandbox.ExecResult("blocked", reason=reason, quarantined=True)
         output = self._output(result)
         audited = replace(result, reason=reason, output=b"", cut=None)
-        self.run.audit_sandbox("worker", command, self.worktree, start, audited)
+        if not self.run.audit_sandbox("worker", command, self.worktree, start, audited) and not self._refusal:
+            reason = "the audit record could not be written"
+            self._refusal = sandbox.ExecResult("blocked", reason=reason)
+            result, output = self._refusal, ""
         failed = True
         if result.quarantined:
-            line = f"blocked: {self._quarantine}"
+            line = f"blocked: {reason}"
         elif result.status == "timeout":
             line = f"timed out after {timeout:g} s"
         elif result.status in ("blocked", "cancelled") or reason.startswith("stopped:"):
@@ -189,7 +216,7 @@ class WorkerShell:
         else:
             line = f"exit code {result.exit_code}"
             failed = not _ran_to_its_end(result.exit_code)
-        return (f"{line}\n{output}" if output else line), failed
+        return _cut(f"{line}\n{output}" if output else line), failed
 
     def _output(self, result: sandbox.ExecResult) -> str:
         head = result.output[:result.cut].decode("utf-8", errors="replace")
@@ -199,8 +226,12 @@ class WorkerShell:
             output = f"{first}\n[output truncated, {result.bytes_seen} bytes seen]\n{last}"
         else:
             output = self.run.redactor.text(head)
-        if len(output) > _OUTPUT_LIMIT:
-            note = "\n[output cut to 30,000 characters]\n"
-            keep = (_OUTPUT_LIMIT - len(note)) // 2
-            output = output[:keep] + note + output[-(_OUTPUT_LIMIT - len(note) - keep):]
         return output
+
+
+def _cut(text: str) -> str:
+    if len(text) <= _OUTPUT_LIMIT:
+        return text
+    note = "\n[output cut to 30,000 characters]\n"
+    keep = (_OUTPUT_LIMIT - len(note)) // 2
+    return text[:keep] + note + text[-(_OUTPUT_LIMIT - len(note) - keep):]

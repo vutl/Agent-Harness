@@ -667,6 +667,16 @@ def test_toolchain_derivation_from_synthetic_layouts(box, tmp_path, monkeypatch)
 
 
 @pytest.mark.outside_sandbox("a temporary directory that is in no checkout")
+def test_the_program_to_read_can_come_from_another_command(box, monkeypatch):
+    seen, toolchain = [], testbox._toolchain
+    monkeypatch.setattr(testbox, "_toolchain", lambda options, scope, first, bundle: (
+        seen.append(first) or toolchain(options, scope, first, bundle)))
+    for program in ({}, {"program_of": "runner -q"}):
+        prepared = testbox.prepare(box.settings, box.tree, "helper --all", **program)
+        assert not testbox._remove_scratch(prepared.scratch)
+    assert seen == ["helper", "runner"]
+
+
 def test_exact_environment_and_pinned_git_grants(box, tmp_path, monkeypatch):
     pin = gitops.pin_for(box.tree)
     assert pin is not None

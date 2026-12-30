@@ -999,8 +999,9 @@ def _claude_requested_tools(settings: Settings, config: dict[str, Any]) -> list[
     return requested
 
 
-def _claude_exec(requested: list[str]) -> bool:
-    return "Exec" in requested and any(_tool_name(entry) in ("Edit", "Write") for entry in requested)
+def _claude_exec(settings: Settings, config: dict[str, Any]) -> bool:
+    entries = settings.section("claude_tool_sets").get(config.get("tool_set") or "", [])
+    return "Exec" in entries and any(_tool_name(entry) in ("Edit", "Write") for entry in entries)
 
 
 def claude_command(settings: Settings, config: dict[str, Any], *, read_dirs: list[Path] | None = None,
@@ -1023,7 +1024,7 @@ def claude_command(settings: Settings, config: dict[str, Any], *, read_dirs: lis
     - ``--tools`` names the built-in tools the role may use, because ``--restricted`` would otherwise drop
       tools the role is allowed (``--allowedTools`` only pre-approves patterns among them)."""
     requested = _claude_requested_tools(settings, config)
-    exec_granted = _claude_exec(requested)
+    exec_granted = _claude_exec(settings, config)
     allowed = [entry for entry in requested if claude_tool_allowed(entry, config)]
     if warn is not None:
         for entry in dict.fromkeys(requested):
@@ -1067,12 +1068,12 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
     tool_warnings: list[str] = []
     with ExitStack() as stack:
         mcp_config = None
-        if _claude_exec(_claude_requested_tools(settings, config)):
+        if _claude_exec(settings, config):
             reason = "no worker shell was supplied" if shell is None else shell.unavailable()
             if not reason:
                 try:
                     mcp_config = stack.enter_context(shell.open())
-                except OSError as exc:
+                except (OSError, ValueError) as exc:  # ValueError: the private directory was refused
                     reason = str(exc) or type(exc).__name__
             if reason:
                 tool_warnings.append(f"claude tool 'Exec' unavailable: {reason}")
@@ -1254,6 +1255,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
         hop_usage = getattr(exc, "usage", None)
         hop_kwargs: dict[str, Any] = {"read_dirs": read_dirs} if read_dirs else {}
         if shell is not None:
+            shell.check_handover()
             hop_kwargs["shell"] = shell
         if max_tokens is not None:
             # What the failed hop already spent counts against the cap: the fallback gets the rest.

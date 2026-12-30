@@ -313,7 +313,8 @@ timer merges duplicates and drops stale notes.
   `--restricted` confines only the file tools, and under it `Bash(git log:*)` let a worker write a file outside the
   worktree with `git log --output=<path>` (confirmed).
   When the pipeline uses sandboxed tests, a Claude executor with `Exec` and either `Edit` or `Write` may
-  get one MCP tool, `mcp__ah__exec`, through a private Unix socket. The harness runs each command through
+  get one MCP tool, `mcp__ah__exec`, through a Unix socket in a directory that no worker can
+  write. The harness runs each command through
   `testbox.run`, the same macOS Seatbelt sandbox used for tests (H12). It denies network access, gives git
   read-only access, and limits writes to the worktree and per-command scratch space. The harness stages and
   reviews any worktree changes from commands alongside the worker's edits. It cancels any active command

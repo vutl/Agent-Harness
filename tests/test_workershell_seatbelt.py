@@ -4,6 +4,8 @@ import json
 import shlex
 import socket
 import sys
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -93,8 +95,16 @@ print(json.dumps({"type": "result", "is_error": False, "result": "done"}))
 """
 
 
+@pytest.fixture
+def bridge(monkeypatch):
+    """The path of a Unix socket has about 100 characters at most; pytest's directories are longer."""
+    with tempfile.TemporaryDirectory(prefix="ah-", dir="/private/tmp") as directory:
+        monkeypatch.setattr(testbox, "private_directory", lambda: Path(directory))
+        yield
+
+
 @pytest.mark.outside_sandbox("a Unix socket")
-def test_worker_commands_use_seatbelt_and_stop_before_the_test_round(settings, home, monkeypatch):
+def test_worker_commands_use_seatbelt_and_stop_before_the_test_round(settings, home, bridge, monkeypatch):
     credential = put(home / ".aws/credentials", "planted")
     assert credential.read_text() == "planted"
     settings.data["tests"].update(command="test -f feature && echo tested", baseline=False, timeout=30)
