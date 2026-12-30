@@ -583,7 +583,7 @@ def test_a_conflicted_merge_drops_a_staged_gitlink_before_it_restores(sup_settin
     def conflicting(*args, cwd, **kwargs):
         if args[:1] == ("merge",) and "--no-commit" in args:
             # what a conflicted merge can leave behind: a gitlink in the index, and a failing exit status
-            real_process("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},evil", cwd=cwd, check=True)
+            gitops.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},evil", cwd=cwd, process=real_process)
             return subprocess.CompletedProcess(["git", *args], 1, "", "CONFLICT (content): Merge conflict in x.txt\n")
         return real_process(*args, cwd=cwd, **kwargs)
 

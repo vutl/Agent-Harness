@@ -13,7 +13,6 @@ import contextlib
 import copy
 import math
 import os
-import subprocess
 import tomllib
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -43,11 +42,12 @@ def project_root(start: Path | None = None) -> Path | None:
     # ``.git`` is a file a worker may have written, and git there would be unpinned (gitops.git_process refuses it).
     start = harness_checkout(start) or start
     try:
-        common = git_process("rev-parse", "--path-format=absolute", "--git-common-dir",
-                             cwd=start, check=True).stdout.strip()
-    except (subprocess.CalledProcessError, FileNotFoundError, NotADirectoryError):
+        found = git_process("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=start)
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    common_path = Path(common)
+    if found.returncode:
+        return None
+    common_path = Path(found.stdout.strip())
     if common_path.name == ".git":
         return common_path.parent
     # Bare repository or unusual layout: fall back to the current top level.
