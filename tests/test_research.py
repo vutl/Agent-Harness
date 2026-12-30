@@ -8,6 +8,7 @@ from test_supervisor import (  # noqa: F401
     Roles,
     approve_hash,
     graph_of,
+    make_goal,
     node,
     node_of,
     patient,
@@ -260,11 +261,19 @@ def test_an_empty_quota_parks_a_reader_like_a_coder(sup_settings, limits, monkey
     assert boss.store.node(goal, "look")["attempt"] == 1
 
 
-def test_a_report_does_not_hide_the_work_that_waits_for_a_person(sup_settings, limits, monkeypatch):  # noqa: F811
-    Readers(monkeypatch, lambda cwd: (cwd / "other.py").write_text(f"X = '{cwd.name}'\n"), look=[report(claim())])
-    boss, goal, row = run_goal(sup_settings, LOOK_THEN_CODE)
-    assert [node["status"] for node in boss.store.nodes(goal)] == ["done", "needs_human"]
-    assert row["phase"] == "needs_human" and row["verified_head"] == row["base_sha"]
+@pytest.mark.parametrize("left,phase", [
+    ("needs_human", "needs_human"), ("failed", "partial"), ("env_blocked", "partial")])
+def test_a_report_does_not_hide_the_work_that_is_left(sup_settings, limits, left, phase):  # noqa: F811
+    boss = Supervisor(sup_settings)
+    goal, fence, *_rest = make_goal(boss, sup_settings, limits, LOOK_THEN_CODE)
+    with boss.store.transaction(fence) as tx:
+        for status in (g.RUNNING, g.VERIFYING, g.MERGING, g.DONE):
+            tx.set_node("look", status)
+        tx.set_node("a", g.RUNNING)
+        tx.set_node("a", left)
+    boss._finish(fence, boss._context(fence))
+    row = boss.store.goal(goal)
+    assert (row["phase"], row["status"]) == (phase, f"a:{left}")
 
 
 def test_a_finished_answer_is_not_asked_for_again(sup_settings, limits, monkeypatch):  # noqa: F811
