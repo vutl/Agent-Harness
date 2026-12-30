@@ -684,10 +684,10 @@ def _goals(settings: Settings, name: str) -> Any:
     return supervisor if supervisor.store.goal(name) else None
 
 
-def _load(settings: Settings, name: str) -> dict[str, Any]:
+def _load(settings: Settings, name: str, *, merging: bool = False) -> dict[str, Any]:
     """The metadata of a finished goal or of a run."""
     goals = _goals(settings, name)
-    return goals.delivery(name) if goals else load_run(settings, name)
+    return goals.delivery(name, merging=merging) if goals else load_run(settings, name)
 
 
 def cmd_ship(args: argparse.Namespace, settings: Settings) -> int:
@@ -750,14 +750,7 @@ def cmd_merge(args: argparse.Namespace, settings: Settings) -> int:
     from .supervisor import StartRefused
 
     try:
-        meta = _load(settings, args.run)
-        if meta.get("kind") == "goal":
-            if meta["status"] != "ready":
-                raise StartRefused(f"goal {args.run} is {meta['status']} ({meta['reason']}); `ah ship {args.run}` opens "
-                                   "a pull request for a person to judge")
-            base = gitops.configured_base(settings)
-            if not gitops.is_ancestor(_need_root(settings), meta["base"], f"refs/heads/{base}"):
-                raise gitops.GitError(f"{base} no longer contains {meta['base'][:12]}, where the goal started")
+        meta = _load(settings, args.run, merging=True)
         if meta.get("worktree"):
             gitops.check_quarantine(Path(meta["worktree"]))
         head = gitops.merge_locally(settings, meta["branch"])

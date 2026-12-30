@@ -834,18 +834,21 @@ class Supervisor:
             status=row["phase"], reason=row["status"], nodes=nodes, **row["delivery"])
         return pipeline.load_run(self.settings, goal)
 
-    def delivery(self, goal: str) -> dict[str, Any]:
-        """What ``ah ship`` and ``ah merge`` need of a finished goal, checked against its integration branch."""
+    def delivery(self, goal: str, *, merging: bool = False) -> dict[str, Any]:
+        """What ``ah ship``, or with ``merging`` ``ah merge``, needs of a finished goal, checked against its branch."""
         meta = self.record(goal)
-        if meta["status"] not in (g.READY, g.PARTIAL):
-            raise StartRefused(f"goal {goal} is {meta['status']} ({meta['reason']}); only a ready or partial goal can "
-                               "be shipped")
+        if meta["status"] != g.READY and (merging or meta["status"] != g.PARTIAL):
+            way = f"; `ah ship {goal}` opens a pull request for a person" if meta["status"] == g.PARTIAL else ""
+            raise StartRefused(f"goal {goal} is {meta['status']} ({meta['reason']}), not ready{way}")
         worktree = gitops.validate_resume_worktree(self.settings, Path(meta["worktree"]), meta["branch"])
         head = gitops.git("rev-parse", "HEAD", cwd=worktree)
         verified = self.store.goal(goal)["verified_head"]
-        if head not in (verified, meta.get("shipped_head")):  # the second: a CI fix that ``ah ship`` committed
-            raise gitops.GitError(f"{meta['branch']} is at {head[:12]}, not at the verified head {verified[:12]}; "
-                                  "nothing that was not verified is shipped or merged")
+        # A CI fix that ``ah ship`` committed was tested by the CI of its pull request, so only there it goes on.
+        if head != verified and (merging or head != meta.get("shipped_head")):
+            raise gitops.GitError(f"{meta['branch']} is at {head[:12]}, not at the verified head {verified[:12]}")
+        base = gitops.configured_base(self.settings)
+        if merging and not gitops.is_ancestor(worktree, meta["base"], f"refs/heads/{base}"):
+            raise gitops.GitError(f"{base} no longer contains {meta['base'][:12]}, where the goal started")
         return meta
 
     # --- status ----------------------------------------------------------------------------------

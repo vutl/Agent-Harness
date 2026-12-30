@@ -1453,8 +1453,10 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
         merge = git_process("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options",
                             branch, cwd=root)
         if merge.returncode != 0:
-            git_process("merge", "--abort", cwd=root)  # the checkout is the user's: never left inside a merge
-            raise GitError(f"merging {branch} failed and was undone: {merge.stdout.strip() or merge.stderr.strip()}")
+            # The checkout is the user's: never left inside a merge.
+            undone = git_process("merge", "--abort", cwd=root).returncode == 0
+            raise GitError(f"merging {branch} failed{' and was undone' if undone else ''}: "
+                           f"{merge.stdout.strip() or merge.stderr.strip()}")
         return git("rev-parse", "--short", "HEAD", cwd=root)
 
 

@@ -960,8 +960,9 @@ S1a is the serial runner of S1 without the items that belong to later slices: `a
 --graph FILE [--dry-run] [--approve HASH]`, `ah goal status|resume`, `core/graph.py`,
 `backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
 S1b, part A adds cancel and process cleanup on reclaim; part B adds parking for quota, the takeover of a
-finished attempt after a crash and the crash tests. Still pending: integrity flags, the sanitised report, resolve nodes and escalation (S4), decomposition (S2),
-the scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
+finished attempt after a crash and the crash tests; part C adds `ah ship`, `ah merge` and `ah clean` for a
+goal. Still pending: integrity flags, resolve nodes and escalation (S4), decomposition (S2), the scope
+verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
 against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
 remain the actual guards.
 
@@ -1127,6 +1128,30 @@ Deviations from the design above:
   - The outcome is rebuilt from `run.json`, not from a `node_report.json`, and there are no `commit:` receipts.
   - The whole goal parks, since nodes run one at a time.
   - No timer starts a goal whose process ended (S2).
+
+## S1b, part C: implemented
+
+- `ah ship <goal>` and `ah merge <goal>` take what `Supervisor.delivery` returns: the goal described like a run
+  in `runs/<goal>/run.json`, after these checks. The goal is `ready` (or `partial`, only to ship); its
+  integration worktree is the registered one, on its branch and not quarantined; the branch is at
+  `verified_head`. `ah ship` also accepts the last CI fix it committed itself (`shipped_head`); `ah merge` does
+  not, because the final tests never saw it. `ah merge` also needs a base branch that still contains `base_sha`.
+- The fingerprint of the agent configuration is taken when the worktree of the goal is created, so what a node
+  adds to it stops `ah ship` as it does for a run. It is kept with the final test result in `goals.delivery`.
+- `ah ship` never merges a `partial` goal, whatever `[git] merge` or `--merge` says. Its pull request says what
+  is missing.
+- **Text for GitHub.** `ship.pr_body` builds the body of a pull request from metadata: task, tests, verdict and
+  open minor issues, one line per node. It is no longer `report.md`, which names accounts, log paths and the
+  worktree. `ship.public_text` then masks secrets, makes paths in a harness worktree or the checkout relative
+  and writes the home directory as `~`. It covers title, body and review comment of `ah ship`, `ah review
+  --post` and the service, and the commit messages the service writes from a chat or a fixer's answer.
+- `ah clean <goal>` removes the integration worktree under the rules for a run. A goal that has not ended is
+  refused.
+- `ah merge` aborts a merge that fails. The user's checkout used to be left inside it.
+- Deviations from §7:
+  - `--merge auto` on the command line works for a goal as for a run, not only `git.merge` of the user layer.
+  - Account names are not searched for in the text of a model: a name can be a common word. The harness
+    itself never writes one there.
 
 ## Resolved review issues
 

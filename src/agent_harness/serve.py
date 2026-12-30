@@ -312,7 +312,8 @@ class Service:
             return "unsafe"
         gitops.block_populated_gitlinks(worktree)  # a ``.git`` the fixer planted under a gitlink: blocked, not run
         # Committed before the tests, which may change the worktree: what they tested is what is offered.
-        refused = stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}", run)
+        message = ship.public_text(self.settings, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}")
+        refused = stage_and_commit(self.settings, worktree, message, run)
         if self._git("rev-parse", "HEAD", cwd=worktree) == sha:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
             self.tell("outcome", f"PR #{pr}: no fix found for the failing checks",

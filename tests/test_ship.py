@@ -145,6 +145,56 @@ def test_repeated_shipping_reuses_branch_and_open_pr(shipping):
     assert pipeline.load_run(settings, "ship")["branch"] == meta["branch"]
 
 
+def sent(fake):
+    """Title, body and review comment that went to GitHub."""
+    [create] = [call for call in fake.calls if call[:2] == ("pr", "create")]
+    [review] = [call for call in fake.calls if call[:2] == ("pr", "review")]
+    files = [Path(call[call.index("--body-file") + 1]).read_text() for call in (create, review)]
+    return [create[create.index("--title") + 1], *files]
+
+
+@pytest.mark.parametrize("private", ["", "/private"])
+def test_nothing_private_goes_to_github(shipping, monkeypatch, private):
+    """Changed: the body of a pull request was the run's ``report.md``, with its worktree path and account names."""
+    settings, meta, fake = shipping
+    home = settings.root.parent
+    monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("DEPLOY_TOKEN", "hunter2-hunter2")
+
+    def spelled(path):  # macOS has two names for the same temporary directory
+        return private + str(path).removeprefix("/private")
+
+    text = f"{spelled(meta['worktree'])}/a.py {spelled(settings.root)}/b.py {spelled(home)}/c.txt hunter2-hunter2"
+    issue = {"severity": "minor", "file": f"{spelled(meta['worktree'])}/a.py", "line": 1, "problem": text, "fix": text}
+    run = pipeline.Run(settings, "ship", settings.state_dir / "runs" / "ship", [])
+    run.meta(task=f"See {text}\nmore", tests_status="failed", tests_summary=text,
+             reviewed={"verdict": "approve", "notes": [issue]})
+    run.save("report.md", f"- worktree: {meta['worktree']}\n- account: somebody\n")
+    monkeypatch.setattr(ship, "run_role", lambda s, role, *a, **k: engines.CallResult(
+        True, json.dumps({"verdict": "approve", "issues": [issue]}), role, "f", "somebody", 0, None))
+    ship.ship(settings, pipeline.load_run(settings, "ship"))
+    title, body, review = sent(fake)
+    clean = "a.py b.py ~/c.txt [REDACTED]"
+    assert title == f"See {clean}"
+    assert body == (f"See {clean}\nmore\n\n- tests: failed — {clean}\n- review: approve\n  - a.py: {clean}\n\n"
+                    "Prepared with agent-harness, run ship\n")
+    assert f"`a.py:1`: {clean}" in review and f"Fix: {clean}" in review
+    for part in (title, body, review):
+        assert str(home).removeprefix("/private") not in part and "hunter2" not in part and "somebody" not in part
+
+
+def test_public_text_only_shortens_whole_paths(settings, monkeypatch):
+    root, home = settings.root, settings.root.parent
+    monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: home))
+    worktree = settings.state_dir / "wt" / "run-1"
+    for text, public in ((f"in {worktree}", "in ."), (f"'{root}'", "'.'"), (f"{home}: x", "~: x"),
+                         (f"{root}-old/x", f"~/{root.name}-old/x"), (f"{home}-b/x", f"{home}-b/x"),
+                         ("src/app.py and /usr/bin/git", "src/app.py and /usr/bin/git")):
+        assert ship.public_text(settings, text) == public
+    monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: Path("/")))  # a container: not every path is private
+    assert ship.public_text(settings, "/usr/bin/git") == "/usr/bin/git"
+
+
 @pytest.mark.parametrize("unusable", [False, True])
 def test_interrupted_pr_creation_is_recovered(shipping, unusable):
     settings, meta, fake = shipping
