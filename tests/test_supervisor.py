@@ -121,9 +121,11 @@ class Stops(Roles):
 
 
 def write_node_file(cwd):
-    directory = cwd / node_of(cwd)
+    """A file in the directory with the node's name; a fix node writes next to it."""
+    name = node_of(cwd)
+    directory = cwd / name.removesuffix("-fix")
     directory.mkdir(exist_ok=True)
-    (directory / "mod.py").write_text(f"VALUE = {len(os.listdir(cwd))}\n")
+    (directory / ("fix.py" if name.endswith("-fix") else "mod.py")).write_text(f"VALUE = {len(os.listdir(cwd))}\n")
 
 
 def run_goal(settings, graph, **kwargs):
@@ -360,7 +362,7 @@ def test_fix_node_baseline_excludes_child_failures(repo, isolated_home, monkeypa
         return real(settings, cwd, log, override, **kwargs)
 
     monkeypatch.setattr(integrate, "run_tests_outcome", fail_a_once)
-    supervisor, goal, row = run_goal(settings, graph_of(node("a", ["a"])))
+    supervisor, goal, row = run_goal(settings, graph_of(node("a", ["a", "attempt.txt", "fixed.txt"])))
     run_dir = settings.state_dir / "runs" / g.attempt_name(goal, "a-fix", 1)
     meta = json.loads((run_dir / "run.json").read_text())
     assert meta["baseline_base"] == row["base_sha"]  # verified_head, not the fix base
@@ -382,6 +384,8 @@ def test_stale_fix_base_rebuilt_after_other_merge(sup_settings, monkeypatch, rep
     events = [event for event in supervisor.store.events(goal, "a-fix") if event["kind"] == "fix_base"]
     assert len(events) == 1 and events[0]["data"]["fix_base_sha"] == fix_attempt["base_sha"]
     assert supervisor.store.node(goal, "a-fix")["params"]["fix_base_sha"] == fix_attempt["base_sha"]
+    # the failure may be in a file of the other node
+    assert supervisor.store.node(goal, "a-fix")["params"]["write_set"] == ["a", "b"]
 
 
 def test_downstream_node_builds_on_fix_node_merge(sup_settings, monkeypatch, repo):
