@@ -1161,28 +1161,36 @@ Deviations from the design above:
 ## S1b, part D: implemented
 
 - `integrity.weakened(worktree, base, head)` compares the test files and the test configuration of two commits.
-  It reads blobs, never the worktree, and runs nothing. Findings: `test_deleted`, `assert_removed`,
-  `assert_changed`, `skip_added`, `config_changed`, `unreadable`, and `not_compared` or `more` where a limit is
-  reached. Each has an id made from its content, the test, and the old and the new text.
-- Python is compared by syntax tree. An assertion counts together with the `if`, `for`, broad `try` or
-  `suppress` around it, and with the literal that a name stands for. Cases of `parametrize` and of a loop over a
-  literal count one by one. A moved or renamed test, a renamed local variable, new assertions and new cases are
-  no finding. JavaScript and TypeScript are compared as text without comments and white space.
+  It reads blobs, never the worktree, and runs nothing. Findings: `test_deleted`, `test_moved` (and changed on the
+  way), `assert_removed`, `assert_changed`, `skip_added`, `config_changed`, `unreadable`, and `not_compared` or
+  `more` where a limit is reached. Each has an id made from its content, the test, and the old and the new text.
+- Python is compared by syntax tree, function by function: tests, and every helper or fixture of a test directory
+  that checks something or can skip. An assertion counts together with the `if`, `for`, broad `try` or `suppress`
+  around it. The literals that a check reads count too: a local one with its test, a constant of the module or class
+  once, under its own name. Cases of `parametrize` and of a loop over a literal count one by one. What keeps a test
+  from running is a skip: a mark that is not one of pytest's own, a skip in a setup method or an automatic fixture,
+  an early `return`, an `if` around the test, a class that pytest does not collect.
+- A renamed local variable, new assertions and new cases are no finding. Neither is a renamed or moved test: a new
+  test with the same body, and each new test stands for one old one.
+- JavaScript and TypeScript are compared as text without comments and white space, `test.each` tables line by line.
+- The files are an agent's work. Every step takes time in proportion to their size, and a file that cannot be read
+  is a finding of its own; the others are compared all the same.
 - `pipeline.execute` does this for the whole branch after every round. Findings go into the review prompt, and the
   schema asks for `changed_tests: [{id, accepted, reason}]` in the same call. The harness decides: a missing,
   refused or empty answer is a blocking issue. An accepted id is not asked again, also after a resume. Without
   findings, prompt and schema stay as they were.
-- The end of a goal compares its base with the verified head. A test that no node's review accepted makes the goal
-  `partial` with `tests_changed:<n>`. The pull request lists every changed test with its reason. `ah ship` does not
-  merge by policy when a CI fix changed a test that nobody was asked about.
+- The end of a goal compares every merged node with its own start, as the node's reviewer saw it. A change that was
+  not accepted there makes the goal `partial` with `tests_changed:<n>`. The pull request lists the changed tests with
+  their reasons. `ah ship` does not merge by policy when a CI fix changed a test that nobody was asked about.
 - `[tests] integrity` (default true) belongs to the user's configuration.
 - Deviations from §6.1:
   - There is no stored manifest. The base commit is one: it cannot change and the goal records it.
   - The reviewer that reads the diff answers; there is no second reviewer call.
   - Nothing is collected or run, so `collected_drop` and `mock_added` are not detected. Neither are another input
-    for the same assertion and an expected value that a call, a fixture or a data file gives.
+    for the same assertion, an expected value that a call or another file gives, helpers outside the test
+    directories, and in JavaScript an early `return` or an `if` around an assertion.
   - `assert_changed` replaces `assert_weakened`: whether a change is weaker is the reviewer's question.
-  - The goal matches by test and not by id, since two nodes can change one test for two reasons.
+  - The goal is not compared as a whole: a test that one node renames and the next one changes would look deleted.
 
 ## Resolved review issues
 

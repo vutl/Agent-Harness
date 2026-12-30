@@ -903,7 +903,7 @@ class Supervisor:
             self._end(fence, g.GOAL_FAILED, "no node was merged")
             return
         outcome, summary = integrate.final_verify(ctx)
-        changed = self._changed_tests(fence.goal, ctx.worktree, nodes)
+        changed = self._changed_tests(fence.goal, ctx.worktree)
         self._alive(fence)
         with self.store.transaction(fence) as tx:
             tx.set_goal(delivery={**tx.goal()["delivery"], "tests_status": outcome.replace("_", " "),
@@ -924,19 +924,24 @@ class Supervisor:
         with self.store.transaction(fence) as tx:
             tx.set_phase(phase, status)
 
-    def _changed_tests(self, goal: str, worktree: Path, nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """The existing tests that the whole goal changed, with the reasons the reviewers of its nodes accepted.
+    def _changed_tests(self, goal: str, worktree: Path) -> list[dict[str, Any]]:
+        """The existing tests that the merged nodes changed, with the reasons their reviewers accepted.
 
-        Matched by test and not by id: two nodes can change one test, each with a reason of its own."""
-        reasons: dict[tuple[str, str], list[str]] = {}
-        for node in nodes:
-            for item in self._attempt_meta(goal, node).get("changed_tests") or []:
-                if item["accepted"]:
-                    reasons.setdefault((item["file"], item["test"]), []).append(item["reason"])
-        row = self.store.goal(goal)
-        found = integrity.changed_tests(self.settings, worktree, row["base_sha"], row["verified_head"])
-        return [{**item, "accepted": (place := (item["file"], item["test"])) in reasons,
-                 "reason": " ".join(dict.fromkeys(reasons.get(place, [])))} for item in found]
+        Each node is compared with its own start, as its reviewer saw it. Compared over the whole goal, a test that one
+        node renamed and another changed would be a finding nobody was asked about."""
+        verified = self.store.goal(goal)["verified_head"]
+        found: dict[str, dict[str, Any]] = {}
+        for node in self.store.nodes(goal):
+            attempt = self.store.attempt(goal, node["id"], node["attempt"])
+            head = attempt["head_sha"] if attempt else None
+            if not head or not gitops.is_ancestor(worktree, head, verified):
+                continue
+            reasons = {item["id"]: item["reason"] for item in self._attempt_meta(goal, node).get("changed_tests") or []
+                       if item["accepted"]}
+            for item in integrity.changed_tests(self.settings, worktree, attempt["base_sha"], head):
+                accepted = item["id"] in reasons and found.get(item["id"], {}).get("accepted", True)
+                found[item["id"]] = {**item, "accepted": accepted, "reason": reasons.get(item["id"], "")}
+        return list(found.values())
 
     def _attempt_meta(self, goal: str, node: dict[str, Any]) -> dict[str, Any]:
         """What the run of the node's last attempt recorded; nothing when it never started or its logs were removed."""
@@ -960,7 +965,8 @@ class Supervisor:
         worktree, branch = integrate.integration_names(self.settings, goal)
         pipeline.Run.new(self.settings, goal).meta(
             id=goal, kind="goal", worktree=str(worktree), branch=branch, base=row["base_sha"],
-            task=redact.clip(row["spec"], 2000), status=row["phase"], reason=row["status"], nodes=nodes,
+            verified_head=row["verified_head"], task=redact.clip(row["spec"], 2000), status=row["phase"],
+            reason=row["status"], nodes=nodes,
             **row["delivery"])
         return pipeline.load_run(self.settings, goal)
 
