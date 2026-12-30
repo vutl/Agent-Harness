@@ -460,17 +460,17 @@ def _git_call(args: tuple[str, ...], cwd: Path, *, verifying: str | None = None)
             _environment(cwd, pin))
 
 
-def git_process(*args: str, cwd: Path, check: bool = False,
-                errors: str | None = None) -> subprocess.CompletedProcess[str]:
-    """Run git. ``errors="replace"`` decodes the output as UTF-8 with replacement characters, for text that only
-    goes into a prompt (a non-UTF-8 file in a diff must not crash a run); path lists keep the strict default.
+def git_process(*args: str, cwd: Path, errors: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run git; the caller reads the exit code (``git`` raises on a failure). ``errors="replace"`` decodes the output
+    as UTF-8 with replacement characters, for text that only goes into a prompt (a non-UTF-8 file in a diff must not
+    crash a run); path lists keep the strict default.
 
     In a harness worktree the call is pinned to the git directory git registered for it and refused with
     ``GitTamperError`` when the worktree's ``.git`` is no longer the pointer git wrote (see the module docstring).
     Every other call is a main-checkout call: user configuration applies, discovery stops at the checkout."""
     argv, env = _git_call(args, cwd)
     decoding: dict[str, Any] = {"encoding": "utf-8", "errors": errors} if errors else {"text": True}
-    return subprocess.run(argv, cwd=cwd, capture_output=True, check=check, **decoding, env=env)
+    return subprocess.run(argv, cwd=cwd, capture_output=True, **decoding, env=env)
 
 
 def bounded_process(*args: str, cwd: Path, verifying: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -740,10 +740,7 @@ def validate_resume_worktree(settings: Settings, worktree: Path, expected_branch
 
 def unsaved_work(settings: Settings, worktree: Path, branch: str | None = None) -> list[str]:
     """Reasons removing this worktree would lose uncommitted or unmerged/unpushed work."""
-    try:
-        changes = changed_paths(worktree)
-    except subprocess.CalledProcessError as exc:
-        raise GitError(f"git status: {(exc.stderr or '').strip()}") from exc
+    changes = changed_paths(worktree)
     links = set(link_entries(settings))
     paths = [path for _status, path in changes
              if not (path.strip("/") in links and (worktree / path).is_symlink())]
@@ -835,7 +832,7 @@ def changed_paths(cwd: Path, *, untracked: bool = True) -> list[tuple[str, str]]
     ``untracked=False`` lists tracked changes only (staged or not).
     """
     mode = "--untracked-files=all" if untracked else "--untracked-files=no"
-    raw = git_process("status", "--porcelain=v1", "-z", mode, SUBMODULES_SKIP, cwd=cwd, check=True).stdout
+    raw = git("status", "--porcelain=v1", "-z", mode, SUBMODULES_SKIP, cwd=cwd)
     entries = raw.split("\0")
     result = []
     index = 0
@@ -1067,8 +1064,7 @@ def stage_safely(settings: Settings, cwd: Path) -> StageResult:
 def _staged_entries(cwd: Path) -> list[tuple[str, str, str, str, str]]:
     """``(old mode, new mode, new sha, status, path)`` of what the index changes against HEAD. Index against a tree:
     nothing is opened, and ``SUBMODULES_SEE`` keeps a gitlink in the list."""
-    raw = git_process("diff", "--cached", "--raw", "-z", "--no-renames", SUBMODULES_SEE, "HEAD", cwd=cwd,
-                      check=True).stdout
+    raw = git("diff", "--cached", "--raw", "-z", "--no-renames", SUBMODULES_SEE, "HEAD", cwd=cwd)
     fields = raw.split("\0")
     entries = []
     for index in range(0, len(fields) - 1, 2):
@@ -1148,8 +1144,7 @@ class DiffEntry:
 def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
     for ref in (base, head):
         check_ref(ref, "diff ref")
-    raw = git_process("diff", "--raw", "-z", "--no-renames", SUBMODULES_SEE, f"{base}..{head}", cwd=cwd,
-                      check=True).stdout  # tree against tree
+    raw = git("diff", "--raw", "-z", "--no-renames", SUBMODULES_SEE, f"{base}..{head}", cwd=cwd)  # tree against tree
     fields = raw.split("\0")
     entries = []
     for index in range(0, len(fields) - 1, 2):
@@ -1282,8 +1277,8 @@ def history_problems(settings: Settings, cwd: Path, base: str, head: str) -> lis
     bring in, so every added or modified entry of every commit is checked: symlinks, gitlinks and
     the full protected set (``protected_violations``). Merge commits are compared with each parent.
     """
-    raw = git_process("log", "-z", "--diff-merges=separate", "--raw", "--no-renames", "--no-ext-diff",
-                      SUBMODULES_SEE, "--format=", f"{base}..{head}", cwd=cwd, check=True).stdout
+    raw = git("log", "-z", "--diff-merges=separate", "--raw", "--no-renames", "--no-ext-diff", SUBMODULES_SEE,
+              "--format=", f"{base}..{head}", cwd=cwd)
     fields = raw.split("\0")
     problems: list[str] = []
     paths: list[str] = []

@@ -607,15 +607,15 @@ def test_merge_tree_commit_fails_closed_without_support(repo, monkeypatch):
     _base, left, right = two_branches(repo, conflict=False)
     real = gitops.git_process
 
-    def old_git(*args, cwd, check=False):
+    def old_git(*args, cwd):
         if args[:1] == ("merge-tree",):
             return SimpleNamespace(returncode=129, stdout="", stderr="usage: git merge-tree <base-tree> ...")
-        return real(*args, cwd=cwd, check=check)
+        return real(*args, cwd=cwd)
 
     monkeypatch.setattr(gitops, "git_process", old_git)
     with pytest.raises(gitops.GitError, match="cannot merge trees"):
         gitops.merge_tree_commit(repo, left, right, "x")
-    monkeypatch.setattr(gitops, "git_process", lambda *a, cwd, check=False: SimpleNamespace(
+    monkeypatch.setattr(gitops, "git_process", lambda *a, cwd: SimpleNamespace(
         returncode=0, stdout="not-a-tree\n", stderr=""))
     with pytest.raises(gitops.GitError, match="unexpected output"):
         gitops.merge_tree_commit(repo, left, right, "x")

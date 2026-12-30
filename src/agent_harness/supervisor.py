@@ -9,8 +9,11 @@ and final verification run in the sandbox. The base branch is never written.
 The heartbeat checks for cancellation and renews the fenced lease through final verification.
 A failed renewal stops active tests and model calls. On exit the runner releases its lease.
 ``resume`` stops model processes left by a dead owner before repairing the integration worktree.
-It repeats an interrupted merge with the finished attempt and discards attempts still running.
+It repeats an interrupted merge with the finished attempt, takes over the result of an attempt that
+ended just before the crash, and discards attempts that were still running.
 Quarantine and unexpected errors during the run park the goal in the resumable phase ``halted``.
+An empty quota parks it in ``parked``: the work so far is committed, the lease is released, and the
+process waits up to ``park_hold`` seconds to go on by itself.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ from .core import graph as g
 from .core import quarantine
 from .core.tools import _defer_sigterm
 from .decompose import ValidatedGraph, validate_graph
-from .engines import BudgetExhausted, QuotaExhausted, quota_tokens
+from .engines import BudgetExhausted, QuotaExhausted
 
 
 def _sources(edges: list[dict[str, Any]], node_id: str) -> list[str]:
@@ -43,7 +46,8 @@ def _sources(edges: list[dict[str, Any]], node_id: str) -> list[str]:
 
 
 def _recorded_calls(run_dir: Path) -> dict[str, int]:
-    """Calls and tokens that ``pipeline.execute`` wrote to the run meta before it stopped (zeros when none)."""
+    """Calls and tokens that ``pipeline.execute`` wrote to the run meta before it stopped (zeros when none), those of
+    a call that raised included."""
     try:
         meta = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -69,9 +73,10 @@ class Supervisor:
     """Runs one goal at a time: a second one needs its own instance."""
 
     def __init__(self, settings: Settings, store: g.GraphStore | None = None,
-                 clock: Callable[[], float] = time.time, owner: str | None = None) -> None:
+                 clock: Callable[[], float] = time.time, owner: str | None = None,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
         self.settings = settings
-        self.clock = clock
+        self.clock, self.sleep = clock, sleep
         self.store = store or g.GraphStore(settings.state_dir / "serve.db", clock)
         self.owner = owner or f"supervisor-{os.getpid()}-{secrets.token_hex(3)}"
         self._cancel = g.GoalCancellation()
@@ -107,6 +112,7 @@ class Supervisor:
                     ctx = init.enter_context(self._initialize(fence, validated, base_sha))
                 self._baseline(ctx, base_sha)
             self._run(fence)
+        self._stay(goal)
         return goal
 
     @contextlib.contextmanager
@@ -181,9 +187,15 @@ class Supervisor:
         """Claim a released or expired lease and continue.
 
         A node whose attempt finished (``ready``) and was being merged resumes into integration: the merge
-        runs again, idempotent by its key, with no new model call. Attempts that were still running are
-        discarded and re-run as attempt N+1. ``announce`` is called once the lease is held.
+        runs again, idempotent by its key, with no new model call. An attempt that was still running is
+        discarded and re-run as attempt N+1, unless its run had ended: then its result counts. A parked attempt
+        goes on from its checkpoint, also before its ``wake_at``. ``announce`` is called once the lease is held.
         """
+        self._go_on(goal, announce)
+        self._stay(goal)
+        return goal
+
+    def _go_on(self, goal: str, announce: Callable[[], None] | None = None) -> None:
         row = self.check_resumable(goal)
         if row["cancel_requested"] is None:
             self._check_quarantine(goal)
@@ -196,15 +208,40 @@ class Supervisor:
                 if announce is not None:
                     announce()
                 self._check_quarantine(goal)  # The last owner could start a test until the claim.
-                self._discard_interrupted(fence)
-                if row["phase"] == g.HALTED:
+                if row["phase"] in (g.HALTED, g.PARKED):
                     self._alive(fence)
                     with self.store.transaction(fence) as tx:
+                        tx.set_goal(wake_at=None)
                         tx.set_phase(g.RUN)
                 self._run(fence)
         except g.LeaseHeld as exc:
             raise StartRefused(str(exc)) from exc
-        return goal
+
+    def _stay(self, goal: str) -> None:
+        """Wait for the quota of a parked goal and go on, for at most ``park_hold`` seconds in this process.
+
+        The lease is free meanwhile: a cancel or another ``ah goal resume`` takes the goal at once, and the wait does
+        not count as run time.
+        """
+        hold = float(budget.option(self.settings, "park_hold"))
+        while True:
+            row = self.store.goal(goal)
+            if row is None or row["phase"] != g.PARKED:
+                return
+            since, wake_at = self.clock(), row["wake_at"]
+            if wake_at - since > hold:
+                return
+            while (left := wake_at - self.clock()) > 0 and row["cancel_requested"] is None:
+                self.sleep(min(1.0, left))
+                row = self.store.goal(goal)
+                if (row is None or row["phase"] != g.PARKED or row["lease_owner"] is not None
+                        or row["wake_at"] != wake_at):
+                    return  # another process has it
+            hold -= self.clock() - since
+            try:
+                self._go_on(goal)
+            except StartRefused:
+                return  # another process has it
 
     def cancel(self, goal: str) -> bool:
         if not self.store.request_cancel(goal):
@@ -264,31 +301,51 @@ class Supervisor:
             for sample in worktree.parent.glob(f"base-{name}-*"):
                 gitops.check_quarantine(sample / "wt")
 
-    def _discard_interrupted(self, fence: g.Fence) -> None:
-        goal = fence.goal
-        backend = get_backend("coding")
-        for node in self.store.nodes(goal):
+    def _recover_interrupted(self, fence: g.Fence) -> str | None:
+        """Settle what a dead runner left; returns a goal halt status, if any."""
+        for node in self.store.nodes(fence.goal):
             if node["status"] not in (g.RUNNING, g.VERIFYING, g.MERGING):
                 continue
-            attempt = self.store.attempt(goal, node["id"], node["attempt"])
+            attempt = self.store.attempt(fence.goal, node["id"], node["attempt"])
             if (node["status"] == g.MERGING and attempt is not None and attempt["status"] == "ready"
                     and attempt["head_sha"]):
                 continue  # the attempt is complete: only the merge has to run again
-            self._alive(fence)
-            if attempt is not None:
-                backend.cleanup(self.settings, node, attempt)
-            name = g.attempt_name(goal, node["id"], node["attempt"])
-            spent = _recorded_calls(self.settings.state_dir / "runs" / name)
-            self._alive(fence)
-            with self.store.transaction(fence) as tx:
-                tx.record_effect(f"discard:{name}", "done", node=node["id"], kind="discard")
-                if attempt is not None and attempt["status"] == "running":  # its calls are not in the goal's usage yet
-                    tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], spent["executor_calls"],
-                                                       spent["reviewer_calls"], spent["tokens_used"],
-                                                       spent["unmeasured_calls"]))
-                    tx.finish_attempt(node["id"], node["attempt"], status="discarded", head_sha=None,
-                                      outcome={}, usage=spent)
-                tx.set_node(node["id"], g.PENDING)
+            if attempt is not None and attempt["status"] == g.RUNNING:
+                outcome = get_backend(node["backend"]).reconcile(self.settings, node, attempt)
+                if outcome is not None:  # the run ended and only its result was not recorded
+                    if halt := self._settle(fence, node["id"], attempt["n"], outcome):
+                        return halt
+                    continue
+            self._discard(fence, node, attempt)
+        return None
+
+    def _discard(self, fence: g.Fence, node: dict[str, Any], attempt: dict[str, Any] | None, reason: str = "") -> None:
+        """Give up an attempt: its worktree goes, its branch stays, and the node starts again as attempt N+1."""
+        self._alive(fence)
+        if attempt is not None:
+            get_backend(node["backend"]).cleanup(self.settings, node, attempt)
+        name = g.attempt_name(fence.goal, node["id"], node["attempt"])
+        self._alive(fence)
+        with self.store.transaction(fence) as tx:
+            tx.record_effect(f"discard:{name}", "done", node=node["id"], kind="discard")
+            if attempt is not None and attempt["status"] in (g.RUNNING, g.QUOTA_PARKED):
+                self._close_attempt(tx, attempt, self._uncounted(attempt), status="discarded")
+            tx.set_node(node["id"], g.PENDING, **({"result": {"reason": reason[:500]}} if reason else {}))
+
+    def _uncounted(self, attempt: dict[str, Any]) -> dict[str, int]:
+        """What an open attempt spent that its goal does not know yet: a parked one was counted when it parked."""
+        if attempt["status"] != g.RUNNING:
+            return budget.empty_usage()
+        return _recorded_calls(self.settings.state_dir / "runs"
+                               / g.attempt_name(attempt["goal"], attempt["node"], attempt["n"]))
+
+    @staticmethod
+    def _close_attempt(tx: g.Tx, attempt: dict[str, Any], spent: dict[str, int], *, status: str,
+                       head_sha: str | None = None, outcome: dict[str, Any] | None = None) -> None:
+        """Record how an attempt ended and count what it spent since it last started, in the goal and in the attempt."""
+        tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], spent))
+        tx.finish_attempt(attempt["node"], attempt["n"], status=status, head_sha=head_sha, outcome=outcome or {},
+                          usage=budget.add_usage(attempt["usage"], spent))
 
     def _ttl(self) -> float:
         return float(budget.option(self.settings, "lease_seconds"))
@@ -298,8 +355,9 @@ class Supervisor:
         try:
             lease = float(budget.option(self.settings, "lease_seconds"))
             beat = float(budget.option(self.settings, "heartbeat_seconds"))
+            float(budget.option(self.settings, "park_hold"))
         except (TypeError, ValueError) as exc:
-            raise StartRefused("[supervisor] lease_seconds and heartbeat_seconds must be numbers") from exc
+            raise StartRefused("[supervisor] lease_seconds, heartbeat_seconds and park_hold must be numbers") from exc
         if not 0 < beat < lease:
             raise StartRefused(f"[supervisor] heartbeat_seconds ({beat:g}) must be positive and less than "
                                f"lease_seconds ({lease:g})")
@@ -378,20 +436,13 @@ class Supervisor:
                 pass
         attempts = self.store.attempts(goal)
         with self.store.transaction(fence, after_cancel=True) as tx:
-            usage = row["usage"]
             for attempt in attempts:
-                if attempt["status"] != g.RUNNING:
-                    continue
-                node, n = attempt["node"], attempt["n"]
-                name = g.attempt_name(goal, node, n)
-                spent = _recorded_calls(self.settings.state_dir / "runs" / name)
-                usage = budget.add_usage(usage, spent["executor_calls"], spent["reviewer_calls"],
-                                         spent["tokens_used"], spent["unmeasured_calls"])
-                tx.finish_attempt(node, n, status=g.CANCELLED, head_sha=None, outcome={}, usage=spent)
+                if attempt["status"] in (g.RUNNING, g.QUOTA_PARKED):
+                    self._close_attempt(tx, attempt, self._uncounted(attempt), status=g.CANCELLED,
+                                        head_sha=attempt["head_sha"])
             for node in nodes:
                 if node["status"] not in g.TERMINAL:
                     tx.set_node(node["id"], g.CANCELLED, ended=tx.now)
-            tx.set_goal(usage=usage)
             tx.set_phase(g.GOAL_CANCELLED, "cancelled by request")
 
     def _run(self, fence: g.Fence) -> None:
@@ -500,25 +551,22 @@ class Supervisor:
     def _drive(self, fence: g.Fence) -> None:
         self._alive(fence)
         ctx = self._context(fence)
-        while True:
+        halt = self._recover_interrupted(fence)
+        while not halt:
             self._alive(fence)
             integrate.recover(ctx)
             self._skip_unreachable(fence)
-            merging = next((node for node in self.store.nodes(fence.goal) if node["status"] == g.MERGING), None)
-            if merging is not None:  # resumed with a finished attempt whose merge had not completed
-                halt = self._integrate(fence, ctx, merging)
-                if halt:
-                    self._halt(fence, halt)
-                    return
-                continue
-            node = self._ready(self.store.nodes(fence.goal), self.store.edges(fence.goal))
+            nodes = self.store.nodes(fence.goal)
+            # A finished attempt is merged first, then a parked one goes on, then new work starts.
+            node = next((node for status in (g.MERGING, g.QUOTA_PARKED) for node in nodes if node["status"] == status),
+                        None) or self._ready(nodes, self.store.edges(fence.goal))
             if node is None:
-                break
-            halt = self._dispatch(fence, ctx, node)
-            if halt:
-                self._halt(fence, halt)
+                self._finish(fence, ctx)
                 return
-        self._finish(fence, ctx)
+            halt = (self._integrate if node["status"] == g.MERGING else self._dispatch)(fence, ctx, node)
+            if self.store.goal(fence.goal)["phase"] == g.PARKED:
+                return
+        self._halt(fence, halt)
 
     # --- one node -------------------------------------------------------------------------
 
@@ -549,27 +597,37 @@ class Supervisor:
             tx.set_node(node_id, status, ended=tx.now, **fields)
 
     def _dispatch(self, fence: g.Fence, ctx: integrate.Context, node: dict[str, Any]) -> str | None:
-        """Run attempts of one node until it is merged, failed or blocked. Returns a goal halt status, if any."""
+        """Run one attempt of a node: a new one, or the parked one from its checkpoint. Returns a halt status."""
         settings, store = self.settings, self.store
         backend = get_backend(node["backend"])
         max_attempts = int(budget.option(settings, "max_attempts"))
-        node_rounds = int(budget.option(settings, "node_rounds"))
-        prefix = str(settings.section("git").get("branch_prefix", "harness/"))
         node_id = node["id"]
-        while True:
-            self._alive(fence)
-            goal = store.goal(fence.goal)
-            limit = budget.goal_limits(settings, goal)  # what the goal was approved with, not today's settings
-            node = store.node(fence.goal, node_id)
-            n = node["attempt"] + 1
-            if n > max_attempts:
-                self._set_node(fence, node_id, g.FAILED, f"{max_attempts} attempts used")
-                return None
-            usage = goal["usage"]
-            stopped = budget.exhausted(limit, usage, elapsed=budget.elapsed(goal, self.clock()))
-            if stopped:
-                self._set_node(fence, node_id, g.BUDGET_STOPPED, f"budget limit {stopped}")
-                return f"budget:{stopped}"
+        self._alive(fence)
+        goal = store.goal(fence.goal)
+        limit = budget.goal_limits(settings, goal)  # what the goal was approved with, not today's settings
+        parked = store.attempt(fence.goal, node_id, node["attempt"]) if node["status"] == g.QUOTA_PARKED else None
+        if parked and (refusal := backend.resume_refusal(settings, node, parked)):
+            self._discard(fence, node, parked, f"attempt {parked['n']} cannot go on: {refusal}")
+            return None
+        n = parked["n"] if parked else node["attempt"] + 1
+        if n > max_attempts:
+            self._set_node(fence, node_id, g.FAILED, f"{max_attempts} attempts used")
+            return None
+        # The rounds of a parked attempt were admitted when it started; only its tokens and the time are checked again.
+        admitted = dict(goal["usage"])
+        for calls in ("executor_calls", "reviewer_calls") if parked else ():
+            admitted[calls] -= parked["usage"][calls]
+        stopped = budget.exhausted(limit, admitted, elapsed=budget.elapsed(goal, self.clock()))
+        if stopped:
+            with store.transaction(fence) as tx:
+                if parked:
+                    self._close_attempt(tx, parked, budget.empty_usage(), status="budget_stopped",
+                                        head_sha=parked["head_sha"], outcome=parked["outcome"])
+                tx.set_node(node_id, g.BUDGET_STOPPED, ended=tx.now, result={"reason": f"budget limit {stopped}"})
+            return f"budget:{stopped}"
+        if parked:
+            base_sha = parked["base_sha"]
+        else:
             try:
                 base_ref = self._base_for(fence, node, goal["verified_head"])
             except gitops.GitError as exc:  # the fix base no longer merges cleanly with what has been verified since
@@ -578,77 +636,97 @@ class Supervisor:
             self._check_dependency_merges(fence, node, base_ref)
             base_sha = gitops.git("rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}",
                                   cwd=gitops._root(settings))
-            name = g.attempt_name(fence.goal, node_id, n)
-            branch = f"{prefix}{name}"
-            with store.transaction(fence) as tx:
-                tx.set_node(node_id, g.RUNNING, expect=g.PENDING, pid=None, pgid=None, pid_start=None)
-                tx.begin_attempt(node_id, n, base_sha=base_sha, branch=branch)
-            run = pipeline.Run.new(settings, name)
+        name = g.attempt_name(fence.goal, node_id, n)
+        prefix = str(settings.section("git").get("branch_prefix", "harness/"))
+        run = pipeline.Run.new(settings, name)
+        with store.transaction(fence) as tx:
+            tx.set_node(node_id, g.RUNNING, expect=node["status"], pid=None, pgid=None, pid_start=None, result={})
+            if parked:
+                run.reopen()  # with the attempt, and only as the owner: who closes it counts what the run says
+                tx.resume_attempt(node_id, n)
+            else:
+                tx.begin_attempt(node_id, n, base_sha=base_sha, branch=f"{prefix}{name}")
+        fallback = settings.section("supervisor").get("fallback") or {}
+        try:
             try:
                 outcome = backend.run(
                     settings, node, run=run, plan=backend.plan(settings, node, goal["graph"].get("contract", "")),
-                    max_rounds=budget.round_cap(limit, usage, node_rounds), base_ref=base_sha,
-                    on_child=lambda pid, node_id=node_id: self._record_pid(fence, node_id, pid),
-                    token_cap=budget.token_cap(limit, usage),
-                    baseline_ref=goal["verified_head"] if node["kind"] == "fix" else None, cancel=ctx.cancel)
-            except g.FenceLost:
-                raise  # no longer the owner: write nothing
-            except QuotaExhausted as exc:
-                self._end_attempt(fence, node_id, n, exc, run, "quota_exhausted", g.NEEDS_HUMAN,
-                                  f"quota exhausted: {exc}")
-                return "quota_exhausted"
-            except BudgetExhausted as exc:
-                self._end_attempt(fence, node_id, n, exc, run, "budget_stopped", g.BUDGET_STOPPED,
-                                  f"role budget: {exc}")
-                return "budget:role"
-            except gitops.SandboxQuarantineError as exc:
-                with contextlib.suppress(g.CallCancelled):
-                    self._end_attempt(fence, node_id, n, exc, run, "blocked",
-                                      g.PENDING if n < max_attempts else g.FAILED, str(exc))
-                raise
-            except gitops.GitTamperError as exc:
-                # The attempt's worktree no longer has the ``.git`` git wrote: blocked, never retried on its own and
-                # never merged. The goal halts for a person (``resume`` runs the node again in a new worktree).
-                self._end_attempt(fence, node_id, n, exc, run, "blocked", g.ENV_BLOCKED,
-                                  f"worktree git directory changed: {exc}")
-                return f"blocked:worktree_tampered:{node_id}"
-            except Exception as exc:
-                # An unexpected error is not a verdict on the node: close the attempt, give the node back to
-                # ``pending`` while attempts remain (``resume`` runs the next one) and let ``_run`` park the goal.
-                self._end_attempt(fence, node_id, n, exc, run, "failed", g.PENDING if n < max_attempts else g.FAILED,
-                                  f"attempt {n} raised {type(exc).__name__}: {exc}")
-                raise
-            self._alive(fence)
-            with store.transaction(fence) as tx:
-                tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], outcome.executor_calls,
-                                                   outcome.reviewer_calls, outcome.tokens_used,
-                                                   outcome.unmeasured_calls))
-                tx.finish_attempt(node_id, n, status=outcome.status, head_sha=outcome.head,
-                                  outcome={"status": outcome.status, "tests": outcome.tests_status,
-                                           "rounds": outcome.rounds, "open_issues": len(outcome.open_issues)},
-                                  usage={"executor_calls": outcome.executor_calls,
-                                         "reviewer_calls": outcome.reviewer_calls,
-                                         "tokens_used": outcome.tokens_used,
-                                         "unmeasured_calls": outcome.unmeasured_calls})
-            summary = f"attempt {n}: {outcome.status}; tests {outcome.tests_status}"
-            if outcome.status == "blocked":  # the environment cannot run the tests: no retry, no fix round
-                self._set_node(fence, node_id, g.ENV_BLOCKED, summary)
+                    max_rounds=budget.round_cap(limit, admitted, int(budget.option(settings, "node_rounds"))),
+                    base_ref=base_sha, on_child=lambda pid: self._record_pid(fence, node_id, pid),
+                    token_cap=budget.token_cap(limit, goal["usage"]),
+                    baseline_ref=goal["verified_head"] if node["kind"] == "fix" else None, cancel=ctx.cancel,
+                    resume=parked is not None, allow_fallback=fallback.get("code") != "park")
+            except (QuotaExhausted, BudgetExhausted) as exc:
+                self._alive(fence)
+                self._park(fence, node_id, n, exc, run, backend.checkpoint(settings, node, run))
                 return None
-            if outcome.status == "budget_stopped":
-                self._set_node(fence, node_id, g.BUDGET_STOPPED, summary)
-                return "budget:max_tokens"
-            if outcome.status != "ready":
-                if n >= max_attempts:
-                    self._set_node(fence, node_id, g.FAILED, f"{summary}; {max_attempts} attempts used")
-                    return None
-                with store.transaction(fence) as tx:
-                    tx.set_node(node_id, g.PENDING, expect=g.RUNNING, result={"reason": summary})
-                continue
-            with store.transaction(fence) as tx:
+        except g.FenceLost:
+            raise  # no longer the owner: write nothing
+        except gitops.SandboxQuarantineError as exc:
+            with contextlib.suppress(g.CallCancelled):
+                self._end_attempt(fence, node_id, n, exc, run, "blocked",
+                                  g.PENDING if n < max_attempts else g.FAILED, str(exc))
+            raise
+        except gitops.GitTamperError as exc:
+            # The attempt's worktree no longer has the ``.git`` git wrote: blocked, never retried on its own and
+            # never merged. The goal halts for a person (``resume`` runs the node again in a new worktree).
+            self._end_attempt(fence, node_id, n, exc, run, "blocked", g.ENV_BLOCKED,
+                              f"worktree git directory changed: {exc}")
+            return f"blocked:worktree_tampered:{node_id}"
+        except Exception as exc:
+            # An unexpected error is not a verdict on the node: close the attempt, give the node back to
+            # ``pending`` while attempts remain (``resume`` runs the next one) and let ``_run`` park the goal.
+            self._end_attempt(fence, node_id, n, exc, run, "failed", g.PENDING if n < max_attempts else g.FAILED,
+                              f"attempt {n} raised {type(exc).__name__}: {exc}")
+            raise
+        return self._settle(fence, node_id, n, outcome)
+
+    def _settle(self, fence: g.Fence, node_id: str, n: int, outcome: pipeline.ExecOutcome) -> str | None:
+        """Record the outcome of an attempt and move its node on, in one step; returns a goal halt status, if any."""
+        max_attempts = int(budget.option(self.settings, "max_attempts"))
+        summary = f"attempt {n}: {outcome.status}; tests {outcome.tests_status}"
+        self._alive(fence)
+        with self.store.transaction(fence) as tx:
+            self._close_attempt(
+                tx, tx.attempt(node_id, n), {key: getattr(outcome, key) for key in budget.empty_usage()},
+                status=outcome.status, head_sha=outcome.head,
+                outcome={"status": outcome.status, "tests": outcome.tests_status, "rounds": outcome.rounds,
+                         "open_issues": len(outcome.open_issues), "switches": outcome.switches})
+            if outcome.status == "ready":
                 tx.set_node(node_id, g.VERIFYING, expect=g.RUNNING)
                 tx.set_node(node_id, g.MERGING, expect=g.VERIFYING)
                 tx.set_phase(g.INTEGRATE)
-            return self._integrate(fence, ctx, store.node(fence.goal, node_id))
+                return None
+            if outcome.status == "blocked":  # the environment cannot run the tests: no retry, no fix round
+                status = g.ENV_BLOCKED
+            elif outcome.status == "budget_stopped":
+                status = g.BUDGET_STOPPED
+            elif n >= max_attempts:
+                status, summary = g.FAILED, f"{summary}; {max_attempts} attempts used"
+            else:
+                status = g.PENDING
+            ended = {} if status == g.PENDING else {"ended": tx.now}
+            tx.set_node(node_id, status, expect=g.RUNNING, result={"reason": summary}, **ended)
+        return "budget:max_tokens" if status == g.BUDGET_STOPPED else None
+
+    def _park(self, fence: g.Fence, node_id: str, n: int, exc: QuotaExhausted | BudgetExhausted, run: pipeline.Run,
+              head: str) -> None:
+        """The quota is empty and the work is saved at ``head``: the goal sleeps until the quota can be back."""
+        quota = isinstance(exc, QuotaExhausted)
+        reason = f"quota exhausted: {exc}" if quota else f"role budget: {exc}"
+        self._alive(fence)
+        with self.store.transaction(fence) as tx:
+            attempt = tx.attempt(node_id, n)
+            parks = attempt["outcome"].get("parks", 0) + 1
+            wake_at = max(tx.now + 60, exc.retry_at or tx.now + min(60 * 2 ** (parks - 1), 1800))
+            if head:
+                tx.record_effect(f"checkpoint:{run.id}.{head[:12]}", "done", node=node_id, kind="checkpoint", sha=head)
+            self._close_attempt(tx, attempt, _recorded_calls(run.dir), status=g.QUOTA_PARKED, head_sha=head or None,
+                                outcome={"parks": parks, "error": f"{type(exc).__name__}: {exc}"[:300]})
+            tx.set_node(node_id, g.QUOTA_PARKED, expect=g.RUNNING, result={"reason": reason[:500]})
+            tx.set_goal(wake_at=wake_at)
+            tx.set_phase(g.PARKED, "quota_exhausted" if quota else "budget:role")
+        run.log(f"parked until {time.strftime('%Y-%m-%d %H:%M', time.localtime(wake_at))}: {reason}")
 
     def _integrate(self, fence: g.Fence, ctx: integrate.Context, node: dict[str, Any]) -> str | None:
         """Merge the node's latest attempt; returns a goal halt status, if any."""
@@ -668,24 +746,13 @@ class Supervisor:
                      attempt_status: str, node_status: str, reason: str) -> None:
         """An attempt ended by an exception: close it, count what it spent, set the node.
 
-        The spend is what ``execute`` recorded in the run meta after each model call, plus the tokens the
-        exception itself carries (the call that raised was never recorded), so call and round limits do
-        not undercount an attempt that did not return.
+        ``execute`` records its calls after each one, so call and round limits do not undercount an attempt that
+        did not return.
         """
-        recorded = _recorded_calls(run.dir)
-        usage = getattr(exc, "usage", None)
-        measured = quota_tokens(usage) if usage else None
-        tokens = recorded["tokens_used"] + (measured or 0)
-        unmeasured = recorded["unmeasured_calls"] + int(bool(usage) and measured is None)
         self._alive(fence)
         with self.store.transaction(fence) as tx:
-            tx.set_goal(usage=budget.add_usage(tx.goal()["usage"], recorded["executor_calls"],
-                                               recorded["reviewer_calls"], tokens, unmeasured))
-            tx.finish_attempt(node_id, n, status=attempt_status, head_sha=None,
-                              outcome={"error": f"{type(exc).__name__}: {exc}"[:300]},
-                              usage={"executor_calls": recorded["executor_calls"],
-                                     "reviewer_calls": recorded["reviewer_calls"], "tokens_used": tokens,
-                                     "unmeasured_calls": unmeasured})
+            self._close_attempt(tx, tx.attempt(node_id, n), _recorded_calls(run.dir), status=attempt_status,
+                                outcome={"error": f"{type(exc).__name__}: {exc}"[:300]})
             ended = {} if node_status == g.PENDING else {"ended": tx.now}
             tx.set_node(node_id, node_status, expect=g.RUNNING, result={"reason": reason[:500]}, **ended)
 
@@ -733,8 +800,11 @@ class Supervisor:
             raise StartRefused(f"no goal {goal!r}")
         edges = self.store.edges(goal)
         attempts: dict[str, dict[str, Any]] = {}
+        notes = []
         for attempt in self.store.attempts(goal):
             attempts[attempt["node"]] = attempt  # ordered by n: the last one wins
+            notes += [f"{attempt['node']} attempt {attempt['n']}, {switch}"
+                      for switch in attempt["outcome"].get("switches", [])]
         nodes = []
         for node in self.store.nodes(goal):
             attempt = attempts.get(node["id"])
@@ -749,11 +819,11 @@ class Supervisor:
             })
         limit = budget.goal_limits(self.settings, row)
         usage = {**budget.empty_usage(), **row["usage"]}
-        notes = []
         if usage["unmeasured_calls"]:
             notes.append(f"token budget is a lower bound: {usage['unmeasured_calls']} call(s) reported no token usage")
         return {
             "goal": goal, "phase": row["phase"], "status": row["status"], "graph_hash": row["graph_hash"],
+            "wake_at": row["wake_at"] if row["phase"] == g.PARKED else None,
             "base_sha": row["base_sha"], "verified_head": row["verified_head"],
             "branch": integrate.integration_names(self.settings, goal)[1],
             "budget": {"limits": limit, "used": usage, "remaining": budget.remaining(limit, usage)},

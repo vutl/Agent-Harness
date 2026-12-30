@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -641,7 +641,13 @@ class Run:
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         data.pop("baseline_command", None)
         data.update(values)
-        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        os.replace(temporary, path)  # a crash leaves the old file or the new one: a resumed goal decides from it
+
+    def reopen(self) -> None:
+        """Start counting again: what the run spent until now is in its goal already."""
+        self.meta(executor_calls=0, reviewer_calls=0, tokens_used=0, unmeasured_calls=0, outcome=None)
 
 
 def load_run(settings: Settings, run_id: str) -> dict[str, Any]:
@@ -726,6 +732,15 @@ class ExecOutcome:
     reviewer_calls: int = 0
     tokens_used: int = 0  # sum of the known quota tokens of all calls
     unmeasured_calls: int = 0  # calls whose usage carries no token count
+    switches: list[str] = field(default_factory=list)  # calls that another role answered (its ``fallback``)
+
+    @classmethod
+    def stored(cls, meta: dict[str, Any]) -> ExecOutcome | None:
+        """The outcome that ``execute`` wrote to the run metadata, or ``None`` when it did not get that far."""
+        try:
+            return cls(**{**meta["outcome"], "worktree": Path(meta["outcome"]["worktree"])})
+        except (KeyError, TypeError):
+            return None
 
 
 def _next_round(run_dir: Path) -> int:
@@ -807,13 +822,56 @@ def stage_and_commit(settings: Settings, worktree: Path, message: str, run: Run)
         return notes
 
 
+def resume_point(settings: Settings, run_id: str) -> dict[str, Any]:
+    """Where a run that an exception ended goes on (see ``execute``); empty when it cannot."""
+    try:
+        return load_run(settings, run_id).get("resume") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def checkpoint(settings: Settings, worktree: Path, run: Run) -> str:
+    """Commit what an interrupted executor call left, under the rules of a round commit; returns the head.
+
+    What must not be committed stays in the worktree, and the resumed run meets the same refusal.
+    """
+    if resume_point(settings, run.id).get("next") == "executor":
+        try:
+            if command := tests_command(settings):
+                gitops.block_populated_gitlinks(worktree)
+                testbox.preflight(settings, worktree, command, log=run.test_log)
+            stage_and_commit(settings, worktree, f"harness {run.id}: checkpoint", run)
+        except testbox.PolicyRefused as refused:
+            run.test_log(f"no checkpoint commit: {refused}")
+    return gitops.git("rev-parse", "HEAD", cwd=worktree)
+
+
+INTERRUPTED = ("An earlier call on this task was stopped before it ended. The worktree may hold its unfinished work: "
+               "read it and go on from there.")
+
+
+def check_resume(settings: Settings, worktree: Path, branch: str, meta: dict[str, Any]) -> Path:
+    """Check that the run described by ``meta`` can go on in ``worktree``; returns the resolved path."""
+    worktree = gitops.validate_resume_worktree(settings, worktree, branch)
+    # The registration must still be the one this run recorded when it started.
+    gitops.check_recorded_git_dir(worktree, meta.get("git_dir"))
+    gitops.block_populated_gitlinks(worktree)  # a planted ``.git`` under a gitlink: removed, the run is blocked
+    if dropped := gitops.drop_staged_gitlinks(worktree):
+        raise gitops.NestedRepositoryError(
+            f"refusing to resume: a submodule or nested repository is in the index ({', '.join(dropped[:10])}); "
+            "removed from the index with update-index")
+    if staged_problems := gitops.unsafe_staged(settings, worktree):
+        raise gitops.GitError("refusing to resume with unsafe staged changes:\n  " + "\n  ".join(staged_problems))
+    return worktree
+
+
 def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str, max_rounds: int,
             tests_override: str | None = None, base_ref: str = "HEAD", branch: str | None = None,
             resume_worktree: Path | None = None,
             on_child: Callable[[int], None] | None = None, write_git: bool = True,
             token_cap: int | None = None, baseline_ref: str | None = None,
             stop_on_blocked: bool = False, sandbox_tests: bool = False,
-            cancel: sandbox.Cancellation | None = None) -> ExecOutcome:
+            cancel: sandbox.Cancellation | None = None, allow_fallback: bool = True) -> ExecOutcome:
     """Executor → tests → review rounds in a worktree.
 
     The executor never gets write access to the repository's common ``.git`` (``write_git`` is kept for the
@@ -824,6 +882,11 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     run with status ``blocked`` when the test command cannot be run at all (exit 126/127); without it
     such a result is an ordinary failed test run, as it always was (``ah do``: a task may create the
     very script the test command runs).
+
+    Before every model call the run metadata says what comes next (``resume``). A run that an exception ended
+    there goes on with ``resume_worktree``: an executor call is made again with the same feedback, a reviewer
+    call is made without paying the executor twice, and only the rounds that were left are run. A run that
+    reached an outcome has no such point: ``resume_worktree`` starts new rounds.
     """
     _check_test_cancel(cancel)
     meta_path = run.dir / "run.json"
@@ -831,30 +894,22 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     root = gitops._root(settings)
     if resume_worktree is not None:
         resolved_branch = branch or gitops.worktree_names(settings, run.id)[1]
-        worktree = gitops.validate_resume_worktree(settings, resume_worktree, resolved_branch)
-        # The registration must still be the one this run recorded when it started.
-        gitops.check_recorded_git_dir(worktree, existing_meta.get("git_dir"))
-        gitops.block_populated_gitlinks(worktree)  # a planted ``.git`` under a gitlink: removed, the run is blocked
-        if dropped := gitops.drop_staged_gitlinks(worktree):
-            raise gitops.NestedRepositoryError(
-                f"refusing to resume: a submodule or nested repository is in the index ({', '.join(dropped[:10])}); "
-                "removed from the index with update-index")
-        staged_problems = gitops.unsafe_staged(settings, worktree)
-        if staged_problems:
-            raise gitops.GitError("refusing to resume with unsafe staged changes:\n  " + "\n  ".join(staged_problems))
+        worktree = check_resume(settings, resume_worktree, resolved_branch, existing_meta)
         base_candidate = str(existing_meta["base"]) if base_ref == "HEAD" and existing_meta.get("base") else base_ref
         base = gitops.git("rev-parse", "--verify", "--end-of-options", f"{base_candidate}^{{commit}}", cwd=root)
         ancestor_check = gitops.git_process("merge-base", "--is-ancestor", base, "HEAD", cwd=worktree)
         if ancestor_check.returncode != 0:
             raise gitops.GitError(f"base {base} is not an ancestor of HEAD in {worktree}")
-        start_round = _next_round(run.dir)
+        point = existing_meta.get("resume") or {}
+        start_round = point.get("round") or _next_round(run.dir)
     else:
         worktree, base, resolved_branch = gitops.create_worktree(settings, run.id, base_ref=base_ref, branch=branch)
+        point = {}
         start_round = 1
     baseline_sha = (gitops.git("rev-parse", "--verify", "--end-of-options", f"{baseline_ref}^{{commit}}", cwd=root)
                     if baseline_ref is not None else None)
     git_dir = gitops.expected_git_dir(worktree)  # from the main repository's registry, never from the worktree
-    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000],
+    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000], outcome=None,
              **({"git_dir": str(git_dir)} if git_dir is not None else {}))
     # What a worker or the shell reads when it starts here (.claude/, .codex/, .mcp.json, .envrc): recorded now, and
     # checked before every agent call. If it appeared or changed, the run stops: nothing the agent wrote there runs.
@@ -872,11 +927,15 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     protect = ", ".join(settings.protect() + list(settings.section("worktree").get("link") or []))
     command = tests_command(settings, tests_override)
     tests = _test_diagnostic(run.redactor, command) if command else "no test command configured"
-    feedback = ""
     status = "changes"
-    open_issues: list[dict[str, Any]] = []
+    open_issues: list[dict[str, Any]] = point.get("issues") or []
+    feedback = feedback_text(open_issues) + "\n\n" if open_issues else ""
+    if point:
+        feedback += INTERRUPTED
     call_usages: list[dict[str, int | None]] = []
-    rounds_run = 0
+    switches: list[str] = list(existing_meta.get("switches") or []) if point else []
+    last_round = start_round + min(max_rounds + 1, point.get("rounds_left", max_rounds + 1)) - 1
+    rounds_run = start_round - 1 if point else 0
     executor_calls = reviewer_calls = 0
     tests_status = "not configured" if not command else "unknown"
     tests_summary = "no test command configured ([tests] command)" if not command else ""
@@ -891,7 +950,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             run.meta(host_tests="approved_ran", host_tests_approval=grant.approval)
         run.finish(["", "## Commits", "", commits or "(none)"] + (["", *host_lines] if host_lines else []))
         measured = [quota_tokens(usage) for usage in call_usages]
-        return ExecOutcome(
+        outcome = ExecOutcome(
             status=final,
             branch=resolved_branch,
             worktree=worktree,
@@ -906,14 +965,38 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             reviewer_calls=reviewer_calls,
             tokens_used=sum(tokens for tokens in measured if tokens is not None),
             unmeasured_calls=sum(1 for tokens in measured if tokens is None),
+            switches=switches,
         )
+        # Last, and in one write: a caller that died before it could act on this outcome finds it here.
+        run.meta(outcome={**asdict(outcome), "worktree": str(worktree)}, resume=None)
+        return outcome
 
-    def record_calls() -> None:
+    def next_call(kind: str, **state: Any) -> None:
+        """Record what comes next, so that a run which an exception ends there can go on."""
+        run.meta(resume={"round": round_number, "next": kind, "rounds_left": last_round - round_number + 1,
+                         "round_start": round_start, "issues": open_issues, **state})
+
+    def record_call(role: str, call: Any) -> None:
         """Persist the counts after every model call, so a caller that only sees an exception can add them."""
+        answered = getattr(call, "role", None) or role
+        if answered != role:
+            switches.append(f"round {round_number}: {answered} ({call.model}) instead of {role}")
+        record_usage(call.usage)
+
+    def ask(role: str, text: str, **options: Any) -> Any:
+        try:
+            return run_role(settings, role, text, cwd=worktree, log_dir=run.dir, wait_for_quota=False, **options)
+        except BaseException as exc:
+            if spent := getattr(exc, "usage", None):  # an account ran out during the call
+                record_usage(spent)
+            raise
+
+    def record_usage(usage: dict[str, int | None]) -> None:
+        call_usages.append(usage)
         measured_now = [quota_tokens(usage) for usage in call_usages]
         run.meta(executor_calls=executor_calls, reviewer_calls=reviewer_calls,
                  tokens_used=sum(tokens for tokens in measured_now if tokens is not None),
-                 unmeasured_calls=sum(1 for tokens in measured_now if tokens is None))
+                 unmeasured_calls=sum(1 for tokens in measured_now if tokens is None), switches=switches)
 
     def tokens_left() -> int | None:
         if token_cap is None:
@@ -1027,39 +1110,46 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
     if cancel is not None:
         role_kwargs["cancel"] = cancel
+    if not allow_fallback:
+        role_kwargs["allow_fallback"] = False
 
     def call_kwargs() -> dict[str, Any]:
         left = tokens_left()
         return {**role_kwargs, **({"max_tokens": left} if left is not None else {})}
 
-    for round_number in range(start_round, start_round + max_rounds + 1):
+    for round_number in range(start_round, last_round + 1):
         _check_test_cancel(cancel)
         left = tokens_left()
         if left is not None and left <= 0:
-            run.log("token budget spent; not starting another executor call")
+            run.log("token budget spent; not starting another call")
             return conclude("budget_stopped")
         if reason := config_changed():
             return config_blocked(reason)
         rounds_run += 1
-        round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
-        result = run_role(settings, executor,
-                          prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
-                          cwd=worktree, log_dir=run.dir, add_dirs=[],  # never the common .git (engines)
-                          timeout=5400, wait_for_quota=False, **call_kwargs(), **executor_kwargs)
-        call_usages.append(result.usage)
-        executor_calls += 1
-        record_calls()
-        _check_test_cancel(cancel)  # a lease lost during the call: commit nothing
-        run.save(f"execute.r{round_number}.md", result.text)
-        if result.capped:
-            run.log("executor call stopped at the token cap")
-            return conclude("budget_stopped")
-        # An unignored venv could otherwise become tracked when the harness stages the worker's files.
-        if sandbox_tests and command:
-            gitops.block_populated_gitlinks(worktree)
-        if refusal := check_policy():
-            return refusal
-        stage_and_commit(settings, worktree, f"harness {run.id}: round {round_number}", run)
+        round_start = point.get("round_start") or gitops.git("rev-parse", "HEAD", cwd=worktree)
+        if point.get("next") == "reviewer":  # this round's executor call is done and committed
+            executor_ok, worker = point["executor_ok"], point["worker"]
+        else:
+            next_call("executor")
+            result = ask(executor,
+                         prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
+                         add_dirs=[],  # never the common .git (engines)
+                         timeout=5400, **call_kwargs(), **executor_kwargs)
+            executor_ok, worker = result.ok, f"{result.model} via {result.account}"
+            executor_calls += 1
+            record_call(executor, result)
+            _check_test_cancel(cancel)  # a lease lost during the call: commit nothing
+            run.save(f"execute.r{round_number}.md", result.text)
+            if result.capped:
+                run.log("executor call stopped at the token cap")
+                return conclude("budget_stopped")
+            # An unignored venv could otherwise become tracked when the harness stages the worker's files.
+            if sandbox_tests and command:
+                gitops.block_populated_gitlinks(worktree)
+            if refusal := check_policy():
+                return refusal
+            stage_and_commit(settings, worktree, f"harness {run.id}: round {round_number}", run)
+        point = {}
         test_log = run.dir / f"tests.r{round_number}.log"
         test_result = run_tests(settings, worktree, test_log, tests_override, **test_kwargs)
         _check_test_cancel(cancel)
@@ -1068,7 +1158,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if outcome == "blocked" and not stop_on_blocked and not getattr(test_result, "policy", False):
             outcome = "failed"
         if outcome == "blocked":
-            message = (f"execute round {round_number} ({result.model} via {result.account}): "
+            message = (f"execute round {round_number} ({worker}): "
                        f"{format_tests('blocked', summary)}; stopping, no retry")
             return tests_blocked(summary, message, policy=getattr(test_result, "policy", False))
         new_failures: set[str] = set()
@@ -1080,8 +1170,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         run.meta(tests_status=tests_status, tests_summary=summary)
         test_report = format_tests(tests_status, summary)
         unsafe = gitops.unsafe_changes(settings, worktree, base)
-        run.log(f"execute round {round_number} ({result.model} via {result.account}): "
-                f"{test_report}")
+        run.log(f"execute round {round_number} ({worker}): {test_report}")
         left = tokens_left()
         if left is not None and left <= 0:
             run.log("token budget spent; not starting the reviewer")
@@ -1103,16 +1192,15 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         def call_reviewer(text: str, extra: dict[str, Any] = review_kwargs) -> Any:  # bound now: B023
             if reason := config_changed():
                 raise AgentConfigChanged(reason)
-            return run_role(settings, "reviewer", text, cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir,
-                            wait_for_quota=False, **extra, **call_kwargs())
+            return ask("reviewer", text, schema=VERDICT_SCHEMA, **extra, **call_kwargs())
 
         def count_review(call: Any) -> None:
             nonlocal reviewer_calls
-            call_usages.append(call.usage)
             reviewer_calls += 1
-            record_calls()
+            record_call("reviewer", call)
             _check_test_cancel(cancel)  # no second call after an invalid answer either
 
+        next_call("reviewer", executor_ok=executor_ok, worker=worker)
         try:
             review_call, review = review_with_retry(
                 call_reviewer, review_prompt, on_call=count_review,
@@ -1128,7 +1216,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         issues = review_findings(review)
         run.log(f"review round {round_number}: {review.get('verdict')}, {len(issues)} blocking")
         failures = []
-        if not result.ok:
+        if not executor_ok:
             failures.append(finding("executor failed", "inspect executor output and finish the implementation"))
         if not gitops.branch_diff(worktree, round_start):
             failures.append(finding("round has no committed changes", "implement a real change in allowed files"))

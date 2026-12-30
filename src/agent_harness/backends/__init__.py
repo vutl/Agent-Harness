@@ -1,8 +1,7 @@
 """Backend registry: what the scheduler may dispatch a node to.
 
-The scheduler only talks to this interface. S1a implements what the serial runner needs; later
-slices add ``checkpoint`` (quota checkpoint, S1b), ``reconcile`` (crash recovery, S1b) and
-``quota_pools`` (shared quota, S2/S5) to it.
+The scheduler only talks to this interface. It has what the serial runner needs; a later slice adds
+``quota_pools`` (shared quota, S2/S5).
 """
 
 from __future__ import annotations
@@ -26,6 +25,15 @@ class Backend(Protocol):
 
     def run(self, settings: Any, node: dict[str, Any], **kwargs: Any) -> Any:
         """Run one attempt of the node."""
+
+    def checkpoint(self, settings: Any, node: dict[str, Any], run: Any) -> str:
+        """Save the work of an attempt that stopped for quota; returns the head it can go on from."""
+
+    def resume_refusal(self, settings: Any, node: dict[str, Any], attempt: dict[str, Any]) -> str:
+        """Why a parked attempt cannot go on from its checkpoint ("" when it can)."""
+
+    def reconcile(self, settings: Any, node: dict[str, Any], attempt: dict[str, Any]) -> Any:
+        """The outcome of an attempt that ended just before its runner died, or ``None``."""
 
     def integrate(self, ctx: Any, node: dict[str, Any], attempt: dict[str, Any]) -> Any:
         """Merge the attempt's result into the goal's verified state."""

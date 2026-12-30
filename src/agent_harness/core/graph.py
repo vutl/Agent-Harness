@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS goals (
     baseline TEXT NOT NULL DEFAULT '{}',
     created REAL NOT NULL, updated REAL NOT NULL,
     lease_owner TEXT, lease_token INTEGER NOT NULL DEFAULT 0, lease_until REAL,
-    cancel_requested REAL, idle REAL NOT NULL DEFAULT 0, idle_since REAL
+    cancel_requested REAL, idle REAL NOT NULL DEFAULT 0, idle_since REAL, wake_at REAL
 );
 CREATE TABLE IF NOT EXISTS nodes (
     goal TEXT NOT NULL, id TEXT NOT NULL, idx INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1,
@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS node_events (
 """
 
 NEW_COLUMNS = {
-    "goals": {"cancel_requested": "REAL", "idle": "REAL NOT NULL DEFAULT 0", "idle_since": "REAL"},
+    "goals": {"cancel_requested": "REAL", "idle": "REAL NOT NULL DEFAULT 0", "idle_since": "REAL",
+              "wake_at": "REAL"},
     "nodes": {"pid_start": "TEXT"},
 }
 
@@ -86,25 +87,27 @@ _ABANDON = {FAILED, BUDGET_STOPPED, ENV_BLOCKED, NEEDS_HUMAN, CANCELLED}
 LEGAL = {
     # pending → failed: a node reset by resume whose attempts are already used up
     PENDING: {RUNNING, SKIPPED, CANCELLED, BUDGET_STOPPED, NEEDS_HUMAN, FAILED},
-    RUNNING: {VERIFYING, PENDING} | _ABANDON,
+    RUNNING: {VERIFYING, PENDING, QUOTA_PARKED} | _ABANDON,
     VERIFYING: {MERGING, PENDING} | _ABANDON,
     MERGING: {DONE, PENDING} | _ABANDON,
     ENV_BLOCKED: {PENDING, CANCELLED},
     NEEDS_HUMAN: {PENDING, CANCELLED},
-    QUOTA_PARKED: {PENDING, CANCELLED},
+    QUOTA_PARKED: {RUNNING, PENDING} | _ABANDON,
 }
 
 PLAN, REVIEW, APPROVE, RUN, INTEGRATE, FINAL_VERIFY = "plan", "review", "approve", "run", "integrate", "final_verify"
 # ``halted``: the runner stopped on an unexpected error. Not terminal: ``ah goal resume`` reconciles and continues.
 HALTED = "halted"
+# ``parked``: waiting for quota until ``wake_at``, with the work so far committed on the attempt branch.
+PARKED = "parked"
 READY, PARTIAL, GOAL_FAILED, GOAL_CANCELLED, GOAL_NEEDS_HUMAN = "ready", "partial", "failed", "cancelled", "needs_human"
-PHASES = (PLAN, REVIEW, APPROVE, RUN, INTEGRATE, FINAL_VERIFY, HALTED)
+PHASES = (PLAN, REVIEW, APPROVE, RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED)
 GOAL_TERMINAL = frozenset({READY, PARTIAL, GOAL_FAILED, GOAL_CANCELLED, GOAL_NEEDS_HUMAN})
-RESUMABLE = frozenset({RUN, INTEGRATE, FINAL_VERIFY, HALTED})
+RESUMABLE = frozenset({RUN, INTEGRATE, FINAL_VERIFY, HALTED, PARKED})
 
 EFFECT_ORDER = {"started": 0, "verified": 1, "done": 2}
 GOAL_FIELDS = frozenset({"status", "phase", "verified_head", "usage", "baseline", "budget", "graph_version",
-                         "approved_hash", "approval_id"})
+                         "approved_hash", "approval_id", "wake_at"})
 NODE_FIELDS = frozenset({"result", "params", "pid", "pgid", "pid_start", "idem_key", "started", "ended"})
 JSON_GOAL = ("graph", "budget", "usage", "baseline")
 
@@ -333,6 +336,16 @@ class Tx:
             self.emit("attempt", node_id, {"n": n, "base_sha": base_sha})
         return dict(self.db.execute("SELECT * FROM attempts WHERE goal=? AND node=? AND n=?",
                                     (self.fence.goal, node_id, n)).fetchone())
+
+    def attempt(self, node_id: str, n: int) -> dict[str, Any]:
+        return _row(self.db.execute("SELECT * FROM attempts WHERE goal=? AND node=? AND n=?",  # type: ignore[return-value]
+                                    (self.fence.goal, node_id, n)).fetchone(), ATTEMPT_JSON)
+
+    def resume_attempt(self, node_id: str, n: int) -> None:
+        """A parked attempt goes on under this fence; what it spent and why it stopped stay recorded."""
+        self.db.execute("UPDATE attempts SET status=?, token=?, ended=NULL WHERE goal=? AND node=? AND n=?",
+                        (RUNNING, self.fence.token, self.fence.goal, node_id, n))
+        self.emit("attempt_resumed", node_id, {"n": n})
 
     def finish_attempt(self, node_id: str, n: int, *, status: str, head_sha: str | None,
                        outcome: dict[str, Any], usage: dict[str, Any]) -> None:
