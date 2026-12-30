@@ -119,7 +119,7 @@ def test_worker_commands_use_seatbelt_and_stop_before_the_test_round(settings, h
         if name == "executor":
             return run_role(settings, name, prompt, **kwargs)
         assert name == "reviewer" and "shell" not in kwargs
-        return engines.CallResult(ok=True, text='{"verdict":"approve","summary":"ok","issues":[]}',
+        return engines.CallResult(ok=True, text='{"verdict":"approve","issues":[]}',
                                   role=name, model="fake", account=None, seconds=0, log_path=None)
 
     def stage(*args, **kwargs):
