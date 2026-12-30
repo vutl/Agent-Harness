@@ -1,6 +1,7 @@
 import os
 import shlex
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,22 @@ def test_harness_git_ignores_hooks_and_fsmonitor(repo, settings, tmp_path):
     assert gitops.merge_locally(settings, branch)
     assert (repo / "new").read_text() == "change"
     assert all(not marker.exists() for marker in markers)
+
+
+@pytest.mark.parametrize("entry", ["", ".", "bin", "worktree"])
+def test_git_is_never_a_program_that_a_worker_left_on_path(repo, settings, tmp_path, monkeypatch, entry):
+    tree, _, _ = gitops.create_worktree(settings, "planted")
+    ran = tmp_path / "ran"
+    for directory in (tree, tree / "bin"):
+        directory.mkdir(exist_ok=True)
+        (directory / "git").write_text(f"#!/bin/sh\n: > '{ran}'\n")
+        (directory / "git").chmod(0o755)
+    entry = str(tree / "bin") if entry == "worktree" else entry
+    monkeypatch.setenv("PATH", os.pathsep.join((entry, os.environ["PATH"])))
+    assert gitops.git("rev-parse", "HEAD", cwd=tree) and not ran.exists()
+    assert entry not in gitops.git_environment(tree)["PATH"].split(os.pathsep)
+    subprocess.run(["git"], cwd=tree, check=True)
+    assert ran.exists()  # what a lookup on this PATH would have started
 
 
 def test_git_fingerprint_tracks_config_hooks_and_base(repo, settings):

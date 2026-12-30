@@ -379,10 +379,19 @@ def check_recorded_git_dir(worktree: Path, recorded: str | None) -> None:
         raise GitTamperError(f"{worktree} is registered with git directory {expected}, but the run recorded {recorded}")
 
 
+def _host_path(path: str) -> str:
+    """The entries of PATH that no worker can write: a program named ``git`` that it left in its worktree must never be
+    the one the host starts. A relative entry (or an empty one) is looked up in the working directory."""
+    return os.pathsep.join(entry for entry in path.split(os.pathsep)
+                           if os.path.isabs(entry) and harness_checkout(entry) is None)
+
+
 def _environment(cwd: Path, pin: WorktreePin | None) -> dict[str, str]:
     # GIT_NO_REPLACE_OBJECTS: a ``refs/replace`` ref (it travels with the object store) must not let a checked
     # commit look different from the one that a merge or a push really brings in.
     env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV}
+    if "PATH" in env:
+        env["PATH"] = _host_path(env["PATH"])
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     # Every path argument is a file name, never a pattern: ``git add -- '*'`` (a file the worker named ``*``) would
