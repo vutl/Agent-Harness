@@ -978,10 +978,21 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
 
     def record_call(role: str, call: Any) -> None:
         """Persist the counts after every model call, so a caller that only sees an exception can add them."""
-        call_usages.append(call.usage)
         answered = getattr(call, "role", None) or role
         if answered != role:
             switches.append(f"round {round_number}: {answered} ({call.model}) instead of {role}")
+        record_usage(call.usage)
+
+    def ask(role: str, text: str, **options: Any) -> Any:
+        try:
+            return run_role(settings, role, text, cwd=worktree, log_dir=run.dir, wait_for_quota=False, **options)
+        except BaseException as exc:
+            if spent := getattr(exc, "usage", None):  # an account ran out during the call
+                record_usage(spent)
+            raise
+
+    def record_usage(usage: dict[str, int | None]) -> None:
+        call_usages.append(usage)
         measured_now = [quota_tokens(usage) for usage in call_usages]
         run.meta(executor_calls=executor_calls, reviewer_calls=reviewer_calls,
                  tokens_used=sum(tokens for tokens in measured_now if tokens is not None),
@@ -1120,10 +1131,10 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             executor_ok, worker = point["executor_ok"], point["worker"]
         else:
             next_call("executor")
-            result = run_role(settings, executor,
-                              prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
-                              cwd=worktree, log_dir=run.dir, add_dirs=[],  # never the common .git (engines)
-                              timeout=5400, wait_for_quota=False, **call_kwargs(), **executor_kwargs)
+            result = ask(executor,
+                         prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
+                         add_dirs=[],  # never the common .git (engines)
+                         timeout=5400, **call_kwargs(), **executor_kwargs)
             executor_ok, worker = result.ok, f"{result.model} via {result.account}"
             executor_calls += 1
             record_call(executor, result)
@@ -1181,8 +1192,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         def call_reviewer(text: str, extra: dict[str, Any] = review_kwargs) -> Any:  # bound now: B023
             if reason := config_changed():
                 raise AgentConfigChanged(reason)
-            return run_role(settings, "reviewer", text, cwd=worktree, schema=VERDICT_SCHEMA, log_dir=run.dir,
-                            wait_for_quota=False, **extra, **call_kwargs())
+            return ask("reviewer", text, schema=VERDICT_SCHEMA, **extra, **call_kwargs())
 
         def count_review(call: Any) -> None:
             nonlocal reviewer_calls

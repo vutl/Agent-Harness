@@ -873,6 +873,7 @@ def test_exhausted_codex_pool_reports_provider_reset(settings, monkeypatch, tmp_
         assert state["b"]["reset_at"] == now + 28 * 60
         assert "reset_at" not in state["c"]
         assert engines.time.ctime(state["c"]["cooldown_until"]) in str(stop.value)
+        assert stop.value.retry_at == state["c"]["cooldown_until"]  # "c" named no reset, yet it is free first
 
 
 def test_gateway_backoff_caps_and_resets(settings, monkeypatch, tmp_path):
@@ -1218,6 +1219,22 @@ def test_fallback_hop_gets_the_cap_minus_what_the_failed_hop_spent(settings, mon
                                                                 "total": None})
     result = engines.run_role(settings, "reviewer", "p", log_dir=tmp_path, max_tokens=300)
     assert seen == [("reviewer", 300), ("reviewer_codex2", 150)] and result.ok and not result.capped
+
+
+@pytest.mark.parametrize("first,last,earliest", [(900.0, 700.0, 700.0), (700.0, 900.0, 700.0), (None, 900.0, 900.0),
+                                                 (None, None, None)])
+def test_the_last_quota_error_speaks_for_every_hop(settings, monkeypatch, tmp_path, first, last, earliest):
+    def codex(s, role, prompt, **kwargs):
+        if role == "reviewer":
+            raise engines.QuotaExhausted("codex", retry_at=first, usage={"input": 120, "output": 30, "cached": 0,
+                                                                         "total": None})
+        raise engines.QuotaExhausted("fallback", retry_at=last, usage=engines.empty_usage())
+
+    fallback_after_partial_usage(settings, monkeypatch, None)
+    monkeypatch.setattr(engines, "run_codex", codex)
+    with pytest.raises(engines.QuotaExhausted, match="fallback") as stop:
+        engines.run_role(settings, "reviewer", "p", log_dir=tmp_path)
+    assert engines.quota_tokens(stop.value.usage) == 150 and stop.value.retry_at == earliest
 
 
 def test_fallback_is_not_spawned_when_the_failed_hop_spent_the_cap(settings, monkeypatch, tmp_path):
