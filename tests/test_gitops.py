@@ -1,5 +1,6 @@
 import os
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -42,10 +43,11 @@ def test_git_is_never_a_program_that_a_worker_left_on_path(repo, settings, tmp_p
         (directory / "git").write_text(f"#!/bin/sh\n: > '{ran}'\n")
         (directory / "git").chmod(0o755)
     entry = str(tree / "bin") if entry == "worktree" else entry
+    monkeypatch.setattr(os, "defpath", str(Path(shutil.which("git")).parent))  # macOS: /usr/bin/git needs Xcode's files
     monkeypatch.setenv("PATH", os.pathsep.join((entry, os.environ["PATH"])))
     assert gitops.git("rev-parse", "HEAD", cwd=tree) and not ran.exists()
     assert entry not in gitops.git_environment(tree)["PATH"].split(os.pathsep)
-    monkeypatch.setenv("PATH", entry)  # nothing else to look in
+    monkeypatch.setenv("PATH", entry)  # nothing else to look in: the default path is used
     assert gitops.git("rev-parse", "HEAD", cwd=tree) and not ran.exists()
     subprocess.run(["git"], cwd=tree, check=True)
     assert ran.exists()  # what a lookup on this PATH would have started
