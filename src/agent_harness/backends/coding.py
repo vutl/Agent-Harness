@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .. import gitops, integrate, pipeline
+from .. import gitops, integrate, pipeline, verifiers
 from ..config import PACKAGE_DIR, Settings
 from ..core.cancel import Cancellation
 from ..core.graph import attempt_name
@@ -19,6 +19,7 @@ PARAMS_SCHEMA = PACKAGE_DIR / "backends" / "coding.params.json"
 class CodingBackend:
     name = "coding"
     kinds = frozenset({"code", "fix", "resolve"})
+    commits = True
 
     def __init__(self) -> None:
         self.params_schema: dict[str, Any] = json.loads(PARAMS_SCHEMA.read_text(encoding="utf-8"))
@@ -26,7 +27,7 @@ class CodingBackend:
     def resources(self, node: dict[str, Any]) -> set[str]:
         return set(node.get("params", {}).get("write_set") or [])
 
-    def plan(self, settings: Settings, node: dict[str, Any], contract: str) -> str:
+    def plan(self, settings: Settings, node: dict[str, Any], contract: str, given: dict[str, Any]) -> str:
         """The execute plan for a node: its task, scope and (for a fix node) the integration failure."""
         spec = node["spec"]
         extra = ""
@@ -37,18 +38,20 @@ class CodingBackend:
         return pipeline.prompt(
             "node_code", settings, contract=contract or "(none)", task=spec.get("task", ""),
             done_when=spec.get("done_when") or "the task is complete and the tests pass",
-            write_set="\n".join(f"- {entry}" for entry in node["params"].get("write_set", [])), extra=extra)
+            write_set="\n".join(f"- {entry}" for entry in node["params"].get("write_set", [])), extra=extra,
+            given=verifiers.given_text(given))
 
     def run(self, settings: Settings, node: dict[str, Any], *, run: pipeline.Run, plan: str, max_rounds: int,
-            base_ref: str, on_child: Callable[[int], None] | None = None, token_cap: int | None = None,
-            baseline_ref: str | None = None, cancel: Cancellation | None = None, resume: bool = False,
-            allow_fallback: bool = True) -> pipeline.ExecOutcome:
+            base_ref: str, given: dict[str, Any], on_child: Callable[[int], None] | None = None,
+            token_cap: int | None = None, baseline_ref: str | None = None, cancel: Cancellation | None = None,
+            resume: bool = False, allow_fallback: bool = True) -> pipeline.ExecOutcome:
         # Called as a module attribute so tests can patch ``pipeline.run_role``.
         return pipeline.execute(
             settings, run=run, task=node["spec"].get("task", ""), plan=plan, executor=node["role"],
             max_rounds=max_rounds, base_ref=base_ref, write_git=False, on_child=on_child, token_cap=token_cap,
             baseline_ref=baseline_ref, stop_on_blocked=True, sandbox_tests=True, cancel=cancel,
-            resume_worktree=self._worktree(settings, run.id) if resume else None, allow_fallback=allow_fallback)
+            resume_worktree=self._worktree(settings, run.id) if resume else None, allow_fallback=allow_fallback,
+            write_set=node["params"]["write_set"])
 
     def checkpoint(self, settings: Settings, node: dict[str, Any], run: pipeline.Run) -> str:
         worktree = self._worktree(settings, run.id)

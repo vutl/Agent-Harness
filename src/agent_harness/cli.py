@@ -673,7 +673,7 @@ def _graph_text(validated: Any) -> str:
     lines += [f"  acceptance: {_text(item)}" for item in graph.get("acceptance") or []]
     for node in validated.nodes:
         lines += [f"  {node['id']} [{node['kind']}, {node['role']}] deps={node['deps']} "
-                  f"write_set={node['params']['write_set']}",
+                  f"write_set={node['params'].get('write_set', [])}",
                   f"    task: {_text(node['task'])}", f"    done_when: {_text(node['done_when'])}"]
     lines += [f"  added overlap edge {src} -> {dst}" for src, dst in validated.overlap_edges]
     if graph.get("shared_files"):
@@ -733,10 +733,17 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
                 print(_goal_state(status))
                 print(f"  branch {status['branch']}, verified head {str(status['verified_head'])[:10]}")
                 for node in status["nodes"]:
-                    print(f"  {node['id']}: {node['status']} (attempt {node['attempt']}, tests {node['tests']})"
+                    state = f"tests {node['tests']}"
+                    if claims := node.get("claims"):
+                        state = (f"{claims['accepted']} claims, {claims['unverified']} unverified, "
+                                 f"{sum(claims['dropped'].values())} dropped")
+                    print(f"  {node['id']}: {node['status']} (attempt {node['attempt']}, {state})"
                           + (f" - {node['reason']}" if node["reason"] else ""))
                 for note in status["notes"]:
                     print(f"  note: {note}")
+            return 0
+        if args.goal_command == "report":
+            print(supervisor.report(args.id))
             return 0
         if args.goal_command == "cancel":
             if not supervisor.cancel(args.id):
@@ -1289,11 +1296,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-id", help="name of the planning run")
     p.set_defaults(func=cmd_orchestrate)
 
-    p = sub.add_parser("goal", help="show, resume or cancel an orchestrated goal")
+    p = sub.add_parser("goal", help="show, read, resume or cancel an orchestrated goal")
     goal_sub = p.add_subparsers(dest="goal_command", required=True)
     q = goal_sub.add_parser("status", help="print a goal's state, or every unfinished goal's")
     q.add_argument("id", nargs="?")
     q.add_argument("--json", action="store_true")
+    q = goal_sub.add_parser("report", help="print what the reading tasks of a goal found")
+    q.add_argument("id")
     q = goal_sub.add_parser("resume", help="start an approved goal, or claim a released or expired lease and continue")
     q.add_argument("id")
     q.add_argument("--wait", action="store_true", help="stay for as long as the quota takes, and notify at the end")

@@ -11,17 +11,21 @@ from typing import Any, Protocol
 from ..core.graph import GraphError
 
 # Named in the design but not built yet: a graph that uses them fails validation.
-UNIMPLEMENTED = {"research": "S3", "browser": "later", "verification": "later", "data": "later",
-                 "scheduled": "later", "human_approval": "later"}
+UNIMPLEMENTED = {"browser": "later", "verification": "later", "data": "later", "scheduled": "later",
+                 "human_approval": "later"}
 
 
 class Backend(Protocol):
     name: str
     kinds: frozenset[str]
+    commits: bool  # an attempt ends in a commit that is merged; else in a report
     params_schema: dict[str, Any]
 
     def resources(self, node: dict[str, Any]) -> set[str]:
         """Write resources of a node, used for overlap edges."""
+
+    def plan(self, settings: Any, node: dict[str, Any], contract: str, given: dict[str, Any]) -> str:
+        """The prompt of an attempt. ``given``: the reports of the nodes it depends on, by node id."""
 
     def run(self, settings: Any, node: dict[str, Any], **kwargs: Any) -> Any:
         """Run one attempt of the node."""
@@ -47,6 +51,10 @@ def get_backend(name: str) -> Backend:
         from .coding import CodingBackend
 
         return CodingBackend()
+    if name == "research":
+        from .research import ResearchBackend
+
+        return ResearchBackend()
     if name in UNIMPLEMENTED:
         raise GraphError(f"backend {name!r} is not implemented yet ({UNIMPLEMENTED[name]})")
     raise GraphError(f"unknown backend {name!r}")

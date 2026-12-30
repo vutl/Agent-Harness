@@ -198,7 +198,7 @@ EXECUTORS = [call("executor", tokens) for tokens in (900, 100, 200)]
 
 
 def estimate(settings, rows, roles=("executor", "executor"), **limits):
-    validated = SimpleNamespace(nodes=[{"role": role} for role in roles],
+    validated = SimpleNamespace(nodes=[{"role": role, "kind": "code"} for role in roles],
                                 limits={**budget.limits(settings), **limits})
     return budget.estimate(settings, validated, rows)
 

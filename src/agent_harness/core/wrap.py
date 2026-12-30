@@ -33,3 +33,9 @@ def wrap_untrusted(text: str, tag: str, cap: int) -> str:
             parts.append(escaped)
             length += len(escaped)
     return f"<{tag}>{''.join(parts)}</{tag}>"
+
+
+def wrap_whole(text: str, tag: str) -> str:
+    """``wrap_untrusted`` that never cuts: for a text of known length, and where a reader must not approve what it was
+    not shown. An escape makes at most 5 characters of one, and a mark adds 19 to a line."""
+    return wrap_untrusted(text, tag, 24 * len(text) + 1)

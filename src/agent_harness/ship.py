@@ -104,7 +104,9 @@ def pr_body(meta: dict[str, Any]) -> str:
              f"- {format_tests(meta.get('tests_status') or 'unknown', meta.get('tests_summary') or '')}"]
     lines += review(meta.get("reviewed"))
     for node in meta.get("nodes") or []:
-        lines += [f"- {node['id']} ({node['kind']}): {node['status']}, {format_tests(node['tests'] or 'unknown')}"]
+        result = (f"{node['claims']['accepted']} facts found" if node.get("claims")
+                  else format_tests(node["tests"] or "unknown"))
+        lines += [f"- {node['id']} ({node['kind']}): {node['status']}, {result}"]
         lines += review(node.get("reviewed"), "  ")
     if changed := meta.get("changed_tests"):
         lines += ["", "Changed tests:", ""] + [

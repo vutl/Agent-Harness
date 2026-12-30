@@ -22,7 +22,7 @@ def reasons(settings: Settings, validated: ValidatedGraph) -> list[str]:
     limit = {**AUTO, **supervisor.get("auto_approve", {})}
     places = [entry.strip("/") for entry in limit["write"]]
     found = [f"{node['id']} writes {entry}, outside [supervisor.auto_approve] write"
-             for node in validated.nodes for entry in node["params"]["write_set"]
+             for node in validated.nodes for entry in node["params"].get("write_set", [])
              if not any(place == "." or entry == place or entry.startswith(f"{place}/") for place in places)]
     if len(validated.nodes) > limit["max_nodes"]:
         found.append(f"{len(validated.nodes)} tasks, more than [supervisor.auto_approve] max_nodes "
