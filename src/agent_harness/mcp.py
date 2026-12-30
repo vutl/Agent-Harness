@@ -73,8 +73,9 @@ TOOLS: list[dict[str, Any]] = [
          "required": ["goal"], "additionalProperties": False}},
     {"name": "harness_goal_status",
      "description": "State of a goal: phase, tasks, budget, and the approval or quota it waits for. Without a goal "
-                    "id, every unfinished goal.",
-     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "goal": {"type": "string"}}}},
+                    "id, every unfinished goal. With report, what its reading tasks found.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "goal": {"type": "string"},
+                                                      "report": {"type": "boolean"}}}},
     {"name": "harness_review", "description": "Start a code review of a PR, or of the branch checked out in repo "
                                               "(also a linked worktree) against its base, in the background. "
                                               "Returns a run id.",
@@ -249,6 +250,8 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
         job = jobs.status(settings, run_id)
         return "cancelling" if job and job["state"] == "cancelling" else "cancelled"
     if name == "harness_goal_status":
+        if arguments.get("report"):
+            return _cli(settings, "goal", "report", str(arguments["goal"]))
         return _cli(settings, "goal", "status", *([str(arguments["goal"])] if arguments.get("goal") else []))
     if name in ("harness_do", "harness_goal"):
         schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)

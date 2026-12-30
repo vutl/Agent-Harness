@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import approval, budget, gitops, integrate, integrity, jobs, pipeline, redact
+from . import approval, budget, gitops, integrate, integrity, jobs, pipeline, redact, verifiers
 from .backends import get_backend
 from .config import Settings
 from .core import graph as g
@@ -276,7 +276,10 @@ class Supervisor:
             raise
 
     def _baseline(self, ctx: integrate.Context, base_sha: str) -> None:
-        baseline = integrate.goal_baseline(self.settings, ctx.worktree, base_sha, ctx.log_dir, ctx=ctx)
+        if any(get_backend(node["backend"]).commits for node in self.store.nodes(ctx.goal)):
+            baseline = integrate.goal_baseline(self.settings, ctx.worktree, base_sha, ctx.log_dir, ctx=ctx)
+        else:  # nothing will be merged, so no test runs
+            baseline = {"base_sha": base_sha, "outcome": "skipped", "failing": []}
         self._alive(ctx.fence)
         with self.store.transaction(ctx.fence) as tx:
             tx.set_goal(baseline=baseline)
@@ -710,7 +713,8 @@ class Supervisor:
     def _tell(self, goal: str) -> None:
         """Put the end of a goal, or a stop that needs a person, where ``ah notifications`` and ``ah serve`` find it."""
         row = self.store.goal(goal)
-        then = {g.READY: "ship", g.PARTIAL: "ship", g.HALTED: "goal resume"}.get(row["phase"], "goal status")
+        done = "ship" if row["verified_head"] != row["base_sha"] else "goal report"
+        then = {g.READY: done, g.PARTIAL: done, g.HALTED: "goal resume"}.get(row["phase"], "goal status")
         self.events.notify("outcome", f"goal {goal}: {row['phase']}",
                            f"{redact.clip(row['spec'], 200).strip()}\n{row['status']}\nNext: ah {then} {goal}",
                            session=f"goal:{goal}", ref=goal)
@@ -847,17 +851,20 @@ class Supervisor:
                 run.reopen()  # with the attempt, and only as the owner: who closes it counts what the run says
                 tx.resume_attempt(node_id, n)
             else:
-                tx.begin_attempt(node_id, n, base_sha=base_sha, branch=f"{prefix}{name}")
+                tx.begin_attempt(node_id, n, base_sha=base_sha, branch=f"{prefix}{name}" if backend.commits else "")
         fallback = settings.section("supervisor").get("fallback") or {}
+        given = self._given(fence.goal, node_id)
         try:
             try:
                 outcome = backend.run(
-                    settings, node, run=run, plan=backend.plan(settings, node, goal["graph"].get("contract", "")),
+                    settings, node, run=run, given=given,
+                    plan=backend.plan(settings, node, goal["graph"].get("contract", ""), given),
                     max_rounds=budget.round_cap(limit, admitted, int(budget.option(settings, "node_rounds"))),
                     base_ref=base_sha, on_child=lambda pid: self._record_pid(fence, node_id, pid),
                     token_cap=budget.token_cap(limit, goal["usage"]),
                     baseline_ref=goal["verified_head"] if node["kind"] == "fix" else None, cancel=ctx.cancel,
-                    resume=parked is not None, allow_fallback=fallback.get("code") != "park")
+                    resume=parked is not None,
+                    allow_fallback=fallback.get("code" if backend.commits else "read") != "park")
             except (QuotaExhausted, BudgetExhausted) as exc:
                 self._alive(fence)
                 self._park(fence, node_id, n, exc, run, backend.checkpoint(settings, node, run))
@@ -883,6 +890,13 @@ class Supervisor:
             raise
         return self._settle(fence, node_id, n, outcome)
 
+    def _given(self, goal: str, node_id: str) -> dict[str, dict[str, Any]]:
+        """The reports of the nodes that ``node_id`` depends on, by node id."""
+        nodes = {node["id"]: node for node in self.store.nodes(goal)}
+        sources = [nodes[edge["src"]] for edge in self.store.edges(goal)
+                   if edge["dst"] == node_id and edge["kind"] == "dep"]
+        return {node["id"]: node["result"] for node in sources if node["result"].get("claims")}
+
     def _settle(self, fence: g.Fence, node_id: str, n: int, outcome: pipeline.ExecOutcome) -> str | None:
         """Record the outcome of an attempt and move its node on, in one step; returns a goal halt status, if any."""
         max_attempts = int(budget.option(self.settings, "max_attempts"))
@@ -895,7 +909,7 @@ class Supervisor:
                 outcome={"status": outcome.status, "tests": outcome.tests_status, "rounds": outcome.rounds,
                          "open_issues": len(outcome.open_issues), "switches": outcome.switches})
             if outcome.status == "ready":
-                tx.set_node(node_id, g.VERIFYING, expect=g.RUNNING)
+                tx.set_node(node_id, g.VERIFYING, expect=g.RUNNING, result=outcome.report or {})
                 tx.set_node(node_id, g.MERGING, expect=g.VERIFYING)
                 tx.set_phase(g.INTEGRATE)
                 return None
@@ -974,26 +988,30 @@ class Supervisor:
         unresolved = [node for node in nodes if node["status"] != g.DONE and node["id"] not in replaced]
         with self.store.transaction(fence) as tx:
             tx.set_phase(g.FINAL_VERIFY)
-        if not any(node["status"] == g.DONE for node in nodes):
+        done = [node for node in nodes if node["status"] == g.DONE]
+        if not done:
             self._end(fence, g.GOAL_FAILED, "no node was merged")
             return
-        outcome, summary = integrate.final_verify(ctx)
-        changed = self._changed_tests(fence.goal, ctx.worktree)
-        self._alive(fence)
-        with self.store.transaction(fence) as tx:
-            tx.set_goal(delivery={**tx.goal()["delivery"], "tests_status": outcome.replace("_", " "),
-                                  "tests_summary": summary, "changed_tests": changed})
         reasons = [f"{node['id']}:{node['status']}" for node in unresolved]
-        if outcome != "passed":
-            reasons.append(f"final_tests:{outcome}")
-        if unaccepted := sum(not item["accepted"] for item in changed):
-            reasons.append(f"tests_changed:{unaccepted}")
+        good = "reports only, nothing was changed"
+        if any(get_backend(node["backend"]).commits for node in done):
+            good = "final tests passed"
+            outcome, summary = integrate.final_verify(ctx)
+            changed = self._changed_tests(fence.goal, ctx.worktree)
+            self._alive(fence)
+            with self.store.transaction(fence) as tx:
+                tx.set_goal(delivery={**tx.goal()["delivery"], "tests_status": outcome.replace("_", " "),
+                                      "tests_summary": summary, "changed_tests": changed})
+            if outcome != "passed":
+                reasons.append(f"final_tests:{outcome}")
+            if unaccepted := sum(not item["accepted"] for item in changed):
+                reasons.append(f"tests_changed:{unaccepted}")
         if any(node["status"] == g.NEEDS_HUMAN for node in unresolved):
             self._end(fence, g.GOAL_NEEDS_HUMAN, "; ".join(reasons))
         elif reasons:
             self._end(fence, g.PARTIAL, "; ".join(reasons))
         else:
-            self._end(fence, g.READY, "final tests passed")
+            self._end(fence, g.READY, good)
 
     def _end(self, fence: g.Fence, phase: str, status: str) -> None:
         with self.store.transaction(fence) as tx:
@@ -1036,7 +1054,7 @@ class Supervisor:
         if row["phase"] not in g.GOAL_TERMINAL:
             raise StartRefused(f"goal {goal} is {row['phase']}: go on with `ah goal resume {goal}` or end it with "
                                f"`ah goal cancel {goal}`")
-        nodes = [{**{key: node[key] for key in ("id", "kind", "status", "tests")},
+        nodes = [{**{key: node.get(key) for key in ("id", "kind", "status", "tests", "claims")},
                   "reviewed": self._attempt_meta(goal, node).get("reviewed")} for node in self.status(goal)["nodes"]]
         worktree, branch = integrate.integration_names(self.settings, goal)
         pipeline.Run.new(self.settings, goal).meta(
@@ -1052,6 +1070,8 @@ class Supervisor:
         if meta["status"] != g.READY and (merging or meta["status"] != g.PARTIAL):
             way = f"; `ah ship {goal}` opens a pull request for a person" if meta["status"] == g.PARTIAL else ""
             raise StartRefused(f"goal {goal} is {meta['status']} ({meta['reason']}), not ready{way}")
+        if meta["verified_head"] == meta["base"]:
+            raise StartRefused(f"goal {goal} changed nothing, so there is nothing to ship: ah goal report {goal}")
         worktree = gitops.validate_resume_worktree(self.settings, Path(meta["worktree"]), meta["branch"])
         head = gitops.git("rev-parse", "HEAD", cwd=worktree)
         verified = self.store.goal(goal)["verified_head"]
@@ -1064,6 +1084,16 @@ class Supervisor:
         return meta
 
     # --- status ----------------------------------------------------------------------------------
+
+    def report(self, goal: str) -> str:
+        """What the reading nodes found, as Markdown: agents' words, with what the harness could check marked."""
+        row = self.store.goal(goal)
+        if row is None:
+            raise StartRefused(f"no goal {goal!r}")
+        nodes = [node for node in self.store.nodes(goal) if "claims" in node["result"]]
+        if not nodes:
+            raise StartRefused(f"goal {goal} has no report: no reading task has finished")
+        return "\n".join(verifiers.markdown(node["id"], node["spec"]["task"], node["result"]) for node in nodes)
 
     def status(self, goal: str) -> dict[str, Any]:
         """Names, states and counts only: no absolute paths, accounts or costs."""
@@ -1084,10 +1114,11 @@ class Supervisor:
                 "id": node["id"], "kind": node["kind"], "status": node["status"], "attempt": node["attempt"],
                 "deps": sorted(edge["src"] for edge in edges if edge["dst"] == node["id"] and edge["kind"] == "dep"),
                 "replaces": node["replaces"],
-                "branch": attempt["branch"] if attempt else None,
+                "branch": (attempt["branch"] or None) if attempt else None,
                 "head": attempt["head_sha"] if attempt else None,
                 "tests": (attempt["outcome"].get("tests") if attempt else None),
                 "reason": node["result"].get("reason", ""),
+                **({"claims": verifiers.counts(node["result"])} if "claims" in node["result"] else {}),
             })
         limit = budget.goal_limits(self.settings, row)
         usage = {**budget.empty_usage(), **row["usage"]}

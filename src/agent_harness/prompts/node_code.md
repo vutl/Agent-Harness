@@ -9,9 +9,10 @@ Your task:
 Done when:
 {done_when}
 
-Write set: change only files inside these paths. Another task may be editing the rest in parallel.
+Write set: change only files inside these paths. The harness refuses a change anywhere else.
 {write_set}
 
+{given}
 {extra}
 Rules:
 - Stay inside the write set; do not edit tests only to make them pass.

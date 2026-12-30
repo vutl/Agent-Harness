@@ -13,7 +13,7 @@ from typing import Any
 from . import budget, pipeline
 from .config import PACKAGE_DIR, Settings
 from .core.hostexec import reason_text
-from .core.wrap import wrap_untrusted
+from .core.wrap import wrap_whole
 from .decompose import ValidatedGraph, parse_graph, validate_graph
 from .engines import QuotaExhausted
 
@@ -30,32 +30,26 @@ class Proposal:
     reason: str = ""
 
 
-def _data(text: str, tag: str) -> str:
-    """``text`` as data for another agent, never cut: a reviewer would approve what it was not shown.
-
-    An escape makes at most 5 characters of one, and a mark adds 19 to a line."""
-    return wrap_untrusted(text, tag, 24 * len(text) + 1)
-
-
 def _parse(answer: str, settings: Settings) -> ValidatedGraph:
-    """The planner's flat answer as a validated graph: every task is a ``code`` node with the default role."""
+    """The planner's flat answer as a validated graph. Every task runs in the default role of its kind."""
     plan = parse_graph(answer)
     pipeline._validate(plan, json.loads(ANSWER_SCHEMA.read_text(encoding="utf-8")), "answer")
     for node in plan["nodes"]:
-        node.update(kind="code", params={"write_set": node.pop("write_set")})
+        write_set = node.pop("write_set")
+        node["params"] = {"write_set": write_set} if write_set or node["kind"] == "code" else {}
     return validate_graph(plan, settings)
 
 
 def _feedback(answer: str, problems: str) -> str:
     return ("Your previous answer was not accepted. Answer again with the whole graph.\n"
-            + _data(answer, "previous_answer") + "\n\n" + problems)
+            + wrap_whole(answer, "previous_answer") + "\n\n" + problems)
 
 
 def review(settings: Settings, goal: str, validated: ValidatedGraph, *, run: pipeline.Run, round_number: int
            ) -> dict[str, Any] | None:
     """The reviewer's verdict on a graph, whoever wrote it; ``None`` when no reviewer is available."""
-    text = pipeline.prompt("graph_review", settings, goal=_data(goal, "goal"),
-                           graph=_data(json.dumps(validated.graph, indent=1), "graph"))
+    text = pipeline.prompt("graph_review", settings, goal=wrap_whole(goal, "goal"),
+                           graph=wrap_whole(json.dumps(validated.graph, indent=1), "graph"))
     try:
         verdict = pipeline.review_draft(settings, "graph_review", text, run=run, round_number=round_number)
     except QuotaExhausted as exc:
@@ -76,8 +70,8 @@ def propose(settings: Settings, goal: str, *, run: pipeline.Run) -> Proposal:
     rounds = int(settings.section("pipeline").get("plan_rounds", 2))
     feedback, repaired, round_number = "", False, 1
     while round_number <= rounds:
-        text = pipeline.prompt("decompose", settings, goal=_data(goal, "goal"), feedback=feedback, protect=protect,
-                               **budget.limits(settings))
+        text = pipeline.prompt("decompose", settings, goal=wrap_whole(goal, "goal"), feedback=feedback,
+                               protect=protect, **budget.limits(settings))
         answer = pipeline.ask_planner(settings, "planner", text, run=run, schema=ANSWER_SCHEMA)
         if answer is None:
             return Proposal("no_plan", reason="no answer from the planner")

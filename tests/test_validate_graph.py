@@ -54,7 +54,7 @@ def test_cycle_rejected(vsettings):
     assert "dependency cycle" in found
 
 
-@pytest.mark.parametrize("backend,text", [("nope", "unknown backend"), ("research", "not implemented")])
+@pytest.mark.parametrize("backend,text", [("nope", "unknown backend"), ("browser", "not implemented")])
 def test_unknown_and_unimplemented_backend(vsettings, backend, text):
     found = errors(vsettings, graph({**node("a", ["src/a"]), "backend": backend}))
     assert any(text in error for error in found)
@@ -243,8 +243,9 @@ def test_task_graph_schema_accepts_shared_files_only_as_list_of_strings(vsetting
 
 
 def test_read_kind_needs_the_research_backend(vsettings):
-    found = errors(vsettings, graph({"id": "r", "kind": "read", "task": "look"}))
-    assert any("not implemented" in e for e in found)
+    read = {"id": "r", "kind": "read", "task": "look"}
+    assert validate_graph(graph(read), vsettings).nodes[0]["backend"] == "research"
+    assert any("does not accept kind 'read'" in e for e in errors(vsettings, graph({**read, "backend": "coding"})))
 
 
 # --- review fixes: globs through symlinks, brackets, covering entries, roles, inputs, duplicates ---------------
@@ -333,7 +334,8 @@ def test_allowed_roles_default_and_user_override(vsettings):
         assert validate_graph(graph({**node("a", ["src/a"]), "role": role}), vsettings).nodes[0]["role"] == role
     vsettings.data["supervisor"]["allowed_roles"] = {"code": ["coder_claude"]}
     assert validate_graph(graph({**node("a", ["src/a"]), "role": "coder_claude"}), vsettings)
-    assert errors(vsettings, graph(node("a", ["src/a"])))  # the default executor is no longer listed
+    assert validate_graph(graph(node("a", ["src/a"])), vsettings).nodes[0]["role"] == "coder_claude"
+    assert errors(vsettings, graph({**node("a", ["src/a"]), "role": "executor"}))  # it is no longer listed
     vsettings.data["supervisor"]["allowed_roles"] = {"read": ["researcher"]}  # other kinds keep the code default
     assert validate_graph(graph(node("a", ["src/a"])), vsettings)
     vsettings.data["supervisor"]["allowed_roles"] = "executor"  # not a table: nothing is allowed

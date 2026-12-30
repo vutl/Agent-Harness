@@ -705,6 +705,11 @@ def test_clean_untracked_keeps_ignored_and_links(repo, settings, tmp_path):
     (repo / "loose.txt").write_text("x")
     (repo / "to_target").symlink_to(target)  # untracked symlink, not a link entry: removed, never followed
     (repo / "ignored.log").write_text("keep me")
+    before = gitops.untracked(repo)
+    assert before == ["extra_link", "junk/a.txt", "loose.txt", "to_target"]
+    (repo / "junk" / "[new].txt").write_text("x")
+    gitops.clean_untracked(settings, repo, spare=before)
+    assert gitops.untracked(repo) == before
     gitops.clean_untracked(settings, repo)
     assert not (repo / "junk").exists() and not (repo / "loose.txt").exists() and not (repo / "to_target").is_symlink()
     assert (repo / "ignored.log").exists()

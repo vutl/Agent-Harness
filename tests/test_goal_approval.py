@@ -15,10 +15,10 @@ from test_supervisor import (  # noqa: F401
     make_goal,
     no_waiting,
     node,
+    node_of,
     quota,
     reload,
     sup_settings,
-    write_node_file,
 )
 
 from agent_harness import (
@@ -42,9 +42,14 @@ from conftest import commit, git
 
 pytestmark = pytest.mark.usefixtures("stand_in_sandbox")
 
-ONE = graph_of(node("a", ["src/a"]))
+ONE = graph_of(node("a", ["src/a.py"]))
 NOTIFY = serve.notify_desktop  # the ``desktop`` fixture replaces it
 AUTO = '[supervisor]\napprove_plan = "risk_based"\nauto_approve = {{ write = {write}, max_nodes = 2 }}\n'
+
+
+def write_node_file(cwd):
+    (cwd / "src").mkdir(exist_ok=True)
+    (cwd / "src" / f"{node_of(cwd)}.py").write_text("VALUE = 1\n")
 
 
 @pytest.fixture
@@ -333,10 +338,10 @@ def test_a_cancel_that_a_dead_process_did_not_apply_is_applied(sup_settings, mon
 
 
 def test_what_counts_as_progress(repo, isolated_home, monkeypatch):
-    settings, now = no_waiting(repo), [1000.0]
+    settings, now, graph = no_waiting(repo), [1000.0], graph_of(node("a", ["a"]))
     boss = Supervisor(settings, clock=lambda: now[0])
     Stops(monkeypatch, {0: quota(1500.0)})
-    goal = boss.submit(ONE, approve=validate_graph(ONE, settings).graph_hash)
+    goal = boss.submit(graph, approve=validate_graph(graph, settings).graph_hash)
     assert boss.store.progressed(goal) == 0
     boss.resume(goal)
     assert boss.store.goal(goal)["phase"] == "parked" and boss.store.progressed(goal) == 1000

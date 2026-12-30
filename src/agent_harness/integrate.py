@@ -218,7 +218,9 @@ def _create_fix(ctx: Context, node: dict[str, Any], attempt: dict[str, Any], rea
     except gitops.GitError as exc:
         return _halt_node(ctx, node, g.NEEDS_HUMAN, f"fix_base_failed:{node['id']}", f"cannot build a fix base: {exc}")
     spec = {**node["spec"], "integration_failure": reason[:2000]}
-    params = {"write_set": node["params"].get("write_set", []), "child_head_sha": attempt["head_sha"],
+    # The failure can be in a file of another node, so a fix may change what any node of the goal may change.
+    scope = dict.fromkeys(entry for each in ctx.store.nodes(ctx.goal) for entry in each["params"].get("write_set", []))
+    params = {"write_set": list(scope), "child_head_sha": attempt["head_sha"],
               "fix_base_sha": base}
     with ctx.store.transaction(ctx.fence) as tx:
         tx.set_node(node["id"], g.FAILED, expect=g.MERGING, result={"reason": reason[:500]}, ended=tx.now)

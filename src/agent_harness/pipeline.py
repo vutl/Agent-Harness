@@ -18,13 +18,13 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import failed_tests, gitops, integrity, redact, testbox
+from . import failed_tests, gitops, integrity, redact, testbox, verifiers
 from .config import PACKAGE_DIR, Settings
 from .config import tests_timeout as tests_timeout
 from .core import hostexec, sandbox
@@ -750,6 +750,7 @@ class ExecOutcome:
     tokens_used: int = 0  # sum of the known quota tokens of all calls
     unmeasured_calls: int = 0  # calls whose usage carries no token count
     switches: list[str] = field(default_factory=list)  # calls that another role answered (its ``fallback``)
+    report: dict[str, Any] | None = None  # what a reading node found
 
     @classmethod
     def stored(cls, meta: dict[str, Any]) -> ExecOutcome | None:
@@ -758,6 +759,51 @@ class ExecOutcome:
             return cls(**{**meta["outcome"], "worktree": Path(meta["outcome"]["worktree"])})
         except (KeyError, TypeError):
             return None
+
+
+class Calls:
+    """The model calls of one run. After each one the run metadata says what all of them spent, so a caller that only
+    sees an exception can count it."""
+
+    def __init__(self, settings: Settings, run: Run, cwd: Path, cap: int | None, switches: Iterable[str] = ()) -> None:
+        self.settings, self.run, self.cwd, self.cap = settings, run, cwd, cap
+        self.usages: list[dict[str, int | None]] = []
+        self.counted = {"executor": 0, "reviewer": 0}
+        self.switches = list(switches)
+
+    def ask(self, role: str, text: str, **options: Any) -> Any:
+        try:
+            return run_role(self.settings, role, text, cwd=self.cwd, log_dir=self.run.dir, wait_for_quota=False,
+                            **options)
+        except BaseException as exc:
+            if spent := getattr(exc, "usage", None):  # an account ran out during the call
+                self._spent(spent)
+            raise
+
+    def count(self, kind: str, role: str, call: Any, round_number: int) -> None:
+        """Count an answered call as one of ``kind`` ("executor" or "reviewer")."""
+        self.counted[kind] += 1
+        answered = getattr(call, "role", None) or role
+        if answered != role:
+            self.switches.append(f"round {round_number}: {answered} ({call.model}) instead of {role}")
+        self._spent(call.usage)
+
+    def _spent(self, usage: dict[str, int | None]) -> None:
+        self.usages.append(usage)
+        self.run.meta(**self.totals())
+
+    def totals(self) -> dict[str, Any]:
+        measured = [quota_tokens(usage) for usage in self.usages]
+        return {**{f"{kind}_calls": number for kind, number in self.counted.items()},
+                "tokens_used": sum(tokens for tokens in measured if tokens is not None),
+                "unmeasured_calls": sum(1 for tokens in measured if tokens is None), "switches": self.switches}
+
+    def usage(self) -> dict[str, int | None]:
+        return combine_usage(self.usages, ignore_empty=False) if self.usages else empty_usage()
+
+    def left(self) -> int | None:
+        """The quota tokens that the cap leaves, ``None`` without a cap."""
+        return None if self.cap is None else self.cap - sum(quota_tokens(usage) or 0 for usage in self.usages)
 
 
 def _next_round(run_dir: Path) -> int:
@@ -888,7 +934,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             on_child: Callable[[int], None] | None = None, write_git: bool = True,
             token_cap: int | None = None, baseline_ref: str | None = None,
             stop_on_blocked: bool = False, sandbox_tests: bool = False,
-            cancel: sandbox.Cancellation | None = None, allow_fallback: bool = True) -> ExecOutcome:
+            cancel: sandbox.Cancellation | None = None, allow_fallback: bool = True,
+            write_set: list[str] | None = None) -> ExecOutcome:
     """Executor → tests → review rounds in a worktree.
 
     The executor never gets write access to the repository's common ``.git`` (``write_git`` is kept for the
@@ -898,7 +945,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     failing-test baseline on that ref instead of on the worktree's base. ``stop_on_blocked`` ends the
     run with status ``blocked`` when the test command cannot be run at all (exit 126/127); without it
     such a result is an ordinary failed test run, as it always was (``ah do``: a task may create the
-    very script the test command runs).
+    very script the test command runs). ``write_set`` limits the files that the branch may change.
 
     Before every model call the run metadata says what comes next (``resume``). A run that an exception ended
     there goes on with ``resume_worktree``: an executor call is made again with the same feedback, a reviewer
@@ -952,11 +999,9 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     # Changes to existing tests that the reviewer accepted: id → reason.
     accepted: dict[str, str] = {item["id"]: item["reason"] for item in existing_meta.get("changed_tests") or []
                                 if item["accepted"]} if point else {}
-    call_usages: list[dict[str, int | None]] = []
-    switches: list[str] = list(existing_meta.get("switches") or []) if point else []
+    calls = Calls(settings, run, worktree, token_cap, (existing_meta.get("switches") or []) if point else [])
     last_round = start_round + min(max_rounds + 1, point.get("rounds_left", max_rounds + 1)) - 1
     rounds_run = start_round - 1 if point else 0
-    executor_calls = reviewer_calls = 0
     tests_status = "not configured" if not command else "unknown"
     tests_summary = "no test command configured ([tests] command)" if not command else ""
 
@@ -969,7 +1014,6 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         if host_lines and (grant := hostexec.current_grant()) is not None:
             run.meta(host_tests="approved_ran", host_tests_approval=grant.approval)
         run.finish(["", "## Commits", "", commits or "(none)"] + (["", *host_lines] if host_lines else []))
-        measured = [quota_tokens(usage) for usage in call_usages]
         outcome = ExecOutcome(
             status=final,
             branch=resolved_branch,
@@ -980,12 +1024,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             tests_status=tests_status,
             tests_summary=tests_summary,
             open_issues=open_issues,
-            usage=combine_usage(call_usages, ignore_empty=False) if call_usages else empty_usage(),
-            executor_calls=executor_calls,
-            reviewer_calls=reviewer_calls,
-            tokens_used=sum(tokens for tokens in measured if tokens is not None),
-            unmeasured_calls=sum(1 for tokens in measured if tokens is None),
-            switches=switches,
+            usage=calls.usage(),
+            **calls.totals(),
         )
         # Last, and in one write: a caller that died before it could act on this outcome finds it here.
         run.meta(outcome={**asdict(outcome), "worktree": str(worktree)}, resume=None)
@@ -995,33 +1035,6 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         """Record what comes next, so that a run which an exception ends there can go on."""
         run.meta(resume={"round": round_number, "next": kind, "rounds_left": last_round - round_number + 1,
                          "round_start": round_start, "issues": open_issues, **state})
-
-    def record_call(role: str, call: Any) -> None:
-        """Persist the counts after every model call, so a caller that only sees an exception can add them."""
-        answered = getattr(call, "role", None) or role
-        if answered != role:
-            switches.append(f"round {round_number}: {answered} ({call.model}) instead of {role}")
-        record_usage(call.usage)
-
-    def ask(role: str, text: str, **options: Any) -> Any:
-        try:
-            return run_role(settings, role, text, cwd=worktree, log_dir=run.dir, wait_for_quota=False, **options)
-        except BaseException as exc:
-            if spent := getattr(exc, "usage", None):  # an account ran out during the call
-                record_usage(spent)
-            raise
-
-    def record_usage(usage: dict[str, int | None]) -> None:
-        call_usages.append(usage)
-        measured_now = [quota_tokens(usage) for usage in call_usages]
-        run.meta(executor_calls=executor_calls, reviewer_calls=reviewer_calls,
-                 tokens_used=sum(tokens for tokens in measured_now if tokens is not None),
-                 unmeasured_calls=sum(1 for tokens in measured_now if tokens is None), switches=switches)
-
-    def tokens_left() -> int | None:
-        if token_cap is None:
-            return None
-        return token_cap - sum(quota_tokens(usage) or 0 for usage in call_usages)
 
     def config_blocked(reason: str) -> ExecOutcome:
         reason = hostexec.reason_text(reason)
@@ -1052,6 +1065,15 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             run.log(f"tests BLOCKED — {reason}; not running the executor")
             return conclude("blocked")
 
+    def run_tests_here(log: Path, **extra: Any) -> Any:
+        """Run the tests in the worktree. Under a write set the new files they leave are removed: the next commit
+        would count them as the worker's."""
+        before = gitops.untracked(worktree) if write_set is not None else []
+        result = run_tests(settings, worktree, log, tests_override, **extra, **test_kwargs)
+        if write_set is not None and outcome_of(result) in ("passed", "failed"):
+            gitops.clean_untracked(settings, worktree, spare=before)
+        return result
+
     # Failures already on the base are not this change's to fix; agents told to
     # "make the suite pass" otherwise rewrite unrelated tests or fixtures.
     baseline: set[str] = set()
@@ -1077,7 +1099,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                 base_result = _sample_baseline_on_base(settings, baseline_base, base_log, tests_override, **test_kwargs)
             else:
                 phase = {"phase": "baseline"} if sandbox_tests else {}
-                base_result = run_tests(settings, worktree, base_log, tests_override, **phase, **test_kwargs)
+                base_result = run_tests_here(base_log, **phase)
                 checked_tree = True
             _check_test_cancel(cancel)
             base_passed, base_summary = base_result
@@ -1134,12 +1156,12 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         role_kwargs["allow_fallback"] = False
 
     def call_kwargs() -> dict[str, Any]:
-        left = tokens_left()
+        left = calls.left()
         return {**role_kwargs, **({"max_tokens": left} if left is not None else {})}
 
     for round_number in range(start_round, last_round + 1):
         _check_test_cancel(cancel)
-        left = tokens_left()
+        left = calls.left()
         if left is not None and left <= 0:
             run.log("token budget spent; not starting another call")
             return conclude("budget_stopped")
@@ -1152,13 +1174,12 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         else:
             next_call("executor")
             run.meta(reviewed=None)  # the last verdict was about other code
-            result = ask(executor,
-                         prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
-                         add_dirs=[],  # never the common .git (engines)
-                         timeout=5400, **call_kwargs(), **executor_kwargs)
+            result = calls.ask(
+                executor, prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
+                add_dirs=[],  # never the common .git (engines)
+                timeout=5400, **call_kwargs(), **executor_kwargs)
             executor_ok, worker = result.ok, f"{result.model} via {result.account}"
-            executor_calls += 1
-            record_call(executor, result)
+            calls.count("executor", executor, result, round_number)
             _check_test_cancel(cancel)  # a lease lost during the call: commit nothing
             run.save(f"execute.r{round_number}.md", result.text)
             if result.capped:
@@ -1172,7 +1193,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             stage_and_commit(settings, worktree, f"harness {run.id}: round {round_number}", run)
         point = {}
         test_log = run.dir / f"tests.r{round_number}.log"
-        test_result = run_tests(settings, worktree, test_log, tests_override, **test_kwargs)
+        test_result = run_tests_here(test_log)
         _check_test_cancel(cancel)
         passed, summary = test_result
         outcome = outcome_of(test_result)
@@ -1192,7 +1213,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         test_report = format_tests(tests_status, summary)
         unsafe = gitops.unsafe_changes(settings, worktree, base)
         run.log(f"execute round {round_number} ({worker}): {test_report}")
-        left = tokens_left()
+        left = calls.left()
         if left is not None and left <= 0:
             run.log("token budget spent; not starting the reviewer")
             return conclude("budget_stopped")
@@ -1218,19 +1239,17 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         def call_reviewer(text: str, extra: dict[str, Any] = review_kwargs, schema: Path = schema) -> Any:  # B023
             if reason := config_changed():
                 raise AgentConfigChanged(reason)
-            return ask("reviewer", text, schema=schema, **extra, **call_kwargs())
+            return calls.ask("reviewer", text, schema=schema, **extra, **call_kwargs())
 
-        def count_review(call: Any) -> None:
-            nonlocal reviewer_calls
-            reviewer_calls += 1
-            record_call("reviewer", call)
+        def count_review(call: Any, round_number: int = round_number) -> None:
+            calls.count("reviewer", "reviewer", call, round_number)
             _check_test_cancel(cancel)  # no second call after an invalid answer either
 
         next_call("reviewer", executor_ok=executor_ok, worker=worker)
         try:
             review_call, review = review_with_retry(
                 call_reviewer, review_prompt, on_call=count_review,
-                can_retry=lambda: (left := tokens_left()) is None or left > 0,
+                can_retry=lambda: (left := calls.left()) is None or left > 0,
                 on_invalid=lambda text, n=round_number: run.save(f"review.r{n}.invalid.txt", text),
                 schema_file=schema)
         except AgentConfigChanged as changed:
@@ -1267,6 +1286,11 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             failures.append(finding("round has no committed changes", "implement a real change in allowed files"))
         if not gitops.branch_diff(worktree, base):
             failures.append(finding("branch has no changes against the base", "implement the requested change"))
+        if write_set is not None and (extra := verifiers.outside(
+                write_set, [entry.path for entry in gitops.branch_diff(worktree, base)])):
+            failures.append(finding(f"changes files outside the task's write set: {', '.join(extra[:20])}",
+                                    "undo these changes; do what the task needs inside the write set, or say in the "
+                                    "code why it cannot be done there"))
         for failure in failures:
             run.log(f"{failure['problem']}: {failure['fix']}")
         issues += failures

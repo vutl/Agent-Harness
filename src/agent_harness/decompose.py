@@ -15,6 +15,7 @@ credential store or a secret-shaped file name are rejected.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import heapq
@@ -38,7 +39,6 @@ ID_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
 GLOB_CHARS = "*?["
 STRIPPED = ("status", "attempt", "budget", "result", "replaces")  # set by the supervisor, never by a model
 DEFAULT_BACKEND = {"code": "coding", "read": "research", "synthesize": "research"}
-DEFAULT_ROLE = "executor"
 MAX_GLOB_MATCHES = 2000
 FIXED_SECRET_PROBES = (".env", ".env.local", "x.env", "x.pem", "x.key", "x.p12", "id_rsa", "id_rsa.pub",
                        "credentials.json")
@@ -366,7 +366,9 @@ def graph_hash(graph: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(graph, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-DEFAULT_ALLOWED_ROLES = {"code": ["executor", "coder"]}
+# The first one that ``[models] allowed`` permits is the default.
+DEFAULT_ALLOWED_ROLES = {"code": ["executor", "coder"], "read": ["scout", "researcher"],
+                         "synthesize": ["researcher", "scout"]}
 
 
 def allowed_roles(settings: Settings, kind: str) -> list[str]:
@@ -386,6 +388,12 @@ def allowed_roles(settings: Settings, kind: str) -> list[str]:
         table = {}  # not a table: nothing is allowed
     entry = table.get(kind) or []
     return [str(role) for role in entry] if isinstance(entry, list) else []
+
+
+def _model(settings: Settings, role: str) -> Any:
+    with contextlib.suppress(ConfigError):
+        return settings.role(role).get("model")
+    return None
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -453,11 +461,12 @@ def validate_graph(graph: Any, settings: Settings) -> ValidatedGraph:
             else:
                 dep_edges.append((dep, node_id))
         backend_name = raw.get("backend") or DEFAULT_BACKEND[raw["kind"]]
-        role = raw.get("role") or DEFAULT_ROLE
+        permitted = allowed_roles(settings, raw["kind"])
+        role = raw.get("role") or next((each for each in permitted if _model(settings, each) in (allowed or [])),
+                                       permitted[0] if permitted else "")
         for unused in ("inputs", "verify"):  # S1a does not read them; they are validated when a slice uses them
             if raw.get(unused):
                 errors.append(f"{node_id}: {unused} is not supported yet: leave it empty")
-        permitted = allowed_roles(settings, raw["kind"])
         if role not in permitted:
             errors.append(f"{node_id}: role {role!r} is not allowed for kind {raw['kind']!r} "
                           f"([supervisor] allowed_roles; allowed: {', '.join(permitted) or 'none'})")
@@ -477,7 +486,9 @@ def validate_graph(graph: Any, settings: Settings) -> ValidatedGraph:
                 errors.append(str(exc))
             else:
                 entries = params.get("write_set") or []
-                if not entries:
+                if raw["kind"] == "synthesize" and not deps:
+                    errors.append(f"{node_id}: synthesize needs the reports of the nodes in deps")
+                if not entries and backend.commits:
                     errors.append(f"{node_id}: write_set must not be empty")
                 for entry in entries:
                     normalized, problems = check_write_entry(settings, entry)
@@ -494,8 +505,8 @@ def validate_graph(graph: Any, settings: Settings) -> ValidatedGraph:
         nodes.append({
             "id": node_id, "kind": raw["kind"], "backend": backend_name, "role": role, "task": raw["task"],
             "done_when": raw.get("done_when", ""), "deps": deps, "inputs": list(raw.get("inputs") or []),
-            "params": {"write_set": write_set}, "verify": list(raw.get("verify") or []),
-            "size": raw.get("size", "m"),
+            "params": {"write_set": write_set} if "write_set" in params else {},
+            "verify": list(raw.get("verify") or []), "size": raw.get("size", "m"),
         })
 
     shared: list[str] = []

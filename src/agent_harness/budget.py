@@ -87,6 +87,7 @@ def estimate(settings: Settings, validated: Any, rows: Iterable[dict[str, Any]])
     measured calls, ``None`` when a role has fewer than ``MIN_MEASURED``; ``basis`` says how many calls each has.
     """
     limit, roles = validated.limits, [node["role"] for node in validated.nodes]
+    reviewed = sum(node["kind"] == "code" for node in validated.nodes)
     measured: dict[str, list[int]] = {role: [] for role in [*roles, "reviewer"]}
     for row in rows:
         tokens = quota_tokens({"input": row["input_tokens"], "output": row["output_tokens"],
@@ -98,7 +99,7 @@ def estimate(settings: Settings, validated: Any, rows: Iterable[dict[str, Any]])
 
     def need(rounds: int) -> dict[str, int | None]:
         executor = min(len(roles) * rounds, limit["max_executor_rounds"], limit["max_model_calls"]["executor"])
-        reviewer = min(len(roles) * rounds, limit["max_review_rounds"], limit["max_model_calls"]["reviewer"])
+        reviewer = min(reviewed * rounds, limit["max_review_rounds"], limit["max_model_calls"]["reviewer"])
         # Each node runs in its own role, so an executor call costs what the nodes' roles cost on average.
         tokens = (round(executor * sum(median[role] for role in roles) / len(roles) + reviewer * median["reviewer"])
                   if known else None)

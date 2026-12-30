@@ -11,9 +11,10 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "task", "done_when", "deps", "write_set", "size"],
+        "required": ["id", "kind", "task", "done_when", "deps", "write_set", "size"],
         "properties": {
           "id": {"type": "string"},
+          "kind": {"type": "string", "enum": ["code", "read"]},
           "task": {"type": "string"},
           "done_when": {"type": "string"},
           "deps": {"type": "array", "items": {"type": "string"}},

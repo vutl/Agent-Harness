@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "claims", "open"],
+  "properties": {
+    "summary": {"type": "string"},
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "text", "quote", "ref"],
+        "properties": {
+          "id": {"type": "string"},
+          "text": {"type": "string"},
+          "quote": {"type": "string"},
+          "ref": {"type": "string"}
+        }
+      }
+    },
+    "open": {"type": "array", "items": {"type": "string"}}
+  }
+}

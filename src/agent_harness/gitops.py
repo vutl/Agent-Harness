@@ -1390,16 +1390,22 @@ def _exclude_pattern(entry: str) -> str:
     return "/" + "".join("\\" + char if char in "\\*?[" else char for char in entry)
 
 
-def clean_untracked(settings: Settings, cwd: Path, *, keep: list[str] | None = None) -> None:
+def untracked(cwd: Path) -> list[str]:
+    """The untracked files that are not ignored, one by one."""
+    return [path for status, path in changed_paths(cwd) if status == "??"]
+
+
+def clean_untracked(settings: Settings, cwd: Path, *, keep: list[str] | None = None,
+                    spare: list[str] | None = None) -> None:
     """Remove untracked files and directories: ``git clean -fd``, or ``-fdx`` when ``keep`` is given.
 
     Without ``keep`` ignored files stay. With ``keep`` (a list, possibly empty) ignored files go too, except
     the ``keep`` entries. Either way every ``[worktree] link`` entry is excluded so the runtime links are
     kept, and ``clean`` does not follow symlinks, so a link target is never touched. Entries are normalised
-    first (``./data`` and ``data/`` are ``data``).
+    first (``./data`` and ``data/`` are ``data``). ``spare`` names more files that stay, in either case.
     """
     args = ["clean", "-ffdxq" if keep is not None else "-fdq"]
-    for entry in normalise_entries([*link_entries(settings), *(keep or [])]):
+    for entry in normalise_entries([*link_entries(settings), *(keep or []), *(spare or [])]):
         args += ["-e", _exclude_pattern(entry)]
     git(*args, cwd=cwd)
 

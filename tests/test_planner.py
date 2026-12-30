@@ -29,7 +29,7 @@ def run(settings):
 
 
 def item(node_id="one", **extra):
-    return {"id": node_id, "task": f"do {node_id}", "done_when": "its tests pass", "deps": [],
+    return {"id": node_id, "kind": "code", "task": f"do {node_id}", "done_when": "its tests pass", "deps": [],
             "write_set": [f"src/{node_id}.py"], "size": "s", **extra}
 
 
@@ -198,7 +198,7 @@ EXECUTORS = [call("executor", tokens) for tokens in (900, 100, 200)]
 
 
 def estimate(settings, rows, roles=("executor", "executor"), **limits):
-    validated = SimpleNamespace(nodes=[{"role": role} for role in roles],
+    validated = SimpleNamespace(nodes=[{"role": role, "kind": "code"} for role in roles],
                                 limits={**budget.limits(settings), **limits})
     return budget.estimate(settings, validated, rows)
 

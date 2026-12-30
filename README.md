@@ -105,6 +105,7 @@ ah approve <id>                                  # read the plan, then start it 
 ah orchestrate --graph g.json --dry-run          # your own graph: print nodes, added edges, budget and graph_hash
 ah orchestrate --graph g.json --approve <hash>   # run it (without the right hash: exit 2, nothing runs)
 ah goal status [<goal>] [--json]                 # one goal, or every unfinished one
+ah goal report <goal>                            # what its reading tasks found, each fact with its quote
 ah goal resume <goal>                            # continue after a halt, a crash or an empty quota
 ah goal cancel <goal>                            # record a request and wait up to 30 seconds for the runner
 ah ship <goal>                                   # pull request, CI and review for a ready or partial goal
@@ -139,9 +140,14 @@ You can also write the graph yourself:
     "params": {"write_set": ["src/api"]}}]}
 ```
 
-- **Write sets** list the paths a node may change. `*`, `**` and any glob that could reach `.git`,
-  a protected path (`.github/workflows`, `.claude`, `.env`, keys, credential stores), a secret-shaped
-  file name or a linked runtime input are rejected: name explicit directories (`src/api`,
+- **Reading nodes** (`"kind": "read"`) answer a question about the repository and change nothing, so they have no
+  write set. Each fact they report needs a quote; the harness checks that the quote is in the file and that every
+  number of the fact is in the quote, and drops the rest. Nodes that depend on one get the checked facts. A
+  `synthesize` node draws conclusions from the reports of its `deps`. A goal may consist of reading nodes only: then
+  nothing is tested or shipped, and `ah goal report` prints the answer.
+- **Write sets** list the paths a node may change; work that changes anything else is not merged. `*`, `**` and any
+  glob that could reach `.git`, a protected path (`.github/workflows`, `.claude`, `.env`, keys, credential stores), a
+  secret-shaped file name or a linked runtime input are rejected: name explicit directories (`src/api`,
   `src/**/*.py`). Within one component `*`, `?` and `[]` match; a whole `**` component spans
   directories. Nodes whose write sets overlap are serialised automatically.
 - **Each node** runs on an attempt branch based on the verified branch head. Its merge is tested
@@ -160,11 +166,13 @@ You can also write the graph yourself:
   contract and the acceptance text. The hash covers the graph only, not the budget, the role-to-model
   mapping, the test command, `protect` or the base sha: those come from your config. A node's `role`
   must be listed in your `[supervisor] allowed_roles.<kind>` (default: `executor` and `coder` for
-  `code`), `inputs` and `verify` must stay empty, and a graph file with a duplicate key is refused.
+  `code`, `scout` and `researcher` for `read` and `synthesize`), `inputs` and `verify` must stay empty, and a graph
+  file with a duplicate key is refused.
 - **Empty quota** parks the goal: the work so far is committed on the attempt branch, and the process waits
   for the quota, up to `[supervisor] park_hold` seconds (default 1800), then goes on with the same attempt.
   A goal that is still `parked` when the process ends goes on with `resume`; `status` says until when it
-  waits. A role with a `fallback` goes there first, unless `[supervisor.fallback] code = "park"`.
+  waits. A role with a `fallback` goes there first, unless `[supervisor.fallback]` says `code = "park"`
+  (`read = "park"` for reading nodes).
 - `resume` merges a finished attempt without new model calls, also one that ended just before a crash. It
   discards an attempt that did not finish and re-runs it as attempt N+1 (merged nodes stay). An unexpected error closes the attempt
   as failed, returns the node to `pending` while attempts remain and parks the goal in phase
