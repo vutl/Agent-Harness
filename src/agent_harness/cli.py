@@ -6,6 +6,7 @@
   ah run <role> [prompt]         one role call (prompt from argument, --prompt-file or stdin)
   ah research "<question>"       web research brief with sources
   ah do --task task.md           plan → review → execute → test → review (worktree branch)
+  ah orchestrate "<goal>"        propose a reviewed task graph for a goal (starts nothing)
   ah orchestrate --graph g.json  run an approved task graph serially (--dry-run, --approve <hash>)
   ah goal status|resume|cancel <id>  show, resume or cancel an orchestrated goal
   ah ship <run>                  push, open PR, wait for CI (fix failures), review, merge per policy
@@ -21,6 +22,7 @@ import argparse
 import csv
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -540,8 +542,11 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
 
     _need_root(settings)
     if args.graph is None:
-        print("ah orchestrate: decomposition arrives in S2; give a task graph with --graph FILE", file=sys.stderr)
-        return 2
+        if args.approve or not (args.goal or "").strip():
+            print("ah orchestrate: give a goal to plan, or a task graph with --graph FILE (and its --approve HASH)",
+                  file=sys.stderr)
+            return 2
+        return _propose(settings, args.goal)
     try:
         graph = parse_graph(args.graph.read_text(encoding="utf-8"))
         validated = validate_graph(graph, settings)
@@ -551,6 +556,7 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
         return 2
     _print_graph(validated)
     if args.dry_run:
+        _print_estimate(settings, validated)
         return 0
     supervisor = Supervisor(settings)
     try:
@@ -572,6 +578,45 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
         print(f"ah orchestrate: {exc}; stopped without further writes", file=sys.stderr)
         return 1
     return _print_goal(settings, goal)
+
+
+def _propose(settings: Settings, goal: str) -> int:
+    """Goal → reviewed task graph in a run directory of its own. Starts nothing: a person approves the hash."""
+    from .config import ConfigError
+    from .engines import BudgetExhausted, WorkerBlocked
+    from .planner import Proposal, propose
+
+    run = Run.new(settings, prefix="plan-")
+    run.meta(id=run.id, kind="plan", task=goal, status="planning")
+    try:
+        proposal = propose(settings, goal, run=run)
+    except (BudgetExhausted, WorkerBlocked, ConfigError) as exc:
+        proposal = Proposal("budget" if isinstance(exc, BudgetExhausted) else "blocked",
+                            reason=hostexec.reason_text(exc))
+    run.meta(status=proposal.status, reason=proposal.reason)
+    run.finish([f"- {proposal.status}: {proposal.reason or 'approved by the reviewer'}"])
+    if proposal.validated is not None:
+        _print_graph(proposal.validated)
+        _print_estimate(settings, proposal.validated)
+    path = run.dir / "graph.json"
+    if path.exists():
+        print(f"task graph: {path}")
+    if proposal.status != "ready":
+        print(f"ah orchestrate: {proposal.status}: {proposal.reason}; report {run.dir / 'report.md'}", file=sys.stderr)
+        return 2
+    print(f"start it: ah orchestrate --graph {shlex.quote(str(path))} --approve {proposal.validated.graph_hash}")
+    return 0
+
+
+def _print_estimate(settings: Settings, validated: Any) -> None:
+    from . import budget
+
+    estimate = budget.estimate(settings, validated, ledger(settings).rows(since=usage.since_timestamp("60d")))
+    low, high = estimate["low"], estimate["high"]
+    tokens = "tokens unknown" if low["tokens"] is None else f"{low['tokens']:,}-{high['tokens']:,} quota tokens"
+    basis = ", ".join(f"{count} {role}" for role, count in estimate["basis"].items())
+    print(f"estimate: {low['executor']}-{high['executor']} executor and {low['reviewer']}-{high['reviewer']} reviewer "
+          f"calls, {tokens} (measured calls in 60 days: {basis})")
 
 
 def _text(value: Any) -> str:
@@ -685,9 +730,14 @@ def _goals(settings: Settings, name: str) -> Any:
 
 
 def _load(settings: Settings, name: str, *, merging: bool = False) -> dict[str, Any]:
-    """The metadata of a finished goal or of a run."""
+    """The metadata of a finished goal or of a run that has a branch."""
+    from .supervisor import StartRefused
+
     goals = _goals(settings, name)
-    return goals.delivery(name, merging=merging) if goals else load_run(settings, name)
+    meta = goals.delivery(name, merging=merging) if goals else load_run(settings, name)
+    if not meta.get("branch"):  # a plan, a review, or a run that ended before its worktree
+        raise StartRefused(f"{name} ({meta.get('kind', 'run')}) has no branch: there is nothing to ship or merge")
+    return meta
 
 
 def cmd_ship(args: argparse.Namespace, settings: Settings) -> int:
@@ -770,7 +820,8 @@ def cmd_runs(args: argparse.Namespace, settings: Settings) -> int:
         alive = Path(meta["worktree"]).exists() if meta.get("worktree") else False
         print(f"{meta.get('id', path.parent.name):24s} {meta.get('status', meta.get('kind', '?')):10s} "
               f"{meta.get('pr', '') or ('worktree' if alive else '')} "
-              f"{format_tests(meta.get('tests_status', 'unknown'))}")
+              + ("task graph, nothing was run" if meta.get("kind") == "plan"
+                 else format_tests(meta.get("tests_status", "unknown"))))
     return 0
 
 
@@ -810,6 +861,8 @@ def cmd_clean(args: argparse.Namespace, settings: Settings) -> int:
                 skipped = True
                 continue
             print(hostexec.reason_text(f"removed worktree {meta['worktree']}"))
+        elif path.parent.name in names:
+            print(f"{path.parent.name}: no worktree to remove (its logs are kept)")
     try:
         gitops.prune_worktrees(settings.root)
     except gitops.SandboxQuarantineError as exc:
@@ -1160,8 +1213,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ship", action="store_true", help="ship when ready")
     p.set_defaults(func=cmd_do)
 
-    p = sub.add_parser("orchestrate", help="run an approved task graph serially on a goal branch")
-    p.add_argument("goal", nargs="?", help="goal description (optional)")
+    p = sub.add_parser("orchestrate", help="propose a task graph for a goal, or run an approved one on a goal branch")
+    p.add_argument("goal", nargs="?", help="what to do: without --graph, proposes a reviewed task graph for it")
     p.add_argument("--graph", type=Path, help="task graph JSON file")
     p.add_argument("--approve", metavar="HASH", help="the graph hash printed by a dry run")
     p.add_argument("--dry-run", action="store_true", help="validate and print the graph, dispatch nothing")

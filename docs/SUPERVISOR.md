@@ -961,8 +961,8 @@ S1a is the serial runner of S1 without the items that belong to later slices: `a
 `backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
 S1b, part A adds cancel and process cleanup on reclaim; part B adds parking for quota, the takeover of a
 finished attempt after a crash and the crash tests; part C adds `ah ship`, `ah merge` and `ah clean` for a
-goal; part D the test integrity check. Still pending: resolve nodes and escalation (S4), decomposition (S2), the
-scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
+goal; part D the test integrity check. S2, part B adds decomposition. Still pending: resolve nodes and escalation
+(S4), the scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
 against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
 remain the actual guards.
 
@@ -1191,6 +1191,38 @@ Deviations from the design above:
     directories, and in JavaScript an early `return` or an `if` around an assertion.
   - `assert_changed` replaces `assert_weakened`: whether a change is weaker is the reviewer's question.
   - The goal is not compared as a whole: a test that one node renames and the next one changes would look deleted.
+
+## S2, part B: implemented
+
+`ah orchestrate "<goal>"` turns a goal into a reviewed task graph (`planner.py`). It starts nothing: the output ends
+with the command that does, `ah orchestrate --graph <run>/graph.json --approve <hash>`.
+
+- **Loop.** The `planner` role answers in the flat schema `task_plan.json`. Each task in it becomes a `code` node with
+  the default role, and `validate_graph` decides. What is printed, stored and hashed is always the validated graph.
+  An invalid answer goes back once in the whole proposal, with every problem. The `plan_review` role then judges
+  goal and graph (`graph_review.md`); blocking findings go back to the planner, at most `[pipeline] plan_rounds`
+  rounds in all. `make_plan` and this loop share `pipeline.ask_planner` and `pipeline.review_draft`.
+- **Outcome.** `ready` exits 0. `unreviewed` (valid, but no reviewer was available) and `no_plan` say why, exit 2 and
+  print no start command. So do `budget` (a role budget is spent) and `blocked` (a refused worker, or a role whose
+  model is outside the allowlist).
+- **Files** in `runs/plan-<time>-<id>/`: `graph.r<N>.json` for every valid proposal, `graph_review.r<N>.json`, and
+  `graph.json`, the last valid one, also when nobody approved it. `run.json` has `kind: "plan"`. The run has no
+  branch: `ah ship` and `ah merge` refuse it, `ah clean` has nothing to remove.
+- **Data.** Goal, graph and the previous answer reach a model through `core/wrap.py`, and are never cut: a reviewer
+  would approve what it was not shown. `planner.review` reviews a graph that somebody else wrote.
+- **Estimate** (`budget.estimate`, also printed by `--graph FILE --dry-run`). Low: one executor and one reviewer
+  call per node. High: `1 + node_rounds` of each. Neither exceeds the limits of the goal. Tokens are calls x the
+  median quota tokens of the role's measured, successful calls of the last 60 days, in every project. With fewer than
+  3 such calls for a role they are unknown.
+- Deviations from §2:
+  - Only `code` nodes are proposed, with a backend and role the planner does not choose. Read and synthesize nodes,
+    `file:` inputs and `shared_files` are not.
+  - The prompt has no `repo_map` and no `stats_hint`: the planner reads the repository itself.
+  - One review with all questions, not one per lens.
+  - The estimate does not look at the size of a write set. `stats.py` (S6) replaces it.
+  - The ledger session is the run id, since there is no goal yet. The limits of §8.3 for planner and `plan_review`
+    calls are not separate settings: `plan_rounds` bounds them.
+  - No baseline is stored before the approval.
 
 ## Resolved review issues
 

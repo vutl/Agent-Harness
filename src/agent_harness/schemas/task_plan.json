@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["goal_summary", "contract", "acceptance", "nodes"],
+  "properties": {
+    "goal_summary": {"type": "string"},
+    "contract": {"type": "string"},
+    "acceptance": {"type": "array", "items": {"type": "string"}},
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "task", "done_when", "deps", "write_set", "size"],
+        "properties": {
+          "id": {"type": "string"},
+          "task": {"type": "string"},
+          "done_when": {"type": "string"},
+          "deps": {"type": "array", "items": {"type": "string"}},
+          "write_set": {"type": "array", "items": {"type": "string"}},
+          "size": {"type": "string", "enum": ["s", "m", "l"]}
+        }
+      }
+    }
+  }
+}
