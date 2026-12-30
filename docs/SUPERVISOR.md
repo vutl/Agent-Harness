@@ -961,11 +961,9 @@ S1a is the serial runner of S1 without the items that belong to later slices: `a
 `backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
 S1b, part A adds cancel and process cleanup on reclaim; part B adds parking for quota, the takeover of a
 finished attempt after a crash and the crash tests; part C adds `ah ship`, `ah merge` and `ah clean` for a
-goal; part D the test integrity check. S2 adds approval and wake-up (part A) and decomposition (part B). Still
-pending: resolve nodes and escalation
-(S4), the scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
-against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
-remain the actual guards.
+goal; part D the test integrity check. S2 adds approval and wake-up (part A) and decomposition (part B). S3a puts the
+tests and the shell of workers into the sandbox; S3b adds reading nodes and enforces write sets. Still pending:
+resolve nodes and escalation (S4).
 
 Deviations from the design above:
 
@@ -1248,14 +1246,43 @@ ends with the command that starts it, `ah orchestrate --graph <run>/graph.json -
   median quota tokens of the role's measured, successful calls of the last 60 days, in every project. With fewer than
   3 such calls for a role they are unknown.
 - Deviations from §2:
-  - Only `code` nodes are proposed, with a backend and role the planner does not choose. Read and synthesize nodes,
-    `file:` inputs and `shared_files` are not.
+  - Only `code` nodes, and since S3b `read` nodes, are proposed, with a backend and role the planner does not choose.
+    `synthesize` nodes, `file:` inputs and `shared_files` are not.
   - The prompt has no `repo_map` and no `stats_hint`: the planner reads the repository itself.
   - One review with all questions, not one per lens.
   - The estimate does not look at the size of a write set. `stats.py` (S6) replaces it.
   - The ledger session is the run id, since there is no goal yet. The limits of §8.3 for planner and `plan_review`
     calls are not separate settings: `plan_rounds` bounds them.
   - No baseline is stored before the approval.
+
+## S3b: implemented
+
+- **Reading nodes** (`backends/research.py`, kinds `read` and `synthesize`). An attempt asks one role a question in a
+  throwaway worktree at the goal's verified head, so it sees what was merged before it, and nothing it writes or
+  commits survives. A `synthesize` node is one whose `deps` have reports. The default role is the first in
+  `allowed_roles.<kind>` whose model is allowed: `scout`, then `researcher`, the other way round for `synthesize`.
+- **Claims** (`verifiers.check_claims`). An answer is a summary, claims `{id, text, quote, ref}` and open questions
+  (`node_report.json`). A claim is accepted when its quote is in the file that `ref` names, as the commit has it, or
+  in an accepted claim of a dependency, and when every number in its text is in the quote. A quote does not cut a
+  word or a number. A `url:` claim stays `unverified`. Failed claims go back to the agent within the node's rounds;
+  what still fails is dropped and counted. A node without an accepted claim fails.
+- **What it is for.** Nodes that depend on a reading node get its accepted claims as wrapped data, and nothing else of
+  the answer: not the summary, not what was dropped. `ah goal report <goal>` (or `harness_goal_status` with
+  `report`) shows all of it, marked. The planner may propose `read` nodes, not `synthesize`.
+- **A goal that only reads** runs no tests, ends `ready` with the branch at its base commit, and has nothing to ship.
+- **Write sets are a limit** (`verifiers.outside`). A round whose branch changes a file outside the node's write set
+  gets a blocking finding, and an attempt that keeps it is not merged. A `fix` node may change what any node of the
+  goal may: the failure can be in a file of another one.
+- What the check does not do: it cannot tell whether a quote means what the text says, and it does not see numbers
+  written as words. The approval of the graph and the review of the code that used a claim remain.
+- Deviations from §4, §5 and §6:
+  - The worktree is a throwaway one, not the main checkout: that has what nobody committed.
+  - One `ref` per claim. A wrong line is put right instead of rejected: the quote is the evidence.
+  - No `confidence`, `deviations`, `needs` or `proposed_changes` in the report (S4 may add the last), and no
+    `node_result.json`: attempt, outcome and claims are in the store.
+  - No registry of verifiers, no `command:` or `ext:` verifiers, and no review of a `synthesize` answer. What a node
+    needs is fixed by its backend. The integrity check asks the reviewer of the round, not a reviewer of its own.
+  - No fallback policy per kind beyond `[supervisor.fallback] code` and `read`.
 
 ## Resolved review issues
 
