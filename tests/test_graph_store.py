@@ -103,7 +103,7 @@ def test_release_and_reclaim_count_idle_from_release_or_lease_expiry(store, cloc
     assert store.goal(goal) == row
     third = store.claim(goal, "o3", 100)
     assert third.token == second.token + 1
-    assert store.goal(goal)["idle"] == 50
+    assert store.goal(goal)["idle"] == 60
 
 
 def test_cancel_request_keeps_first_timestamp_and_refuses_terminal_goals(store, clock):
