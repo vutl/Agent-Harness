@@ -1,5 +1,10 @@
+import os
+import subprocess
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -214,6 +219,49 @@ def test_run_cli_times_out_when_child_closes_pipes():
 def test_run_cli_returns_output_and_code():
     out, err, code = engines.run_cli(["sh", "-c", "cat; echo oops >&2; exit 3"], "hello", timeout=10)
     assert (out, err.strip(), code) == ("hello", "oops", 3)
+
+
+@pytest.mark.parametrize("close_pipes", [False, True])
+def test_run_cli_cancels_while_waiting_for_output_or_exit(monkeypatch, close_pipes):
+    cancel = threading.Event()
+    ready = threading.Event()
+    pids = []
+    if close_pipes:
+        wait = subprocess.Popen.wait
+
+        def ready_to_wait(process, timeout=None):
+            if process.pid in pids:
+                ready.set()
+            return wait(process, timeout=timeout)
+
+        monkeypatch.setattr(subprocess.Popen, "wait", ready_to_wait)
+    script = "import os, time; " + (
+        "os.close(1); os.close(2); " if close_pipes else "print('ready', flush=True); ") + "time.sleep(30)"
+    setter = threading.Thread(target=lambda: ready.wait(5) and cancel.set())
+    setter.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(engines.CallCancelled) as stopped:
+            engines.run_cli(["python3", "-c", script], "", timeout=8, on_child=pids.append, cancel=cancel,
+                            stop_when=lambda _line: ready.set())
+        assert ready.is_set() and time.monotonic() - started < 5
+        assert stopped.value.stdout == ("" if close_pipes else "ready\n")
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pids[0], 0)
+    finally:
+        setter.join()
+
+
+def test_cancel_after_the_process_ended_keeps_its_result(monkeypatch):
+    cancel = threading.Event()
+
+    def wait(timeout):
+        cancel.set()
+        return 0
+
+    monkeypatch.setattr(engines, "kill_and_reap", lambda process: pytest.fail("signalled a group that is gone"))
+    process = SimpleNamespace(stdin=None, stdout=None, stderr=None, wait=wait)
+    assert engines._communicate_cli(process, "", 5, None, None, cancel) == ("", "", 0)
 
 
 def test_codex_tokens_from_session_footer():
@@ -695,6 +743,72 @@ def test_rate_limit_rotates_then_falls_back(settings, monkeypatch, tmp_path):
     result = engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path)
     assert result.ok and result.role == "reviewer_claude"
     assert calls == ["/example/a", "/example/b", "/bin/claude"]
+
+
+@pytest.mark.parametrize("cancel_first", [True, False])
+def test_role_starts_no_hop_after_cancel(settings, monkeypatch, tmp_path, cancel_first):
+    cancel = threading.Event()
+    if cancel_first:
+        cancel.set()
+    calls = []
+
+    def codex(*args, **kwargs):
+        assert kwargs["cancel"] is cancel
+        calls.append("codex")
+        cancel.set()
+        raise engines.QuotaExhausted("quota")
+
+    monkeypatch.setattr(engines, "run_codex", codex)
+    monkeypatch.setattr(engines, "run_claude", lambda *args, **kwargs: pytest.fail("fallback started"))
+    with pytest.raises(engines.CallCancelled):
+        engines.run_role(settings, "reviewer", "prompt", log_dir=tmp_path, cancel=cancel)
+    assert calls == ([] if cancel_first else ["codex"])
+
+
+@pytest.mark.parametrize("role,output,tokens", [
+    ("reviewer", '{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":3}}\n{', (9, 3)),
+    ("reviewer_claude", '{"result":"hi","usage":{"input_tokens":9,"output_tokens":3}}', (9, 3)),
+    ("reviewer_claude", '{"result":"unfinished', (None, None)),
+])
+def test_cancelled_cli_call_records_usage_without_cooldown(settings, monkeypatch, tmp_path, role, output, tokens):
+    codex_accounts(monkeypatch, "a", "b")
+    cancel = threading.Event()
+
+    def stopped(*args, **kwargs):
+        assert kwargs["cancel"] is cancel
+        cancel.set()
+        raise engines.CallCancelled(stdout=output, stderr="rate limit")
+
+    monkeypatch.setattr(engines, "run_cli", stopped)
+    monkeypatch.setattr(engines, "mark_cooldown", lambda *a, **k: pytest.fail("account cooled down"))
+    monkeypatch.setattr(engines, "_gateway_reset", lambda *a, **k: pytest.fail("gateway cooled down"))
+    with pytest.raises(engines.CallCancelled):
+        engines.run_role(settings, role, "prompt", log_dir=tmp_path, cancel=cancel)
+    row, = engines.ledger(settings).rows()
+    assert row["outcome"] == "cancelled" and (row["input_tokens"], row["output_tokens"]) == tokens
+
+
+def test_cancel_reaches_fallback_and_stops_api_at_event(settings, monkeypatch, tmp_path):
+    cancel = threading.Event()
+    settings.data["roles"]["primary"] = {"model": "gpt-6-astra", "fallback": "reviewer_gm"}
+    settings.data["roles"]["reviewer_gm"] = {"engine": "api", "provider": "gemini", "model": "gemini-test"}
+    transport_calls = []
+
+    def quota(*args, **kwargs):
+        assert kwargs["cancel"] is cancel
+        raise engines.QuotaExhausted("quota")
+
+    def respond(*args):
+        transport_calls.append(1)
+        cancel.set()
+        return 200, {"candidates": [{"content": {"parts": [{"text": "reply"}]}, "finishReason": "STOP"}]}, {}
+
+    monkeypatch.setattr(engines, "run_codex", quota)
+    monkeypatch.setattr(engines, "api_provider", lambda *_: providers.GeminiProvider(
+        "gemini", base_url="https://example.invalid", transport=respond))
+    with pytest.raises(engines.CallCancelled):
+        engines.run_role(settings, "primary", "prompt", log_dir=tmp_path, cancel=cancel)
+    assert transport_calls == [1]
 
 
 @pytest.mark.parametrize("opt_in", [False, True])

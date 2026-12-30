@@ -1,3 +1,7 @@
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from agent_harness.core import graph as g
@@ -31,6 +35,93 @@ def make_goal(store, goal="g1"):
 def add_node(store, fence, node_id="a", **kwargs):
     with store.transaction(fence) as tx:
         tx.add_node(node_id, kind="code", backend="coding", role="executor", spec={}, params={}, **kwargs)
+
+
+def test_concurrent_open_migrates_old_goal_and_node_tables(tmp_path, clock):
+    path = tmp_path / "serve.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE goals (
+                id TEXT PRIMARY KEY, spec TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+                phase TEXT NOT NULL, graph TEXT NOT NULL DEFAULT '{}', graph_hash TEXT NOT NULL DEFAULT '',
+                graph_version INTEGER NOT NULL DEFAULT 1, approved_hash TEXT, approval_id TEXT, approval_mode TEXT,
+                base_sha TEXT, verified_head TEXT, budget TEXT NOT NULL DEFAULT '{}', usage TEXT NOT NULL DEFAULT '{}',
+                baseline TEXT NOT NULL DEFAULT '{}', created REAL NOT NULL, updated REAL NOT NULL,
+                lease_owner TEXT, lease_token INTEGER NOT NULL DEFAULT 0, lease_until REAL
+            );
+            CREATE TABLE nodes (
+                goal TEXT NOT NULL, id TEXT NOT NULL, idx INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+                kind TEXT NOT NULL, backend TEXT NOT NULL, role TEXT NOT NULL, spec TEXT NOT NULL DEFAULT '{}',
+                params TEXT NOT NULL DEFAULT '{}', replaces TEXT, status TEXT NOT NULL DEFAULT 'pending',
+                attempt INTEGER NOT NULL DEFAULT 0, idem_key TEXT, result TEXT NOT NULL DEFAULT '{}',
+                pid INTEGER, pgid INTEGER, started REAL, ended REAL, PRIMARY KEY (goal, id)
+            );
+            INSERT INTO goals (id, phase, created, updated) VALUES ('g1', 'run', 1000, 1000);
+            INSERT INTO nodes (goal, id, idx, kind, backend, role, pid, pgid)
+            VALUES ('g1', 'a', 0, 'code', 'coding', 'executor', 123, 123);
+        """)
+    db.close()
+    ready = Barrier(2)
+
+    def open_store():
+        ready.wait(timeout=5)
+        return GraphStore(path, clock=clock)
+
+    with ThreadPoolExecutor(2) as pool:
+        opened = [pool.submit(open_store) for _ in range(2)]
+        for future in opened:
+            store = future.result(timeout=10)
+            row = store.goal("g1")
+            assert row["idle"] == 0 and row["idle_since"] is None and row["cancel_requested"] is None
+            node = store.node("g1", "a")
+            assert node["pid"] == 123 and node["pid_start"] is None
+
+
+def test_release_and_reclaim_count_idle_from_release_or_lease_expiry(store, clock):
+    goal = make_goal(store)
+    clock.now += 10
+    first = store.claim(goal, "o1", 100)
+    assert store.goal(goal)["idle"] == 0
+    clock.now += 5
+    store.release(first)
+    released = store.goal(goal)
+    assert released["lease_owner"] is None and released["lease_until"] is None
+    assert released["idle_since"] == clock.now
+    with pytest.raises(FenceLost):
+        store.renew(first, 100)
+    clock.now += 20
+    store.release(first)
+    assert store.goal(goal) == released
+    second = store.claim(goal, "o2", 100)
+    row = store.goal(goal)
+    assert row["idle"] == 20 and row["idle_since"] is None
+    store.release(first)
+    assert store.goal(goal) == row
+    clock.now += 130
+    store.release(second)
+    assert store.goal(goal) == row
+    third = store.claim(goal, "o3", 100)
+    assert third.token == second.token + 1
+    assert store.goal(goal)["idle"] == 50
+
+
+def test_cancel_request_keeps_first_timestamp_and_refuses_terminal_goals(store, clock):
+    goal = make_goal(store)
+    fence = store.claim(goal, "owner", 100)
+    assert not store.request_cancel("missing")
+    assert store.request_cancel(goal)
+    requested = clock.now
+    clock.now += 1
+    assert store.request_cancel(goal)
+    assert store.goal(goal)["cancel_requested"] == requested
+    events = store.events(goal)
+    with pytest.raises(g.CallCancelled), store.transaction(fence) as tx:
+        tx.set_phase(g.HALTED)
+    assert store.events(goal) == events
+    store.check(fence)
+    with store.transaction(fence, after_cancel=True) as tx:
+        tx.set_phase(g.GOAL_CANCELLED)
+    assert not store.request_cancel(goal)
 
 
 def test_stale_fence_raises_and_writes_nothing(store, clock):

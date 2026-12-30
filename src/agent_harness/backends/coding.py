@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Callable
 from typing import Any
 
 from .. import gitops, integrate, pipeline
 from ..config import PACKAGE_DIR, Settings
+from ..core.cancel import Cancellation
 from ..core.graph import attempt_name
 from ..core.wrap import wrap_untrusted
 
@@ -40,7 +40,7 @@ class CodingBackend:
 
     def run(self, settings: Settings, node: dict[str, Any], *, run: pipeline.Run, plan: str, max_rounds: int,
             base_ref: str, on_child: Callable[[int], None] | None = None, token_cap: int | None = None,
-            baseline_ref: str | None = None, cancel: threading.Event | None = None) -> pipeline.ExecOutcome:
+            baseline_ref: str | None = None, cancel: Cancellation | None = None) -> pipeline.ExecOutcome:
         # Called as a module attribute so tests can patch ``pipeline.run_role``.
         return pipeline.execute(
             settings, run=run, task=node["spec"].get("task", ""), plan=plan, executor=node["role"],

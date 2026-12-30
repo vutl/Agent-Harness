@@ -18,7 +18,8 @@ from functools import cache
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from .sandbox import EXECUTION_ID, Cancellation, follow, overlaps, path_text
+from .cancel import Cancellation
+from .sandbox import EXECUTION_ID, follow, overlaps, path_text
 
 State = Literal["running", "clean", "quarantined", "released"]
 _MAX_RECORD = 32 * 1024

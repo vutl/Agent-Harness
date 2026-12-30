@@ -7,7 +7,7 @@
   ah research "<question>"       web research brief with sources
   ah do --task task.md           plan → review → execute → test → review (worktree branch)
   ah orchestrate --graph g.json  run an approved task graph serially (--dry-run, --approve <hash>)
-  ah goal status|resume <id>     show or resume an orchestrated goal
+  ah goal status|resume|cancel <id>  show, resume or cancel an orchestrated goal
   ah ship <run>                  push, open PR, wait for CI (fix failures), review, merge per policy
   ah review [--pr N] [--post]    review a PR (or the current branch against base)
   ah merge <run>                 guarded local merge of a run's branch
@@ -534,7 +534,7 @@ def cmd_do(args: argparse.Namespace, settings: Settings) -> int:
 
 @pipeline_sigterm(stop_goal)
 def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
-    from .core.graph import GraphError, LeaseLost
+    from .core.graph import FenceLost, GraphError, LeaseHeld
     from .decompose import parse_graph, validate_graph
     from .supervisor import ApprovalRefused, StartRefused, Supervisor
 
@@ -563,12 +563,12 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
         _quarantine_help()
         return 2
-    except (StartRefused, GraphError, gitops.GitError) as exc:
+    except (StartRefused, GraphError, LeaseHeld, gitops.GitError) as exc:
         print(f"ah orchestrate: {exc}", file=sys.stderr)
         if isinstance(exc, gitops.GitError) and supervisor.resumable(supervisor.last_goal):
             return _halted(supervisor.last_goal)  # the goal row exists: this is a halt, not a refusal
         return 2
-    except LeaseLost as exc:
+    except FenceLost as exc:
         print(f"ah orchestrate: {exc}; stopped without further writes", file=sys.stderr)
         return 1
     return _print_goal(settings, goal)
@@ -611,19 +611,19 @@ def _quarantine_help(goal: str | None = None) -> None:
         print(f"Then run ah goal resume {goal}", file=sys.stderr)
 
 
-def _print_goal(settings: Settings, goal: str) -> int:
+def _print_goal(settings: Settings, goal: str, success: str = "ready") -> int:
     from .supervisor import Supervisor
 
     status = Supervisor(settings).status(goal)
     print(f"goal {goal}: {status['phase']}" + (f" ({status['status']})" if status["status"] else ""))
     if status["status"].startswith("blocked:sandbox_quarantine:"):
         _quarantine_help(goal)
-    return 0 if status["phase"] == "ready" else 1
+    return 0 if status["phase"] == success else 1
 
 
 @pipeline_sigterm(stop_goal)
 def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
-    from .core.graph import LeaseLost
+    from .core.graph import FenceLost
     from .supervisor import StartRefused, Supervisor
 
     _need_root(settings)
@@ -643,18 +643,22 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
                 for note in status["notes"]:
                     print(f"  note: {note}")
             return 0
+        if args.goal_command == "cancel":
+            if not supervisor.cancel(args.id):
+                print(f"goal {args.id}: cancel request recorded and will be applied")
+            return _print_goal(settings, args.id, success="cancelled")
         goal = supervisor.resume(args.id, announce=lambda: print(
             "resuming: finished attempts are merged again; attempts still running are discarded and re-run as N+1"))
     except gitops.SandboxQuarantineError as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
         _quarantine_help(args.id)
-        return 2
+        return 1 if args.goal_command == "cancel" else 2
     except (StartRefused, gitops.GitError) as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
         if isinstance(exc, gitops.GitError) and supervisor.resumable(args.id):
             return _halted(args.id)
-        return 2
-    except LeaseLost as exc:
+        return 1 if args.goal_command == "cancel" else 2
+    except FenceLost as exc:
         print(f"ah goal: {exc}; stopped without further writes", file=sys.stderr)
         return 1
     return _print_goal(settings, goal)
@@ -1124,12 +1128,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="validate and print the graph, dispatch nothing")
     p.set_defaults(func=cmd_orchestrate)
 
-    p = sub.add_parser("goal", help="status or resume of an orchestrated goal")
+    p = sub.add_parser("goal", help="show, resume or cancel an orchestrated goal")
     goal_sub = p.add_subparsers(dest="goal_command", required=True)
     q = goal_sub.add_parser("status", help="print a goal's state")
     q.add_argument("id")
     q.add_argument("--json", action="store_true")
-    q = goal_sub.add_parser("resume", help="reclaim an expired lease and continue")
+    q = goal_sub.add_parser("resume", help="claim a released or expired lease and continue")
+    q.add_argument("id")
+    q = goal_sub.add_parser("cancel", help="request cancellation and wait for the goal to stop")
     q.add_argument("id")
     p.set_defaults(func=cmd_goal)
 

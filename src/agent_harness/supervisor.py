@@ -6,9 +6,9 @@ node runs ``pipeline.execute`` on an attempt branch based on ``verified_head`` (
 commit that already contains the failing child). The goal baseline, attempt tests, merged tree
 and final verification run in the sandbox. The base branch is never written.
 
-The heartbeat renews the fenced lease from claim through baseline, recovery and final verification.
-A failed renewal cancels active tests and stops the runner before its next write. ``resume``
-checks for quarantined worktrees before reclaiming the lease, then repairs the integration worktree.
+The heartbeat checks for cancellation and renews the fenced lease through final verification.
+A failed renewal stops active tests and model calls. On exit the runner releases its lease.
+``resume`` stops model processes left by a dead owner before repairing the integration worktree.
 It repeats an interrupted merge with the finished attempt and discards attempts still running.
 Quarantine and unexpected errors during the run park the goal in the resumable phase ``halted``.
 """
@@ -20,6 +20,7 @@ import hmac
 import json
 import os
 import secrets
+import signal
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -30,6 +31,8 @@ from . import budget, gitops, integrate, pipeline
 from .backends import get_backend
 from .config import Settings
 from .core import graph as g
+from .core import quarantine
+from .core.tools import _defer_sigterm
 from .decompose import ValidatedGraph, validate_graph
 from .engines import BudgetExhausted, QuotaExhausted, quota_tokens
 
@@ -39,10 +42,10 @@ def _sources(edges: list[dict[str, Any]], node_id: str) -> list[str]:
     return [edge["src"] for edge in edges if edge["dst"] == node_id and edge["kind"] in ("dep", "overlap")]
 
 
-def _recorded_calls(run: pipeline.Run) -> dict[str, int]:
+def _recorded_calls(run_dir: Path) -> dict[str, int]:
     """Calls and tokens that ``pipeline.execute`` wrote to the run meta before it stopped (zeros when none)."""
     try:
-        meta = json.loads((run.dir / "run.json").read_text(encoding="utf-8"))
+        meta = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         meta = {}
     result = {}
@@ -63,13 +66,15 @@ class ApprovalRefused(StartRefused):
 
 
 class Supervisor:
+    """Runs one goal at a time: a second one needs its own instance."""
+
     def __init__(self, settings: Settings, store: g.GraphStore | None = None,
                  clock: Callable[[], float] = time.time, owner: str | None = None) -> None:
         self.settings = settings
         self.clock = clock
         self.store = store or g.GraphStore(settings.state_dir / "serve.db", clock)
         self.owner = owner or f"supervisor-{os.getpid()}-{secrets.token_hex(3)}"
-        self._lost = threading.Event()
+        self._cancel = g.GoalCancellation()
         self.last_goal: str | None = None  # the goal row ``start`` created, once it exists
 
     # --- start / resume -------------------------------------------------------------
@@ -90,17 +95,22 @@ class Supervisor:
         base_sha = gitops.git("rev-parse", "--verify", "--end-of-options", f"refs/heads/{base_branch}^{{commit}}",
                               cwd=root)
         goal = g.new_goal_id(self.clock())
-        self.store.create_goal(goal, spec=spec or validated.graph["goal_summary"], graph=validated.graph,
-                               graph_hash=validated.graph_hash, approved_hash=approve, approval_mode="cli_flag",
-                               base_sha=base_sha, budget=validated.limits)
-        self.last_goal = goal
-        fence = self.store.claim(goal, self.owner, self._ttl())
-        with self._lease(fence):
-            self._initialize(fence, validated, base_sha)
+        with contextlib.ExitStack() as lease:
+            with contextlib.ExitStack() as init:
+                with _defer_sigterm():  # Make the new goal resumable before handling SIGTERM.
+                    self.store.create_goal(
+                        goal, spec=spec or validated.graph["goal_summary"], graph=validated.graph,
+                        graph_hash=validated.graph_hash, approved_hash=approve, approval_mode="cli_flag",
+                        base_sha=base_sha, budget=validated.limits)
+                    self.last_goal = goal
+                    fence = lease.enter_context(self._lease(goal))
+                    ctx = init.enter_context(self._initialize(fence, validated, base_sha))
+                self._baseline(ctx, base_sha)
             self._run(fence)
         return goal
 
-    def _initialize(self, fence: g.Fence, validated: ValidatedGraph, base_sha: str) -> None:
+    @contextlib.contextmanager
+    def _initialize(self, fence: g.Fence, validated: ValidatedGraph, base_sha: str) -> Iterator[integrate.Context]:
         settings = self.settings
         root = gitops._root(settings)
         wt_path, branch = integrate.integration_names(settings, fence.goal)
@@ -108,20 +118,23 @@ class Supervisor:
         owned_path = None if gitops.path_occupied(wt_path) else wt_path
         owned_branch = None if gitops.branch_exists(root, branch) else branch
         try:
+            self._alive(fence)
             worktree, _base, branch = gitops.create_worktree(settings, fence.goal, base_sha, branch=branch)
             ctx = self._context(fence, worktree, branch)
-            self._alive(fence)
             with self.store.transaction(fence) as tx:
                 self._add_nodes(tx, validated, base_sha)
                 tx.set_phase(g.RUN)
-            self._baseline(ctx, base_sha)
-        except g.FenceLost:
-            raise
-        except BaseException as exc:
             self._alive(fence)
-            self.store.check(fence)
+            yield ctx
+        except (g.FenceLost, KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            quarantined = isinstance(exc, gitops.SandboxQuarantineError)
+            if quarantined and self.store.goal(fence.goal)["phase"] == g.RUN:
+                raise  # the baseline's: the goal is parked and goes on after the release
+            self._alive(fence)
             self._abandon(fence, owned_path, owned_branch)
-            if isinstance(exc, gitops.SandboxQuarantineError):
+            if quarantined:
                 raise gitops.SandboxQuarantineError(f"{wt_path}: {exc}") from exc
             raise
 
@@ -133,6 +146,8 @@ class Supervisor:
 
     def _abandon(self, fence: g.Fence, worktree: Path | None, branch: str | None) -> None:
         """Best effort: remove the worktree and branch this start created (when it did) and the goal row."""
+        with self.store.transaction(fence) as tx:
+            tx.discard_goal()
         root = gitops._root(self.settings)
         if worktree is not None and gitops.path_occupied(worktree):
             with contextlib.suppress(Exception):
@@ -142,8 +157,6 @@ class Supervisor:
                 if worktree is not None:
                     gitops.check_quarantine(worktree)
                 gitops.git("branch", "-D", branch, cwd=root)
-        with contextlib.suppress(Exception), self.store.transaction(fence) as tx:
-            tx.discard_goal()
 
     def resumable(self, goal: str | None) -> bool:
         """True when the goal row exists in a phase ``resume`` accepts (a halted goal, for one)."""
@@ -165,34 +178,82 @@ class Supervisor:
         return row
 
     def resume(self, goal: str, announce: Callable[[], None] | None = None) -> str:
-        """Reclaim an expired lease and continue.
+        """Claim a released or expired lease and continue.
 
         A node whose attempt finished (``ready``) and was being merged resumes into integration: the merge
         runs again, idempotent by its key, with no new model call. Attempts that were still running are
         discarded and re-run as attempt N+1. ``announce`` is called once the lease is held.
         """
         row = self.check_resumable(goal)
-        self._check_quarantine(goal)
+        if row["cancel_requested"] is None:
+            self._check_quarantine(goal)
         self._check_options()
         try:
-            fence = self.store.claim(goal, self.owner, self._ttl())
+            with self._lease(goal) as fence:
+                row = self.check_resumable(goal)
+                self._stop_stale_processes(fence)
+                self._alive(fence)
+                if announce is not None:
+                    announce()
+                self._check_quarantine(goal)  # The last owner could start a test until the claim.
+                self._discard_interrupted(fence)
+                if row["phase"] == g.HALTED:
+                    self._alive(fence)
+                    with self.store.transaction(fence) as tx:
+                        tx.set_phase(g.RUN)
+                self._run(fence)
         except g.LeaseHeld as exc:
             raise StartRefused(str(exc)) from exc
-        with self._lease(fence):
-            if announce is not None:
-                announce()
-            try:
-                self._check_quarantine(goal)  # again: the last owner could start a test until the claim
-                self._discard_interrupted(fence)
-            except gitops.SandboxQuarantineError as exc:
-                self._park_quarantine(fence, exc)
-                return goal
-            if row["phase"] == g.HALTED:
-                self._alive(fence)
-                with self.store.transaction(fence) as tx:
-                    tx.set_phase(g.RUN)
-            self._run(fence)
         return goal
+
+    def cancel(self, goal: str) -> bool:
+        if not self.store.request_cancel(goal):
+            row = self.store.goal(goal)
+            raise StartRefused(f"goal {goal} is {row['phase']}" if row else f"no goal {goal!r}")
+        deadline = time.monotonic() + 30
+        while (remaining := deadline - time.monotonic()) > 0:
+            row = self.store.goal(goal)
+            if row is None:
+                return False
+            until = row["lease_until"]
+            live = row["lease_owner"] is not None and until is not None and until > self.store.clock()
+            if not live and row["phase"] in g.GOAL_TERMINAL:
+                break
+            if not live:
+                try:
+                    with self._lease(goal) as fence:
+                        self._stop_stale_processes(fence)
+                        self._alive(fence)
+                except (g.LeaseHeld, g.FenceLost):
+                    pass
+                else:
+                    break
+            time.sleep(min(0.1, remaining))
+        row = self.store.goal(goal)
+        return row is not None and row["phase"] == g.GOAL_CANCELLED
+
+    def _stop_stale_processes(self, fence: g.Fence) -> None:
+        for node in self.store.nodes(fence.goal):
+            pid, start = node["pid"], node["pid_start"]
+            if node["status"] != g.RUNNING or not start or not pid or pid <= 1 or node["pgid"] != pid:
+                continue
+            self.store.check(fence)
+            try:
+                current_start = quarantine.process_start(pid)
+            except OSError:
+                continue
+            # macOS refuses a signal to a group that has only zombies left.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                if current_start != start or os.getpgid(pid) != pid:
+                    continue
+                os.killpg(pid, signal.SIGTERM)
+                deadline = time.monotonic() + 5
+                while (remaining := deadline - time.monotonic()) > 0:
+                    os.killpg(pid, 0)
+                    time.sleep(min(0.1, remaining))
+                self.store.check(fence)
+                if quarantine.process_start(pid) in (start, None):
+                    os.killpg(pid, signal.SIGKILL)
 
     def _check_quarantine(self, goal: str) -> None:
         gitops.check_quarantine(integrate.integration_names(self.settings, goal)[0])
@@ -217,7 +278,7 @@ class Supervisor:
             if attempt is not None:
                 backend.cleanup(self.settings, node, attempt)
             name = g.attempt_name(goal, node["id"], node["attempt"])
-            spent = _recorded_calls(pipeline.Run.new(self.settings, name))
+            spent = _recorded_calls(self.settings.state_dir / "runs" / name)
             self._alive(fence)
             with self.store.transaction(fence) as tx:
                 tx.record_effect(f"discard:{name}", "done", node=node["id"], kind="discard")
@@ -248,7 +309,7 @@ class Supervisor:
         return integrate.Context(
             settings=self.settings, store=self.store, fence=fence, goal=fence.goal, worktree=worktree or names[0],
             branch=branch or names[1], run=integrate.GoalRun.new(self.settings, f"{fence.goal}.supervisor"),
-            cancel=self._lost)
+            cancel=self._cancel)
 
     def _add_nodes(self, tx: g.Tx, validated: ValidatedGraph, base_sha: str) -> None:
         contract = validated.graph.get("contract", "")
@@ -267,17 +328,71 @@ class Supervisor:
     # --- the run ------------------------------------------------------------------------
 
     @contextlib.contextmanager
-    def _lease(self, fence: g.Fence) -> Iterator[None]:
-        self._lost.clear()
+    def _lease(self, goal: str) -> Iterator[g.Fence]:
+        self._cancel = g.GoalCancellation()
+        fence = None
         stop = threading.Event()
-        beat = threading.Thread(target=self._heartbeat, args=(fence, stop), daemon=True)
+        beat = None
         try:
+            with _defer_sigterm():
+                fence = self.store.claim(goal, self.owner, self._ttl())
+            beat = threading.Thread(target=self._heartbeat, args=(fence, stop), daemon=True)
             beat.start()
-            yield
+            try:
+                try:
+                    yield fence
+                except g.FenceLost:
+                    if self._cancel.lease_lost:
+                        raise
+                    self._refresh_cancel(fence)
+                    if self._cancel.lease_lost or not self._cancel.requested:
+                        raise
+                    self._cancel_goal(fence)
+            except gitops.SandboxQuarantineError as exc:
+                if self.store.goal(fence.goal) is None:
+                    raise
+                self._park_quarantine(fence, exc)
         finally:
             stop.set()
-            if beat.ident is not None:  # a signal can end the start
-                beat.join()
+            try:
+                if beat is not None and beat.ident is not None:
+                    beat.join()
+            finally:
+                if fence is not None:
+                    with contextlib.suppress(Exception), _defer_sigterm():
+                        self.store.release(fence)
+
+    def _cancel_goal(self, fence: g.Fence) -> None:
+        goal = fence.goal
+        row = self.store.goal(goal)
+        if row["phase"] in g.GOAL_TERMINAL:
+            return
+        self._check_quarantine(goal)
+        nodes = self.store.nodes(goal)
+        if row["phase"] == g.INTEGRATE or any(node["status"] == g.MERGING for node in nodes):
+            try:
+                integrate.recover(self._context(fence))
+            except gitops.SandboxQuarantineError:
+                raise
+            except (gitops.GitError, integrate.NeedsHuman, OSError):
+                pass
+        attempts = self.store.attempts(goal)
+        with self.store.transaction(fence, after_cancel=True) as tx:
+            usage = row["usage"]
+            for attempt in attempts:
+                if attempt["status"] != g.RUNNING:
+                    continue
+                node, n = attempt["node"], attempt["n"]
+                name = g.attempt_name(goal, node, n)
+                spent = _recorded_calls(self.settings.state_dir / "runs" / name)
+                usage = budget.add_usage(usage, spent["executor_calls"], spent["reviewer_calls"],
+                                         spent["tokens_used"], spent["unmeasured_calls"])
+                tx.finish_attempt(node, n, status=g.CANCELLED, head_sha=None, outcome={}, usage=spent)
+            for node in nodes:
+                if node["status"] not in g.TERMINAL:
+                    tx.set_node(node["id"], g.CANCELLED, ended=tx.now)
+            tx.set_goal(usage=usage)
+            tx.set_phase(g.GOAL_CANCELLED, "cancelled by request")
 
     def _run(self, fence: g.Fence) -> None:
         try:
@@ -292,8 +407,8 @@ class Supervisor:
             raise  # no longer the owner: write nothing
         except integrate.NeedsHuman as exc:
             self._halt(fence, f"needs_human:{exc}"[:200])
-        except gitops.SandboxQuarantineError as exc:
-            self._park_quarantine(fence, exc)
+        except gitops.SandboxQuarantineError:
+            raise
         except gitops.GitTamperError as exc:
             # The integration worktree (or an attempt's) has a ``.git`` that git did not write: nothing more is
             # merged from it. The goal stops for a person with the reason; it is not ``ready``.
@@ -301,30 +416,47 @@ class Supervisor:
         except Exception as exc:
             # An unexpected error is not a verdict on the goal: park it in a phase ``resume`` accepts, where
             # the next run reconciles the integration branch and the node states.
-            with contextlib.suppress(g.FenceLost, g.IllegalTransition):
+            with contextlib.suppress(g.IllegalTransition):
                 self._halt(fence, f"error:{type(exc).__name__}: {exc}"[:200], phase=g.HALTED)
             raise
 
     def _heartbeat(self, fence: g.Fence, stop: threading.Event) -> None:
         try:
             interval = float(budget.option(self.settings, "heartbeat_seconds"))
-            while not stop.wait(interval):
-                if not self._beat(fence):
+            renew_at = time.monotonic() + interval
+            while not stop.wait(min(1, max(0, renew_at - time.monotonic()))):
+                self._refresh_cancel(fence)
+                if self._cancel.lease_lost:
                     return
+                if time.monotonic() >= renew_at:
+                    if not self._beat(fence):
+                        return
+                    renew_at = time.monotonic() + interval
         except Exception:
-            self._lost.set()  # whatever went wrong, the runner must not keep writing on a lease nobody renews
+            self._cancel.lease_lost = True
 
     def _beat(self, fence: g.Fence) -> bool:
         try:
             self.store.renew(fence, self._ttl())
         except Exception:  # a lost fence, but also a locked or broken database: the lease is no longer renewed
-            self._lost.set()
+            self._cancel.lease_lost = True
             return False
         return True
 
+    def _refresh_cancel(self, fence: g.Fence) -> None:
+        row = self.store.goal(fence.goal)
+        if (row is None or row["lease_owner"] != fence.owner or row["lease_token"] != fence.token
+                or row["lease_until"] is None or row["lease_until"] <= self.store.clock()):
+            self._cancel.lease_lost = True
+        elif row["cancel_requested"] is not None:
+            self._cancel.requested = True
+
     def _alive(self, fence: g.Fence) -> None:
-        if self._lost.is_set():
+        self._refresh_cancel(fence)
+        if self._cancel.lease_lost:
             raise g.LeaseLost(f"goal {fence.goal}: lease lost")
+        if self._cancel.requested:
+            raise g.CallCancelled(f"goal {fence.goal}: cancelled by request")
 
     def _halt(self, fence: g.Fence, status: str, phase: str = g.GOAL_NEEDS_HUMAN) -> None:
         self._alive(fence)
@@ -332,7 +464,10 @@ class Supervisor:
             tx.set_phase(phase, status)
 
     def _park_quarantine(self, fence: g.Fence, exc: gitops.SandboxQuarantineError) -> None:
-        self._halt(fence, f"blocked:sandbox_quarantine: {exc}", phase=g.HALTED)
+        if self._cancel.lease_lost:
+            raise g.LeaseLost(f"goal {fence.goal}: lease lost")
+        with self.store.transaction(fence, after_cancel=True) as tx:
+            tx.set_phase(g.HALTED, f"blocked:sandbox_quarantine: {exc}")
 
     def _ready(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> dict[str, Any] | None:
         by_id = {node["id"]: node for node in nodes}
@@ -431,7 +566,7 @@ class Supervisor:
                 self._set_node(fence, node_id, g.FAILED, f"{max_attempts} attempts used")
                 return None
             usage = goal["usage"]
-            stopped = budget.exhausted(limit, usage, elapsed=self.clock() - goal["created"])
+            stopped = budget.exhausted(limit, usage, elapsed=budget.elapsed(goal, self.clock()))
             if stopped:
                 self._set_node(fence, node_id, g.BUDGET_STOPPED, f"budget limit {stopped}")
                 return f"budget:{stopped}"
@@ -446,7 +581,7 @@ class Supervisor:
             name = g.attempt_name(fence.goal, node_id, n)
             branch = f"{prefix}{name}"
             with store.transaction(fence) as tx:
-                tx.set_node(node_id, g.RUNNING, expect=g.PENDING)
+                tx.set_node(node_id, g.RUNNING, expect=g.PENDING, pid=None, pgid=None, pid_start=None)
                 tx.begin_attempt(node_id, n, base_sha=base_sha, branch=branch)
             run = pipeline.Run.new(settings, name)
             try:
@@ -467,8 +602,9 @@ class Supervisor:
                                   f"role budget: {exc}")
                 return "budget:role"
             except gitops.SandboxQuarantineError as exc:
-                self._end_attempt(fence, node_id, n, exc, run, "blocked",
-                                  g.PENDING if n < max_attempts else g.FAILED, str(exc))
+                with contextlib.suppress(g.CallCancelled):
+                    self._end_attempt(fence, node_id, n, exc, run, "blocked",
+                                      g.PENDING if n < max_attempts else g.FAILED, str(exc))
                 raise
             except gitops.GitTamperError as exc:
                 # The attempt's worktree no longer has the ``.git`` git wrote: blocked, never retried on its own and
@@ -536,7 +672,7 @@ class Supervisor:
         exception itself carries (the call that raised was never recorded), so call and round limits do
         not undercount an attempt that did not return.
         """
-        recorded = _recorded_calls(run)
+        recorded = _recorded_calls(run.dir)
         usage = getattr(exc, "usage", None)
         measured = quota_tokens(usage) if usage else None
         tokens = recorded["tokens_used"] + (measured or 0)
@@ -555,8 +691,11 @@ class Supervisor:
 
     def _record_pid(self, fence: g.Fence, node_id: str, pid: int) -> None:
         self._alive(fence)
+        start = None
+        with contextlib.suppress(OSError):
+            start = quarantine.process_start(pid)
         with self.store.transaction(fence) as tx:
-            tx.set_node(node_id, pid=pid, pgid=pid)  # the CLI runs in its own session: pgid == pid
+            tx.set_node(node_id, pid=pid, pgid=pid, pid_start=start)
 
     # --- the end of a goal ------------------------------------------------------------------
 

@@ -5,7 +5,7 @@ The tables live in the same ``serve.db`` as the event inbox and are created with
 
 - A goal is owned through a **lease**: ``claim`` bumps a monotonic ``lease_token`` only when there
   is no lease or it has expired, and returns a ``Fence``.
-- **Every mutation** runs in one ``BEGIN IMMEDIATE`` transaction that first checks the fence
+- **Runner state writes** run in one ``BEGIN IMMEDIATE`` transaction that first checks the fence
   (``WHERE lease_owner=? AND lease_token=?``) and that the lease has not expired. A stale or
   expired fence raises ``FenceLost`` / ``LeaseLost`` and writes nothing.
 - Node status changes are compare-and-set against a legal-transition table and append a
@@ -37,14 +37,15 @@ CREATE TABLE IF NOT EXISTS goals (
     base_sha TEXT, verified_head TEXT, budget TEXT NOT NULL DEFAULT '{}', usage TEXT NOT NULL DEFAULT '{}',
     baseline TEXT NOT NULL DEFAULT '{}',
     created REAL NOT NULL, updated REAL NOT NULL,
-    lease_owner TEXT, lease_token INTEGER NOT NULL DEFAULT 0, lease_until REAL
+    lease_owner TEXT, lease_token INTEGER NOT NULL DEFAULT 0, lease_until REAL,
+    cancel_requested REAL, idle REAL NOT NULL DEFAULT 0, idle_since REAL
 );
 CREATE TABLE IF NOT EXISTS nodes (
     goal TEXT NOT NULL, id TEXT NOT NULL, idx INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1,
     kind TEXT NOT NULL, backend TEXT NOT NULL, role TEXT NOT NULL, spec TEXT NOT NULL DEFAULT '{}',
     params TEXT NOT NULL DEFAULT '{}', replaces TEXT, status TEXT NOT NULL DEFAULT 'pending',
     attempt INTEGER NOT NULL DEFAULT 0, idem_key TEXT, result TEXT NOT NULL DEFAULT '{}',
-    pid INTEGER, pgid INTEGER, started REAL, ended REAL,
+    pid INTEGER, pgid INTEGER, started REAL, ended REAL, pid_start TEXT,
     PRIMARY KEY (goal, id)
 );
 CREATE TABLE IF NOT EXISTS edges (
@@ -66,6 +67,11 @@ CREATE TABLE IF NOT EXISTS node_events (
     ts REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL DEFAULT '{}'
 );
 """
+
+NEW_COLUMNS = {
+    "goals": {"cancel_requested": "REAL", "idle": "REAL NOT NULL DEFAULT 0", "idle_since": "REAL"},
+    "nodes": {"pid_start": "TEXT"},
+}
 
 PENDING, RUNNING, VERIFYING, MERGING, DONE = "pending", "running", "verifying", "merging", "done"
 FAILED, BUDGET_STOPPED, ENV_BLOCKED, NEEDS_HUMAN = "failed", "budget_stopped", "env_blocked", "needs_human"
@@ -99,7 +105,7 @@ RESUMABLE = frozenset({RUN, INTEGRATE, FINAL_VERIFY, HALTED})
 EFFECT_ORDER = {"started": 0, "verified": 1, "done": 2}
 GOAL_FIELDS = frozenset({"status", "phase", "verified_head", "usage", "baseline", "budget", "graph_version",
                          "approved_hash", "approval_id"})
-NODE_FIELDS = frozenset({"result", "params", "pid", "pgid", "idem_key", "started", "ended"})
+NODE_FIELDS = frozenset({"result", "params", "pid", "pgid", "pid_start", "idem_key", "started", "ended"})
 JSON_GOAL = ("graph", "budget", "usage", "baseline")
 
 
@@ -117,6 +123,23 @@ class FenceLost(RuntimeError):
 
 class LeaseLost(FenceLost):
     """The caller's lease has expired."""
+
+
+class CallCancelled(LeaseLost):
+    """The owner of a call asked it to stop."""
+
+    def __init__(self, message: str = "call cancelled", *, stdout: str = "", stderr: str = "") -> None:
+        super().__init__(message)
+        self.stdout, self.stderr = stdout, stderr
+
+
+@dataclass
+class GoalCancellation:
+    lease_lost: bool = False
+    requested: bool = False
+
+    def is_set(self) -> bool:
+        return self.lease_lost or self.requested
 
 
 class LeaseHeld(RuntimeError):
@@ -201,8 +224,7 @@ class Tx:
             self.emit("goal", data={key: fields[key] for key in ("phase", "status") if key in fields})
 
     def set_phase(self, phase: str, status: str = "") -> None:
-        row = self.db.execute("SELECT phase FROM goals WHERE id=?", (self.fence.goal,)).fetchone()
-        current = row["phase"]
+        current = self.db.execute("SELECT phase FROM goals WHERE id=?", (self.fence.goal,)).fetchone()["phase"]
         if current in GOAL_TERMINAL and phase != current:
             raise IllegalTransition(f"goal is already {current}")
         self.set_goal(phase=phase, status=status)
@@ -328,14 +350,28 @@ class GraphStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
         with self._db() as db:
-            db.executescript(SCHEMA)
+            db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            for table, columns in NEW_COLUMNS.items():
+                present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for column, definition in columns.items():
+                    if column not in present:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            db.execute("COMMIT")
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
-            db.execute("PRAGMA journal_mode=WAL")
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)  # Two openers can contend while first switching to WAL.
             yield db
         finally:
             db.close()
@@ -360,15 +396,17 @@ class GraphStore:
             db.execute("BEGIN IMMEDIATE")
             try:
                 now = self.clock()
-                row = db.execute("SELECT lease_owner, lease_token, lease_until FROM goals WHERE id=?",
+                row = db.execute("SELECT lease_owner, lease_token, lease_until, idle_since FROM goals WHERE id=?",
                                  (goal,)).fetchone()
                 if row is None:
                     raise KeyError(f"no goal {goal!r}")
-                if row["lease_owner"] and row["lease_until"] is not None and row["lease_until"] > now:
+                if row["lease_owner"] is not None and row["lease_until"] is not None and row["lease_until"] > now:
                     raise LeaseHeld(f"goal {goal} is leased until {row['lease_until']:.0f}")
                 token = row["lease_token"] + 1
-                db.execute("UPDATE goals SET lease_owner=?, lease_token=?, lease_until=?, updated=? WHERE id=?",
-                           (owner, token, now + ttl, now, goal))
+                idle_since = row["lease_until"] if row["lease_owner"] is not None else row["idle_since"]
+                idle = max(0.0, now - idle_since) if idle_since is not None else 0.0
+                db.execute("UPDATE goals SET lease_owner=?, lease_token=?, lease_until=?, updated=?, "
+                           "idle=idle+?, idle_since=NULL WHERE id=?", (owner, token, now + ttl, now, idle, goal))
                 db.execute("INSERT INTO node_events (goal, node, ts, kind, data) VALUES (?,?,?,?,?)",
                            (goal, "", now, "claim", _dump({"token": token})))
                 db.execute("COMMIT")
@@ -376,6 +414,26 @@ class GraphStore:
                 db.execute("ROLLBACK")
                 raise
         return Fence(goal, owner, token)
+
+    def release(self, fence: Fence) -> None:
+        """Give up a current lease and start the idle clock."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            db.execute("UPDATE goals SET lease_owner=NULL, lease_until=NULL, idle_since=? "
+                       "WHERE id=? AND lease_owner=? AND lease_token=? AND lease_until>?",
+                       (now, fence.goal, fence.owner, fence.token, now))
+            db.execute("COMMIT")
+
+    def request_cancel(self, goal: str) -> bool:
+        """Record the first request and report whether the goal can still be cancelled."""
+        with self._db() as db:
+            terminal = tuple(sorted(GOAL_TERMINAL))
+            placeholders = ",".join("?" for _ in terminal)
+            cursor = db.execute(
+                f"UPDATE goals SET cancel_requested=COALESCE(cancel_requested, ?) "
+                f"WHERE id=? AND phase NOT IN ({placeholders})", (self.clock(), goal, *terminal))  # noqa: S608
+            return cursor.rowcount == 1
 
     def _check(self, db: sqlite3.Connection, fence: Fence, now: float) -> None:
         cursor = db.execute("UPDATE goals SET updated=? WHERE id=? AND lease_owner=? AND lease_token=?",
@@ -387,13 +445,20 @@ class GraphStore:
             raise LeaseLost(f"goal {fence.goal}: lease expired")
 
     @contextmanager
-    def transaction(self, fence: Fence) -> Iterator[Tx]:
-        """One ``BEGIN IMMEDIATE`` critical section after a fence check. Keep it short: never around a model call."""
+    def transaction(self, fence: Fence, *, after_cancel: bool = False) -> Iterator[Tx]:
+        """One ``BEGIN IMMEDIATE`` critical section after a fence check. Keep it short: never around a model call.
+
+        Refused with ``CallCancelled`` once a cancel request is recorded, so the runner decides nothing after it.
+        ``after_cancel`` is for what a cancelled goal still needs: the lease check, repair, parking, the cancel itself.
+        """
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 now = self.clock()
                 self._check(db, fence, now)
+                requested = db.execute("SELECT cancel_requested FROM goals WHERE id=?", (fence.goal,)).fetchone()[0]
+                if requested is not None and not after_cancel:
+                    raise CallCancelled(f"goal {fence.goal}: cancelled by request")
                 yield Tx(self, db, fence, now)
                 db.execute("COMMIT")
             except BaseException:
@@ -401,7 +466,7 @@ class GraphStore:
                 raise
 
     def check(self, fence: Fence) -> None:
-        with self.transaction(fence):
+        with self.transaction(fence, after_cancel=True):
             pass
 
     def renew(self, fence: Fence, ttl: float) -> None:

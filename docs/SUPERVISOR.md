@@ -1,9 +1,8 @@
 # Supervisor: deterministic goal execution
 
 Status: design, approved for implementation slice by slice (2026-12-22). Slices run one at a time
-(§12). Nothing here is implemented yet unless a slice says so. **S1a is implemented** (serial static
-graph runner, coding backend only): see "S1a: implemented, with deviations" before the resolved
-review issues.
+(§12). Nothing here is implemented yet unless a slice says so. **S1a** adds the serial coding runner.
+**S1b, part A** adds cancellation. See the implementation notes before the resolved review issues.
 
 ## Guiding principle
 
@@ -104,9 +103,10 @@ EventStore `inbox` and `claim()` are unchanged. The supervisor never consumes in
 ```sql
 goals(id PK, spec, status, phase, graph, graph_hash, graph_version, approved_hash, approval_id,
       approval_mode, base_sha, verified_head, budget, usage, baseline, inflight_estimate,
-      cancel_requested INT, wake_at, created, updated, lease_owner, lease_token INT, lease_until)
+      cancel_requested REAL, idle REAL, idle_since REAL, wake_at, created, updated,
+      lease_owner, lease_token INT, lease_until)
 nodes(goal, id, idx, version, kind, backend, role, spec, params, replaces, status, attempt INT,
-      escalated INT, idem_key, result, checkpoint, pid, pgid,
+      escalated INT, idem_key, result, checkpoint, pid, pgid, pid_start TEXT,
       lease_owner, lease_token INT, lease_until, started, ended,
       PRIMARY KEY(goal,id))
 edges(goal, src, dst, kind /*dep|overlap|replaces*/, PRIMARY KEY(goal,src,dst,kind))
@@ -141,12 +141,10 @@ spans(id PK, parent, trace, goal, node, attempt, name, kind, role, model, start,
 - The supervisor holds the goal lease, renewed by a heartbeat every 60 s.
 - **If a renewal fails,** the supervisor kills the process groups of all its recorded children,
   stops dispatching, and exits without writing any status. The goal's new owner reconciles.
-- **Only `ah goal resume <id>` (or its job) reclaims a goal,** and only when the lease has expired.
-  Starting a different goal never reclaims another goal.
-- **On reclaim, for every node in `running` or `verifying`:**
-  1. If its recorded `pgid` is still alive, SIGTERM it, wait up to 30 s, then SIGKILL.
-  2. Bump the token, then reconcile through the node's backend (§4 for coding) before deciding to
-     resume or discard.
+- `ah goal resume <id>` and `ah goal cancel <id>` can claim a released or expired lease.
+- On reclaim, the new owner bumps the token. For each `running` node, it checks the process start time
+  before sending SIGTERM to the recorded model process group. After 5 s it sends SIGKILL if the group
+  is still there. Then recovery can continue.
 - **Integrator lock** = the goal lease plus `fcntl.flock` on `state/wt/<goal>/.ah-int.lock`. It is
   not a threading lock.
 
@@ -747,9 +745,9 @@ Per-worktree tests are a pre-check only. The candidate merged state is what gets
 | Scope growth / `proposed_changes` | `scope` / report | Validated and shown to the human (§8.1). |
 | Merge conflict / integration test failure | §7 | Resolve node or fix node (each counts in `max_nodes_total`), then `needs_human`. |
 | Dependency failed for good | scheduler | Dependents → `skipped`; goal → `partial`. |
-| Stale worker / lost lease | fencing token | Write rejected (`LeaseLost` / `stale_write`); stale process groups killed on reclaim. |
-| Cancel | `ah goal cancel` / MCP | 1. Set the durable `goals.cancel_requested`. 2. The supervisor's SIGTERM handler (also installed for job cancel) sets the flag, `killpg`s every recorded child group, then writes the node and goal status. 3. Effects stay. |
-| Crash | lease expiry | `ah goal resume`: kill live recorded pgids, bump tokens, run the integrator recovery (§7.2), reconcile attempts through the backend (§4), re-run only nodes with no verified receipt. |
+| Stale worker / lost lease | fencing token | Stop the active call or test. Fencing rejects state writes. |
+| Cancel | `ah goal cancel` | Save the request, stop work, drop the in-progress merge and record cancellation. |
+| Crash | lease expiry | `ah goal resume` claims first, stops matching stale model groups, then runs recovery. |
 
 ### 8.1 Graph changes after approval
 
@@ -805,7 +803,7 @@ approval), and enforced by the scheduler:
 | `max_executor_rounds` | 6 | Across all nodes |
 | `max_review_rounds` | 2 per node, 6 per goal | Code review rounds, plan review revisions counted separately by `plan_rounds` |
 | `max_escalations` | 1 per node, 2 per goal | |
-| `max_wall_time` | 3 h | Includes parked time only if `[supervisor] budget_counts_parked = true` |
+| `max_wall_time` | 3 h | Excludes time between release or lease expiry and the next claim |
 | `max_tokens` | config, or estimate × 1.5 | `tokens_quota` units; enforced only when measurable (Codex `--json` usage). Otherwise recorded as "unmeasured" in `limitations`. |
 
 A node that always fails stops at a budget limit. Defaults are recalibrated from S1/S2 data.
@@ -961,8 +959,8 @@ Rules:
 S1a is the serial runner of S1 without the items that belong to later slices: `ah orchestrate
 --graph FILE [--dry-run] [--approve HASH]`, `ah goal status|resume`, `core/graph.py`,
 `backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
-Not in S1a (seams only): cancel and pgid kill-on-reclaim, quota checkpoint, the crash-injection
-suite, integrity flags, the sanitised report, resolve nodes and escalation (S4), decomposition (S2),
+S1b, part A adds cancel and process cleanup on reclaim. Still pending: quota checkpoint, the full
+crash-injection suite, integrity flags, the sanitised report, resolve nodes and escalation (S4), decomposition (S2),
 the scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
 against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
 remain the actual guards.
@@ -1073,6 +1071,27 @@ Deviations from the design above:
 - **Lease options.** `[supervisor] heartbeat_seconds` must be positive and less than `lease_seconds`
   (checked at start and resume). The supervisor renews the lease from the claim through the goal baseline
   and the rest of the run. Any renewal error stops the runner and cancels a running test.
+
+## S1b, part A: implemented
+
+- `ah goal cancel <id>` saves the first request time for an unfinished goal. The runner checks for it
+  every second. The command waits up to 30 s for a live owner, or claims the goal and stops it itself
+  if the lease is free. If it times out, the request stays saved.
+- Once the request is saved, the store refuses the runner's transactions, so nothing is decided after
+  it. Exceptions are the lease check, repair of the integration worktree, parking and the cancel itself.
+- The owner stops active tests and model calls. Codex and Claude kill and reap their process groups
+  and record cancelled calls with whatever usage they reported. API roles check at agent events.
+  Losing the lease stops work and leaves the goal state for the next owner.
+- The owner records cancelled nodes and running attempts, using the usage saved in each run.
+  Recovery drops the unfinished merge where possible. Worktrees, branches and verified merges stay.
+  A sandbox quarantine parks the goal with the request saved. After the quarantine is released,
+  `resume` applies the request before running anything.
+- A sandbox quarantine or SIGTERM during the goal baseline keeps the goal. `resume` runs the baseline.
+- The runner tries to release its lease when it stops. The wall-time budget skips the time from
+  release or expiry to the next claim. On reclaim, only a running node's process with a matching
+  start time is signalled. It gets SIGTERM, then SIGKILL after up to 5 s.
+- Deviation from the original design. SIGTERM stops the runner, releases its lease and leaves the
+  goal resumable. Use `ah goal cancel` to cancel the goal.
 
 ## Resolved review issues
 

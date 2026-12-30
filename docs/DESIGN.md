@@ -771,8 +771,8 @@ coding backend only.
 - Each node is `pipeline.execute` on an attempt branch (`write_git=False`, so the agent has no write
   access to `.git`), merged by `integrate.py` into `<branch_prefix><goal>` only after its tests pass
   on the merged tree. The base branch and `merge_locally` are never touched.
-- `ah goal status <id> [--json]` and `ah goal resume <id>` show or continue a goal. There is no
-  `cancel` yet.
+- `ah goal status <id> [--json]`, `ah goal resume <id>` and `ah goal cancel <id>` show, continue or
+  cancel a goal.
 - The goal baseline, node tests, integration and final verification use the sandbox (H12). With a test
   command and no working sandbox, the coding node ends `env_blocked` before any model call, even when
   `[tests] baseline = false`. A quarantine halts the goal until the record is released with `ah quarantine`
