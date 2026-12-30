@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import budget, gitops, integrate, pipeline
+from . import budget, gitops, integrate, pipeline, redact
 from .backends import get_backend
 from .config import Settings
 from .core import graph as g
@@ -816,8 +816,9 @@ class Supervisor:
                           "reviewed": attempt.get("reviewed")})
         worktree, branch = integrate.integration_names(self.settings, goal)
         pipeline.Run.new(self.settings, goal).meta(
-            id=goal, kind="goal", worktree=str(worktree), branch=branch, base=row["base_sha"], task=row["spec"][:2000],
-            status=row["phase"], reason=row["status"], nodes=nodes, **row["delivery"])
+            id=goal, kind="goal", worktree=str(worktree), branch=branch, base=row["base_sha"],
+            task=redact.clip(row["spec"], 2000), status=row["phase"], reason=row["status"], nodes=nodes,
+            **row["delivery"])
         return pipeline.load_run(self.settings, goal)
 
     def delivery(self, goal: str, *, merging: bool = False) -> dict[str, Any]:

@@ -1149,7 +1149,10 @@ Deviations from the design above:
   --post` and the service, and the commit messages the service writes from a chat or a fixer's answer.
 - `ah clean <goal>` removes the integration worktree under the rules for a run. A goal that has not ended is
   refused.
-- `ah merge` aborts a merge that fails. The user's checkout used to be left inside it.
+- `ah merge` aborts a merge that fails. The user's checkout used to be left inside it. It refuses when the user
+  has a merge in progress there.
+- A commit that appears on the branch while `ah ship` waits for the checks stops it. A merge by policy names the
+  commit that was pushed.
 - Deviations from §7:
   - `--merge auto` on the command line works for a goal as for a run, not only `git.merge` of the user layer.
   - Account names are not searched for in the text of a model: a name can be a common word. The harness

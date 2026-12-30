@@ -1,12 +1,13 @@
 """Shipping with local git transport and a stateful GitHub CLI fake."""
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from agent_harness import engines, pipeline, ship
+from agent_harness import engines, pipeline, redact, ship
 from conftest import TAMPER_MODES, commit, git, make_run, tamper_git_dir
 
 URL = "https://github.com/example/project/pull/1"
@@ -189,10 +190,49 @@ def test_public_text_only_shortens_whole_paths(settings, monkeypatch):
     worktree = settings.state_dir / "wt" / "run-1"
     for text, public in ((f"in {worktree}", "in ."), (f"'{root}'", "'.'"), (f"{home}: x", "~: x"),
                          (f"{root}-old/x", f"~/{root.name}-old/x"), (f"{home}-b/x", f"{home}-b/x"),
+                         (f"{root}.old/x", f"~/{root.name}.old/x"), (f"see {root}.", "see .."),
+                         (f"\\n{root}/x", "\\nx"),
+                         (f"/tmp/claude/{re.sub('[^A-Za-z0-9]', '-', str(root))}/x", f"/tmp/claude/~-{root.name}/x"),
                          ("src/app.py and /usr/bin/git", "src/app.py and /usr/bin/git")):
         assert ship.public_text(settings, text) == public
     monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: Path("/")))  # a container: not every path is private
     assert ship.public_text(settings, "/usr/bin/git") == "/usr/bin/git"
+    monkeypatch.setattr(ship.Path, "home", classmethod(lambda cls: Path("/root")))
+    assert ship.public_text(settings, "/root/x src/root/x as-root") == "~/x src/root/x as-root"
+
+
+def test_a_cut_never_leaves_half_a_word():
+    assert redact.clip("one two", 7) == "one two"
+    assert redact.clip("see /Users/somebody/x now", 12) == "see "
+    assert redact.clip("at /Users/somebody/x now", 12, tail=True) == " now"
+    assert pipeline._test_summary("x" * 100 + "/Users/somebody/" + "y" * 290 + " broke", 1) == "broke"
+
+
+@pytest.mark.parametrize("meta,says", [
+    ({"status": "ready"}, ""),
+    ({"status": "quota"}, "**Not finished:** the run ended with status quota\n"),
+    ({"status": "changes", "outcome": {"open_issues": [{"file": "a.py", "problem": "wrong value"}]}},
+     "**Not finished:** the run ended with status changes\n- open: a.py: wrong value\n"),
+])
+def test_the_pull_request_says_when_the_run_did_not_finish(meta, says):
+    body = ship.pr_body({"id": "x", "branch": "b", "tests_status": "passed", **meta})
+    assert ("Not finished" in body) == bool(says) and says in body
+
+
+def test_a_commit_that_appears_while_the_checks_run_is_not_pushed(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+    checks = ship.wait_for_checks
+
+    def wait(worktree, pr):
+        commit(worktree, "late.py")
+        return checks(worktree, pr)
+
+    monkeypatch.setattr(ship, "wait_for_checks", wait)
+    monkeypatch.setattr(ship, "run_role", lambda *args, **kwargs: pytest.fail("a model was called"))
+    with pytest.raises(ship.ShipError, match="moved while the checks ran"):
+        ship.ship(settings, meta)
+    assert "late.py" not in git(settings.root, "ls-tree", "--name-only", f"origin/{meta['branch']}")
 
 
 @pytest.mark.parametrize("unusable", [False, True])

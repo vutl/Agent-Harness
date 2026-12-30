@@ -1443,6 +1443,9 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
             raise GitError(f"main checkout is on {current!r}, not {target!r}")
         if git("status", "--porcelain", "--untracked-files=no", SUBMODULES_SKIP, cwd=root):
             raise GitError("main checkout has uncommitted changes to tracked files")
+        # A merge of the user's own can leave no change to see; the abort below would throw it away.
+        if git("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=root, check=False):
+            raise GitError("main checkout has a merge in progress")
         merge_base = git("merge-base", "--end-of-options", target, branch, cwd=root)
         problems = unsafe_changes(settings, root, merge_base, branch)
         risky = local_paths_at_risk(settings, branch, merge_base)

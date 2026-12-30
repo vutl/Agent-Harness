@@ -1440,6 +1440,18 @@ def test_a_chat_pull_request_names_no_path_of_this_machine(chat_service, remote,
     assert str(repo.parent) not in Path(created[created.index("--body-file") + 1]).read_text()
 
 
+def test_a_long_first_line_is_masked_before_it_is_cut(chat_service, repo):
+    svc = chat_service
+    start = "x" * 60  # the cut at 72 falls into the path
+    serve.send(svc.settings, f"{start} {repo}/app.py needs work", "web-10")
+    while svc.tick():
+        pass
+    serve.request_ship(svc.settings, "web-10")
+    svc.tick()
+    [approval] = svc.store.approvals()
+    assert approval["detail"]["title"] == f"{start} app.py needs work"[:72]
+
+
 def test_the_commit_of_a_ci_fix_names_no_path_of_this_machine(service):
     def fixer(worktree, task):
         (worktree / "app.py").write_text("VALUE = 2\n")
