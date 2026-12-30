@@ -980,31 +980,30 @@ class Supervisor:
         unresolved = [node for node in nodes if node["status"] != g.DONE and node["id"] not in replaced]
         with self.store.transaction(fence) as tx:
             tx.set_phase(g.FINAL_VERIFY)
-        if not any(node["status"] == g.DONE for node in nodes):
+        done = [node for node in nodes if node["status"] == g.DONE]
+        if not done:
             self._end(fence, g.GOAL_FAILED, "no node was merged")
             return
-        goal = self.store.goal(fence.goal)
-        if goal["verified_head"] == goal["base_sha"]:  # only reports: the code is what it was
-            missing = "; ".join(f"{node['id']}:{node['status']}" for node in unresolved)
-            self._end(fence, g.PARTIAL if missing else g.READY, missing or "reports only, nothing was changed")
-            return
-        outcome, summary = integrate.final_verify(ctx)
-        changed = self._changed_tests(fence.goal, ctx.worktree)
-        self._alive(fence)
-        with self.store.transaction(fence) as tx:
-            tx.set_goal(delivery={**tx.goal()["delivery"], "tests_status": outcome.replace("_", " "),
-                                  "tests_summary": summary, "changed_tests": changed})
         reasons = [f"{node['id']}:{node['status']}" for node in unresolved]
-        if outcome != "passed":
-            reasons.append(f"final_tests:{outcome}")
-        if unaccepted := sum(not item["accepted"] for item in changed):
-            reasons.append(f"tests_changed:{unaccepted}")
+        good = "reports only, nothing was changed"
+        if any(get_backend(node["backend"]).commits for node in done):
+            good = "final tests passed"
+            outcome, summary = integrate.final_verify(ctx)
+            changed = self._changed_tests(fence.goal, ctx.worktree)
+            self._alive(fence)
+            with self.store.transaction(fence) as tx:
+                tx.set_goal(delivery={**tx.goal()["delivery"], "tests_status": outcome.replace("_", " "),
+                                      "tests_summary": summary, "changed_tests": changed})
+            if outcome != "passed":
+                reasons.append(f"final_tests:{outcome}")
+            if unaccepted := sum(not item["accepted"] for item in changed):
+                reasons.append(f"tests_changed:{unaccepted}")
         if any(node["status"] == g.NEEDS_HUMAN for node in unresolved):
             self._end(fence, g.GOAL_NEEDS_HUMAN, "; ".join(reasons))
         elif reasons:
             self._end(fence, g.PARTIAL, "; ".join(reasons))
         else:
-            self._end(fence, g.READY, "final tests passed")
+            self._end(fence, g.READY, good)
 
     def _end(self, fence: g.Fence, phase: str, status: str) -> None:
         with self.store.transaction(fence) as tx:

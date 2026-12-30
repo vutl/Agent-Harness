@@ -1284,7 +1284,8 @@ ends with the command that starts it, `ah orchestrate --graph <run>/graph.json -
 - **A goal that only reads** runs no tests, ends `ready` with the branch at its base commit, and has nothing to ship.
 - **Write sets are a limit** (`verifiers.outside`). A round whose branch changes a file outside the node's write set
   gets a blocking finding, and an attempt that keeps it is not merged. A `fix` node may change what any node of the
-  goal may: the failure can be in a file of another one.
+  goal may: the failure can be in a file of another one. New files that the harness's own test runs leave are removed,
+  so they do not count as the worker's; ignored files stay.
 - What the check does not do: it cannot tell whether a quote means what the text says, and it does not see numbers
   written as words. The approval of the graph and the review of the code that used a claim remain.
 - Deviations from §4, §5 and §6:

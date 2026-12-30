@@ -1253,6 +1253,8 @@ def test_untracked_artifact_from_the_baseline_run_does_not_block_the_goal(repo, 
     supervisor, goal, row = run_goal(settings, TWO)
     assert row["phase"] == "ready", (row["phase"], row["status"])
     assert len(roles.executors) == 2
+    # What the tests left behind is neither a change outside a write set nor part of the result.
+    assert git(repo, "diff", "--name-only", row["base_sha"], row["verified_head"]).split() == ["a/mod.py", "b/mod.py"]
 
 
 def test_integration_failure_that_leaves_artifacts_still_creates_the_fix_node(repo, isolated_home, monkeypatch):

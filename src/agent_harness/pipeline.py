@@ -1065,6 +1065,15 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             run.log(f"tests BLOCKED — {reason}; not running the executor")
             return conclude("blocked")
 
+    def run_tests_here(log: Path, **extra: Any) -> Any:
+        """Run the tests in the worktree. Under a write set the new files they leave are removed: the next commit
+        would count them as the worker's."""
+        before = gitops.untracked(worktree) if write_set is not None else []
+        result = run_tests(settings, worktree, log, tests_override, **extra, **test_kwargs)
+        if write_set is not None and outcome_of(result) in ("passed", "failed"):
+            gitops.clean_untracked(settings, worktree, spare=before)
+        return result
+
     # Failures already on the base are not this change's to fix; agents told to
     # "make the suite pass" otherwise rewrite unrelated tests or fixtures.
     baseline: set[str] = set()
@@ -1090,7 +1099,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                 base_result = _sample_baseline_on_base(settings, baseline_base, base_log, tests_override, **test_kwargs)
             else:
                 phase = {"phase": "baseline"} if sandbox_tests else {}
-                base_result = run_tests(settings, worktree, base_log, tests_override, **phase, **test_kwargs)
+                base_result = run_tests_here(base_log, **phase)
                 checked_tree = True
             _check_test_cancel(cancel)
             base_passed, base_summary = base_result
@@ -1184,7 +1193,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             stage_and_commit(settings, worktree, f"harness {run.id}: round {round_number}", run)
         point = {}
         test_log = run.dir / f"tests.r{round_number}.log"
-        test_result = run_tests(settings, worktree, test_log, tests_override, **test_kwargs)
+        test_result = run_tests_here(test_log)
         _check_test_cancel(cancel)
         passed, summary = test_result
         outcome = outcome_of(test_result)

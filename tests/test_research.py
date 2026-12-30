@@ -137,7 +137,7 @@ def test_a_claim_counts_when_its_quote_is_there(limits, change, ref):
 
 
 @pytest.mark.parametrize("change,why", [
-    ({"quote": "TIMEOUT = 3"}, "the quote is not in limits.py"),        # a number is not cut
+    ({"quote": "TIMEOUT = 3", "text": "x"}, "the quote is not in limits.py"),  # a number is not cut
     ({"quote": "TIMEOUT = 99", "text": "x"}, "the quote is not in limits.py"),
     ({"quote": "IMEOUT = 30"}, "the quote is not in limits.py"),
     ({"text": "A call ends after 45 seconds."}, "45 is in the text but not in the quote"),
@@ -233,6 +233,7 @@ def test_a_goal_can_be_a_question(repo, isolated_home, limits, monkeypatch, caps
     with pytest.raises(StartRefused, match=f"changed nothing.*ah goal report {goal}"):
         boss.delivery(goal)
 
+    capsys.readouterr()
     assert cli.main(["goal", "report", goal]) == 0
     out = capsys.readouterr().out
     assert "- A call ends after 30 seconds.\n  file:limits.py:2: TIMEOUT = 30" in out and "\x1b" not in out
@@ -257,6 +258,13 @@ def test_an_empty_quota_parks_a_reader_like_a_coder(sup_settings, limits, monkey
     assert boss.store.goal(goal)["phase"] == "ready" and now[0] == 1100
     assert roles.order == ["scout look", "scout look", "executor a", "reviewer a"]
     assert boss.store.node(goal, "look")["attempt"] == 1
+
+
+def test_a_report_does_not_hide_the_work_that_waits_for_a_person(sup_settings, limits, monkeypatch):  # noqa: F811
+    Readers(monkeypatch, lambda cwd: (cwd / "other.py").write_text(f"X = '{cwd.name}'\n"), look=[report(claim())])
+    boss, goal, row = run_goal(sup_settings, LOOK_THEN_CODE)
+    assert [node["status"] for node in boss.store.nodes(goal)] == ["done", "needs_human"]
+    assert row["phase"] == "needs_human" and row["verified_head"] == row["base_sha"]
 
 
 def test_a_finished_answer_is_not_asked_for_again(sup_settings, limits, monkeypatch):  # noqa: F811

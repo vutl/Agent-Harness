@@ -222,7 +222,7 @@ def test_goal_verbs(cli_repo):
     goal_parser = next(action for action in cli.build_parser()._subparsers._group_actions[0].choices.values()
                        if action.prog.endswith(" goal"))
     verbs = set(next(a for a in goal_parser._actions if a.dest == "goal_command").choices)
-    assert verbs == {"status", "resume", "cancel"}
+    assert verbs == {"status", "resume", "cancel", "report"}
     for verb in ("extend", "retry", "skip"):
         with pytest.raises(SystemExit):
             ah("goal", verb, "g1")

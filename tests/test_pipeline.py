@@ -965,7 +965,7 @@ def test_blocked_only_stops_execute_when_asked(settings, monkeypatch):
     calls.clear()
     node = {"role": "executor", "spec": {"task": "add a test runner"}, "params": {"write_set": ["run_tests.sh"]}}
     outcome = get_backend("coding").run(settings, node, run=pipeline.Run.new(settings, "boot-node"), plan="p",
-                                        max_rounds=1, base_ref="HEAD")
+                                        max_rounds=1, base_ref="HEAD", given={})
     assert outcome.status == "blocked" and outcome.tests_status == "blocked" and calls == []
 
 
