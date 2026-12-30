@@ -6,7 +6,7 @@ building blocks (inbox, timers, outbox, approvals and a worker). It has no depen
 Python standard library (3.11+).
 
 ```bash
-pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.6.1"
+pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.7.0"
 ```
 
 Import from `agent_harness.core` only. The names listed on this page are the stable API (see
@@ -207,10 +207,17 @@ print(result.stop, result.text)
   - a minor release may add names or keyword arguments;
   - removing or renaming a name, or changing what it does, needs a minor release and an entry
     below.
-- Pin a tag (`@v0.6.1`) in applications.
+- Pin a tag (`@v0.7.0`) in applications.
 
 ### Changes
 
+- **0.7.0.** `ah orchestrate`, `ah goal resume` and `ah serve` run tests in the macOS sandbox, as `ah do` does since
+  0.6.0. Before, their tests were always `blocked`. The core API is unchanged. What to know when you upgrade:
+  - No approval and no opt-in is needed, and none selects the host: only `ah do --host-tests` runs tests there.
+  - On Linux their tests are still `blocked`.
+  - If test processes may still run, a goal is `halted`. Release its worktree with `ah quarantine`, then run
+    `ah goal resume <id>`.
+  - `ah serve` commits a CI fix before it tests it. SIGTERM stops the service after the current batch.
 - **0.6.1.** Fixes; the core API is unchanged.
   - A new test failure could pass as one the base branch already had. Failures are now compared by their full name, and
     only when the names add up to the test runner's totals. A run whose output does not name every failure (pytest with
