@@ -363,7 +363,7 @@ def test_findings_come_from_the_commits_and_are_stable(repo, monkeypatch):
     [other] = integrity.weakened(repo, "HEAD~2")
     assert other["id"] != found["id"]
     monkeypatch.setattr(integrity, "MAX_BYTES", 10)
-    [first], [second] = integrity.weakened(repo, "HEAD~1", "HEAD~1"), integrity.weakened(repo, "HEAD~1")
+    [first], [second] = integrity.weakened(repo, "HEAD~2", "HEAD~1"), integrity.weakened(repo, "HEAD~1")
     assert first["kind"] == second["kind"] == "not_compared" and first["id"] != second["id"]
 
 
