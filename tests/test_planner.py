@@ -29,7 +29,7 @@ def run(settings):
 
 
 def item(node_id="one", **extra):
-    return {"id": node_id, "task": f"do {node_id}", "done_when": "its tests pass", "deps": [],
+    return {"id": node_id, "kind": "code", "task": f"do {node_id}", "done_when": "its tests pass", "deps": [],
             "write_set": [f"src/{node_id}.py"], "size": "s", **extra}
 
 
