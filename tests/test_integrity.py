@@ -140,18 +140,16 @@ def test_javascript_is_compared_as_text(old, new, expected):
 
 @pytest.mark.parametrize("path,before,after,found", [
     ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = [\n  "-ra",\n]\n[project]\nname = "x"\n',
-     '[tool.pytest.ini_options]\naddopts = [\n  "-ra",\n  "--deselect=tests/test_x.py::test_a",\n]\n[project]\nname = "x"\n',
-     True),
+     '[tool.pytest.ini_options]\naddopts = [\n  "-ra",\n  "--deselect=test_x.py",\n]\n[project]\nname = "x"\n', True),
     ("pyproject.toml", '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', '[tool.pytest.ini_options]\n', True),
     ("pyproject.toml", '[project]\nname = "x"\n[tool.ruff]\nline-length = 1\n',
      '[project]\nname = "y"\n[tool.ruff]\nline-length = 2\n', False),
-    ("pyproject.toml", '[project]\nname = "x"\n', '[project]\nname = "x"\n[tool.pytest.ini_options]\nminversion = "8"\n',
-     False),
+    ("pyproject.toml", '[project]\n', '[project]\n[tool.pytest.ini_options]\nminversion = "8"\n', False),
     ("pytest.ini", "", "[pytest]\naddopts = -k fast\n", True),
     (".agent-harness/config.toml", '[tests]\ncommand = "pytest"\n', '[tests]\ncommand = "pytest || true"\n', True),
     ("conftest.py", "import pytest\n", "import pytest\ncollect_ignore = ['test_x.py']\n", True),
     ("conftest.py", "import pytest\n", "import pytest\n\n\n@pytest.fixture\ndef test_data():\n    return 1\n", False),
-    ("package.json", '{"scripts": {\n"test": "vitest run"\n}}', '{"scripts": {\n"test": "vitest run || true"\n}}', True),
+    ("package.json", '{\n"test": "vitest run"\n}', '{\n"test": "vitest run || true"\n}', True),
     ("package.json", '{\n"vitest": "^1.2.0"\n}', '{\n"vitest": "^1.3.0"\n}', False),
     (".github/workflows/ci.yml", "runs-on: ubuntu-latest\n- run: pytest\n",
      "runs-on: ubuntu-22.04\n- run: pytest\n  continue-on-error: true\n", True),
@@ -174,7 +172,7 @@ def test_findings_come_from_the_commits_and_are_stable(repo, monkeypatch):
     test.write_text("not what was committed")
     [found] = integrity.weakened(repo, "HEAD~1")
     assert found["file"] == "tests/test_x.py" and found["test"] == "TestMore::test_total"
-    assert found["before"] == "assert _ == 3".replace("_", "result") and found["after"] == "assert result >= 3"
+    assert found["before"] == "assert result == 3" and found["after"] == "assert result >= 3"
     assert integrity.weakened(repo, "HEAD~1") == [found] and integrity.weakened(repo, "HEAD") == []
     test.write_text(BASE.replace("== LIMIT", ">= 2"))
     git(repo, "commit", "-qam", "weaker still")
@@ -238,7 +236,7 @@ class Reviewer:
 
 def execute(settings, rounds):
     run = pipeline.Run.new(settings, "changed")
-    outcome = pipeline.execute(settings, run=run, task="task", plan="plan", max_rounds=rounds)
+    outcome = pipeline.execute(settings, run=run, task="task", plan="plan", executor="executor", max_rounds=rounds)
     return outcome, pipeline.load_run(settings, "changed")
 
 
@@ -279,15 +277,16 @@ def test_a_reason_lets_the_change_through_and_is_kept(tested, monkeypatch):
     [item] = meta["changed_tests"]
     assert item["accepted"] is True and item["reason"] == "the task sets VALUE to 2"
     body = ship.pr_body({**meta, "id": "changed"})
-    assert ("Changed tests:\n\n- `test_value.py::test_value` assert_changed: `assert VALUE == 1` → `assert VALUE == 2`. "
-            "Reviewer: the task sets VALUE to 2\n") in body
+    assert ("Changed tests:\n\n- `test_value.py::test_value` assert_changed: "
+            "`assert VALUE == 1` → `assert VALUE == 2`. Reviewer: the task sets VALUE to 2\n") in body
 
 
 def test_without_a_finding_the_review_is_what_it_was(tested, monkeypatch):
     def review():
         roles = Reviewer(monkeypatch, [{"app.py": "VALUE = 1\n", "test_more.py": GOOD}], None)
         run = pipeline.Run.new(tested, None)
-        assert pipeline.execute(tested, run=run, task="task", plan="plan", max_rounds=0).status == "ready"
+        outcome = pipeline.execute(tested, run=run, task="task", plan="plan", executor="executor", max_rounds=0)
+        assert outcome.status == "ready"
         [prompt], [schema] = roles.prompts, roles.schemas
         return prompt.replace(run.id, "run"), schema
 

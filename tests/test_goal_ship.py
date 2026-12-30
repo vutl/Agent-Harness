@@ -4,6 +4,7 @@ import json
 import sqlite3
 
 import pytest
+from test_integrity import GOOD, WEAK, Reviewer
 from test_ship import URL, Github, sent
 from test_supervisor import (  # noqa: F401  (sup_settings: a fixture used by name)
     Roles,
@@ -16,6 +17,7 @@ from test_supervisor import (  # noqa: F401  (sup_settings: a fixture used by na
 )
 
 from agent_harness import cli, engines, integrate, pipeline, ship
+from agent_harness.supervisor import Supervisor
 from conftest import commit, git
 
 pytestmark = pytest.mark.usefixtures("stand_in_sandbox")
@@ -137,6 +139,28 @@ def test_agent_configuration_that_appeared_during_the_goal_is_not_shipped(finish
     (worktree / ".mcp.json").write_text("{}")
     assert cli.main(["ship", goal]) == 1
     assert ".mcp.json" in capsys.readouterr().err and pushed(github) == []
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_a_changed_test_reaches_the_pull_request_with_its_reason(repo, sup_settings, github, monkeypatch,  # noqa: F811
+                                                                 known):
+    """``known`` is false when no node's review can be found that accepted the change."""
+    (repo / "test_value.py").write_text(GOOD)
+    git(repo, "add", "test_value.py")
+    git(repo, "commit", "-qm", "test")
+    Reviewer(monkeypatch, [{"test_value.py": WEAK}], lambda ids: [
+        {"id": each, "accepted": True, "reason": "the task sets VALUE to 2"} for each in ids])
+    if not known:
+        monkeypatch.setattr(Supervisor, "_attempt_meta", lambda *args: {})
+    _supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["test_value.py"])))
+    assert (row["phase"], row["status"]) == (("ready", "final tests passed") if known else
+                                             ("partial", "tests_changed:1"))
+    assert cli.main(["ship", goal, "--merge", "auto"]) == 0
+    _title, body, _review = sent(github)
+    assert "`assert VALUE == 1` → `assert VALUE == 2`. Reviewer: " + (
+        "the task sets VALUE to 2\n" if known else "**not accepted**\n") in body
+    assert ("**Not finished:** tests_changed:1" in body) is not known
+    assert github.count("pr", "merge") == int(known)
 
 
 def test_a_ready_goal_is_merged_locally(finished, repo):

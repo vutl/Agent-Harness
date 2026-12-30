@@ -117,7 +117,8 @@ def parse_verdict(text: str, *, ok: bool = True, schema_file: Path | None = None
     if verdict is not None:
         return verdict
     return {"verdict": "revise", "issues": [finding(
-        f"invalid review: {error}", "rerun the reviewer successfully with valid verdict JSON; " + text[:500])]}
+        f"invalid review: {error}",
+        "rerun the reviewer successfully with valid verdict JSON; " + redact.clip(text, 500))]}
 
 
 def review_with_retry(call: Callable[[str], Any], review_prompt: str, *,
@@ -497,7 +498,7 @@ def _run_test_command(settings: Settings, cwd: Path, log: Path, override: str | 
 def _test_summary(output: str, code: int) -> str:
     summary = next((line for line in reversed(output.splitlines())
                     if any(word in line for word in (" passed", " failed", "Tests:", "ok ", "FAIL"))),
-                   output[-300:])
+                   redact.clip(output, 300, tail=True))
     return summary.strip() or f"exit code {code}"
 
 
@@ -912,7 +913,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     baseline_sha = (gitops.git("rev-parse", "--verify", "--end-of-options", f"{baseline_ref}^{{commit}}", cwd=root)
                     if baseline_ref is not None else None)
     git_dir = gitops.expected_git_dir(worktree)  # from the main repository's registry, never from the worktree
-    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=task[:2000], outcome=None,
+    run.meta(worktree=str(worktree), base=base, branch=resolved_branch, task=redact.clip(task, 2000), outcome=None,
              **({"git_dir": str(git_dir)} if git_dir is not None else {}))
     # What a worker or the shell reads when it starts here (.claude/, .codex/, .mcp.json, .envrc): recorded now, and
     # checked before every agent call. If it appeared or changed, the run stops: nothing the agent wrote there runs.
@@ -1137,6 +1138,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
             executor_ok, worker = point["executor_ok"], point["worker"]
         else:
             next_call("executor")
+            run.meta(reviewed=None)  # the last verdict was about other code
             result = ask(executor,
                          prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
                          add_dirs=[],  # never the common .git (engines)

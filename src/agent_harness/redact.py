@@ -45,6 +45,14 @@ _FIRST_WORD = re.compile(
     r"\A\S*(?:(?:\r?\n[A-Za-z0-9+/=]{48,}(?=\r?\n|\Z))+(?:\r?\n[A-Za-z0-9+/=]+(?=\r?\n|\Z))?)?")
 
 
+def clip(text: str, limit: int, *, tail: bool = False) -> str:
+    """The start of ``text``, or its end, without the word that the cut splits: nobody can recognise half a secret or
+    half a path afterwards."""
+    if len(text) <= limit:
+        return text
+    return re.sub(r"\A\S+", "", text[-limit:]) if tail else re.sub(r"\S+\Z", "", text[:limit])
+
+
 def _prefix_at_end(text: str, value: str) -> int:
     """Length of a prefix of value cut off at the end of text."""
     # Use the prefix table to avoid rescanning repeated text on a mismatch.

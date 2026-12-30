@@ -71,7 +71,9 @@ def push(settings: Settings, worktree: Path, branch: str) -> None:
 def _spellings(path: Path) -> str:
     """A pattern for ``path`` as it is and resolved, with or without the ``/private`` macOS has before /tmp and /var."""
     found = {str(each).removeprefix("/private") for each in (path, path.resolve())}
-    return "(?:/private)?(?:" + "|".join(re.escape(each) for each in sorted(found, key=len, reverse=True)) + ")"
+    # "/app" is also the end of "src/app"; a longer path may follow a letter (a newline written as "\\n").
+    start = r"(?<![\w.-])" if any(each.count("/") == 1 for each in found) else ""
+    return f"{start}(?:/private)?(?:{'|'.join(re.escape(each) for each in sorted(found, key=len, reverse=True))})"
 
 
 def public_text(settings: Settings, text: str) -> str:
@@ -82,8 +84,11 @@ def public_text(settings: Settings, text: str) -> str:
     if home != Path(home.anchor):
         places.append((_spellings(home), "~/"))
     for place, inside in places:
-        text = re.sub(rf"{place}(/|(?![\w-]))", lambda found, inside=inside: inside if found[1] else inside[:-1] or ".",
-                      text, flags=re.IGNORECASE)
+        text = re.sub(rf"{place}(/|(?![\w-]|\.\w))", lambda found, inside=inside: (
+            inside if found[1] else inside[:-1] or "."), text, flags=re.IGNORECASE)
+    if str(home).count("/") > 1:  # Claude Code names directories after a path: -Users-me-project
+        dashed = re.escape(re.sub(r"[^A-Za-z0-9]", "-", str(home)))
+        text = re.sub(rf"{dashed}(?![A-Za-z0-9])", "~", text, flags=re.IGNORECASE)
     return text
 
 
@@ -104,8 +109,10 @@ def pr_body(meta: dict[str, Any]) -> str:
     if changed := meta.get("changed_tests"):
         lines += ["", "Changed tests:", ""] + [
             f"- {integrity.describe(item)}. Reviewer: {item['reason'] or '**not accepted**'}" for item in changed]
-    if meta.get("status") == "partial":
-        lines += ["", f"**Not finished:** {meta['reason']}"]
+    if (status := meta.get("status")) not in (None, "ready"):
+        lines += ["", f"**Not finished:** {meta.get('reason') or f'the run ended with status {status}'}"]
+        lines += [f"- open: {issue.get('file') or 'general'}: {issue.get('problem')}"
+                  for issue in (meta.get("outcome") or {}).get("open_issues") or []]
     return "\n".join([*lines, "", f"Prepared with agent-harness, run {meta['id']}"]) + "\n"
 
 
@@ -287,6 +294,7 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
         raise ShipError("the run's branch has no commits")
     guard(settings, worktree, base)
     push(settings, worktree, branch)
+    pushed = gitops.git("rev-parse", "HEAD", cwd=worktree)
     title = public_text(settings, (run_meta.get("task") or branch).strip().splitlines()[0])[:72]
     pr = open_pr(settings, worktree, branch, title, pr_body(run_meta), run.dir / "pr-body.md")
     run.meta(pr=pr)
@@ -299,6 +307,8 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
             break
         check_agent_config(worktree, config_before, "not running the CI fixer; work kept")
         round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
+        if round_start != pushed:  # pushed with the fix, it would pass for the harness's own work
+            raise ShipError(f"{branch} moved while the checks ran; look at it and ship again")
         result = run_role(settings, executor, fix_ci_prompt(
             settings, worktree, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),
             bases=[base]),
@@ -311,7 +321,8 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
         check_agent_config(worktree, config_before, "not committing or pushing this CI fix and not running "
                            "the CI fixer again; work kept")
         stage_and_commit(settings, worktree, f"harness {run.id}: fix CI round {round_number + 1}", run)
-        run.meta(shipped_head=gitops.git("rev-parse", "HEAD", cwd=worktree))
+        pushed = gitops.git("rev-parse", "HEAD", cwd=worktree)
+        run.meta(shipped_head=pushed)
         if not result.ok:
             raise ShipError(f"CI executor failed in round {round_number + 1}; inspect {result.log_path}; work kept")
         if not gitops.branch_diff(worktree, round_start):
@@ -329,7 +340,7 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
     issues = blocking(verdict)
     run.log(f"PR review: {verdict.get('verdict')}, {len(issues)} blocking")
     if policy == "auto" and state in ("pass", "none") and approved(verdict):
-        gh("pr", "merge", pr, "--squash", "--delete-branch", cwd=worktree)
+        gh("pr", "merge", pr, "--squash", "--delete-branch", "--match-head-commit", pushed, cwd=worktree)
         run.log("merged (policy: auto)")
     else:
         run.log(f"waiting for a human to merge (policy: {policy}, CI: {state}, blocking: {len(issues)})")

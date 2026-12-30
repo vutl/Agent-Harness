@@ -85,6 +85,12 @@ ah review                          # review the checkout or worktree you are in 
 Inside Claude Code or Codex you can simply ask: *"use the harness to add rate
 limiting to the API"*; the installed skill tells the head agent how.
 
+**Changed tests need a reason.** After every round the harness compares the tests with the base: a removed or
+changed assertion, a deleted test, a new skip, a relaxed test configuration (Python by syntax tree, JavaScript
+and TypeScript as text). It lists each one in the review prompt, and the reviewer has to accept it with a reason.
+Without one the change is a blocking issue, whatever the verdict says. Accepted changes and their reasons are in
+the pull request. `[tests] integrity = false` in your user config turns this off.
+
 ## Orchestrate a task graph
 
 `ah orchestrate` runs a task graph you wrote and approved, one node at a time, on its own branch

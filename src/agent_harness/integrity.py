@@ -74,7 +74,8 @@ def _literals(scope: ast.AST, known: dict[str, ast.expr]) -> dict[str, ast.expr]
     for node in ast.walk(scope):
         if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
                 and stored[node.targets[0].id] == 1
-                and all(isinstance(part, _LITERAL) for part in ast.walk(node.value))):
+                and all(isinstance(part, _LITERAL) for part in ast.walk(node.value))
+                and ast.unparse(node.value) not in ("[]", "{}")):  # those are filled later
             found[node.targets[0].id] = _Plain(found, set()).visit(copy.deepcopy(node.value))
     return found
 

@@ -326,6 +326,19 @@ def test_a_conflict_leaves_the_checkout_as_it_was(repo, settings):
     assert not (repo / ".git" / "MERGE_HEAD").exists()
 
 
+def test_a_merge_of_the_user_is_left_alone(repo, settings):
+    worktree, _base, branch = gitops.create_worktree(settings, "other")
+    (worktree / "feature.py").write_text("y = 2\n")
+    git(worktree, "add", "feature.py")
+    git(worktree, "commit", "-qm", "feature")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "main goes on")
+    git(repo, "merge", "-q", "-s", "ours", "--no-commit", "--no-ff", branch)
+    assert git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+    with pytest.raises(gitops.GitError, match="merge in progress"):
+        gitops.merge_locally(settings, branch)
+    assert (repo / ".git" / "MERGE_HEAD").exists()
+
+
 def test_clean_branch_merges(repo, settings):
     worktree, _base, branch = gitops.create_worktree(settings, "clean")
     (worktree / "feature.py").write_text("y = 2\n")

@@ -961,8 +961,8 @@ S1a is the serial runner of S1 without the items that belong to later slices: `a
 `backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
 S1b, part A adds cancel and process cleanup on reclaim; part B adds parking for quota, the takeover of a
 finished attempt after a crash and the crash tests; part C adds `ah ship`, `ah merge` and `ah clean` for a
-goal. Still pending: integrity flags, resolve nodes and escalation (S4), decomposition (S2), the scope
-verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
+goal; part D the test integrity check. Still pending: resolve nodes and escalation (S4), decomposition (S2), the
+scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
 against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
 remain the actual guards.
 
@@ -1149,11 +1149,40 @@ Deviations from the design above:
   --post` and the service, and the commit messages the service writes from a chat or a fixer's answer.
 - `ah clean <goal>` removes the integration worktree under the rules for a run. A goal that has not ended is
   refused.
-- `ah merge` aborts a merge that fails. The user's checkout used to be left inside it.
+- `ah merge` aborts a merge that fails. The user's checkout used to be left inside it. It refuses when the user
+  has a merge in progress there.
+- A commit that appears on the branch while `ah ship` waits for the checks stops it. A merge by policy names the
+  commit that was pushed.
 - Deviations from §7:
   - `--merge auto` on the command line works for a goal as for a run, not only `git.merge` of the user layer.
   - Account names are not searched for in the text of a model: a name can be a common word. The harness
     itself never writes one there.
+
+## S1b, part D: implemented
+
+- `integrity.weakened(worktree, base, head)` compares the test files and the test configuration of two commits.
+  It reads blobs, never the worktree, and runs nothing. Findings: `test_deleted`, `assert_removed`,
+  `assert_changed`, `skip_added`, `config_changed`, `unreadable`, and `not_compared` or `more` where a limit is
+  reached. Each has an id made from its content, the test, and the old and the new text.
+- Python is compared by syntax tree. An assertion counts together with the `if`, `for`, broad `try` or
+  `suppress` around it, and with the literal that a name stands for. Cases of `parametrize` and of a loop over a
+  literal count one by one. A moved or renamed test, a renamed local variable, new assertions and new cases are
+  no finding. JavaScript and TypeScript are compared as text without comments and white space.
+- `pipeline.execute` does this for the whole branch after every round. Findings go into the review prompt, and the
+  schema asks for `changed_tests: [{id, accepted, reason}]` in the same call. The harness decides: a missing,
+  refused or empty answer is a blocking issue. An accepted id is not asked again, also after a resume. Without
+  findings, prompt and schema stay as they were.
+- The end of a goal compares its base with the verified head. A test that no node's review accepted makes the goal
+  `partial` with `tests_changed:<n>`. The pull request lists every changed test with its reason. `ah ship` does not
+  merge by policy when a CI fix changed a test that nobody was asked about.
+- `[tests] integrity` (default true) belongs to the user's configuration.
+- Deviations from §6.1:
+  - There is no stored manifest. The base commit is one: it cannot change and the goal records it.
+  - The reviewer that reads the diff answers; there is no second reviewer call.
+  - Nothing is collected or run, so `collected_drop` and `mock_added` are not detected. Neither are another input
+    for the same assertion and an expected value that a call, a fixture or a data file gives.
+  - `assert_changed` replaces `assert_weakened`: whether a change is weaker is the reviewer's question.
+  - The goal matches by test and not by id, since two nodes can change one test for two reasons.
 
 ## Resolved review issues
 

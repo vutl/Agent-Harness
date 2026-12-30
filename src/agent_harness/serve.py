@@ -312,8 +312,9 @@ class Service:
             return "unsafe"
         gitops.block_populated_gitlinks(worktree)  # a ``.git`` the fixer planted under a gitlink: blocked, not run
         # Committed before the tests, which may change the worktree: what they tested is what is offered.
-        message = ship.public_text(self.settings, f"Fix CI on PR #{pr}\n\n{summary.strip()[:2000]}")
-        refused = stage_and_commit(self.settings, worktree, message, run)
+        # Masked before it is cut, here and below: half a path is not recognised.
+        about = ship.public_text(self.settings, summary.strip())[:2000]
+        refused = stage_and_commit(self.settings, worktree, f"Fix CI on PR #{pr}\n\n{about}", run)
         if self._git("rev-parse", "HEAD", cwd=worktree) == sha:
             gitops.remove_worktree(self.settings, worktree, branch, force=True)
             self.tell("outcome", f"PR #{pr}: no fix found for the failing checks",
@@ -602,8 +603,8 @@ class Service:
             return "no worktree"
         check_chat_worktree(worktree, state)
         asks = [m.content for m in messages if m.role == "user" and m.content.strip()]
-        title = title or (asks[0].strip().splitlines()[0][:72] if asks else f"Changes from {session}")
-        title = ship.public_text(self.settings, title)  # it is the commit message too
+        title = (ship.public_text(self.settings, title or f"Changes from {session}") if title or not asks
+                 else ship.public_text(self.settings, asks[0].strip().splitlines()[0])[:72])
         run = Run.new(self.settings, prefix=f"ship-{session}-")
         refused = stage_and_commit(self.settings, worktree, title, run)
         if self._git("rev-list", "--count", f"{state['base']}..HEAD", cwd=worktree) == "0":
@@ -621,7 +622,8 @@ class Service:
         safe = run.redactor.text
         stat = safe(self._git("diff", "--stat", gitops.SUBMODULES_SEE, f"{state['base']}..HEAD", cwd=worktree))
         replies = [m.content for m in messages if m.role == "assistant" and m.content.strip()]
-        body = ((safe(replies[-1].strip())[:3000] + "\n\n" if replies else "") + f"```\n{stat}\n```\n\n{test_report}"
+        about = ship.public_text(self.settings, replies[-1].strip())[:3000] + "\n\n" if replies else ""
+        body = (f"{about}```\n{stat}\n```\n\n{test_report}"
                 + (safe(f"\n\nNot staged: {', '.join(refused)}") if refused else ""))
         detail = {"worktree": str(worktree), "branch": state["branch"], "base": state["base"], "title": title,
                   "commit": self._git("rev-parse", "HEAD", cwd=worktree), "run": run.id, "tests_passed": passed,
