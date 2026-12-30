@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import budget, gitops, integrate, pipeline
+from . import budget, gitops, integrate, integrity, pipeline
 from .backends import get_backend
 from .config import Settings
 from .core import graph as g
@@ -778,13 +778,16 @@ class Supervisor:
             self._end(fence, g.GOAL_FAILED, "no node was merged")
             return
         outcome, summary = integrate.final_verify(ctx)
+        changed = self._changed_tests(fence.goal, ctx.worktree, nodes)
         self._alive(fence)
         with self.store.transaction(fence) as tx:
             tx.set_goal(delivery={**tx.goal()["delivery"], "tests_status": outcome.replace("_", " "),
-                                  "tests_summary": summary})
+                                  "tests_summary": summary, "changed_tests": changed})
         reasons = [f"{node['id']}:{node['status']}" for node in unresolved]
         if outcome != "passed":
             reasons.append(f"final_tests:{outcome}")
+        if unaccepted := sum(not item["accepted"] for item in changed):
+            reasons.append(f"tests_changed:{unaccepted}")
         if any(node["status"] == g.NEEDS_HUMAN for node in unresolved):
             self._end(fence, g.GOAL_NEEDS_HUMAN, "; ".join(reasons))
         elif reasons:
@@ -796,6 +799,27 @@ class Supervisor:
         with self.store.transaction(fence) as tx:
             tx.set_phase(phase, status)
 
+    def _changed_tests(self, goal: str, worktree: Path, nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The existing tests that the whole goal changed, with the reasons the reviewers of its nodes accepted.
+
+        Matched by test and not by id: two nodes can change one test, each with a reason of its own."""
+        reasons: dict[tuple[str, str], list[str]] = {}
+        for node in nodes:
+            for item in self._attempt_meta(goal, node).get("changed_tests") or []:
+                if item["accepted"]:
+                    reasons.setdefault((item["file"], item["test"]), []).append(item["reason"])
+        row = self.store.goal(goal)
+        found = integrity.changed_tests(self.settings, worktree, row["base_sha"], row["verified_head"])
+        return [{**item, "accepted": (place := (item["file"], item["test"])) in reasons,
+                 "reason": " ".join(dict.fromkeys(reasons.get(place, [])))} for item in found]
+
+    def _attempt_meta(self, goal: str, node: dict[str, Any]) -> dict[str, Any]:
+        """What the run of the node's last attempt recorded; nothing when it never started or its logs were removed."""
+        try:
+            return pipeline.load_run(self.settings, g.attempt_name(goal, node["id"], node["attempt"]))
+        except (OSError, ValueError):
+            return {}
+
     # --- what leaves the goal --------------------------------------------------------------------
 
     def record(self, goal: str) -> dict[str, Any]:
@@ -806,14 +830,8 @@ class Supervisor:
         if row["phase"] not in g.GOAL_TERMINAL:
             raise StartRefused(f"goal {goal} is {row['phase']}: go on with `ah goal resume {goal}` or end it with "
                                f"`ah goal cancel {goal}`")
-        nodes = []
-        for node in self.status(goal)["nodes"]:
-            try:
-                attempt = pipeline.load_run(self.settings, g.attempt_name(goal, node["id"], node["attempt"]))
-            except (OSError, ValueError):  # never started, or its logs were removed
-                attempt = {}
-            nodes.append({**{key: node[key] for key in ("id", "kind", "status", "tests")},
-                          "reviewed": attempt.get("reviewed")})
+        nodes = [{**{key: node[key] for key in ("id", "kind", "status", "tests")},
+                  "reviewed": self._attempt_meta(goal, node).get("reviewed")} for node in self.status(goal)["nodes"]]
         worktree, branch = integrate.integration_names(self.settings, goal)
         pipeline.Run.new(self.settings, goal).meta(
             id=goal, kind="goal", worktree=str(worktree), branch=branch, base=row["base_sha"], task=row["spec"][:2000],

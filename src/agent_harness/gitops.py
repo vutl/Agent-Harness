@@ -1156,6 +1156,17 @@ def branch_diff(cwd: Path, base: str, head: str = "HEAD") -> list[DiffEntry]:
     return entries
 
 
+def file_text(cwd: Path, commit: str, path: str, limit: int) -> str | None:
+    """A file as ``commit`` has it, ``None`` when it is over ``limit`` bytes. Nothing in the worktree is read."""
+    blob = f"{check_ref(commit, 'commit')}:{path}"
+    if int(git("cat-file", "-s", blob, cwd=cwd)) > limit:
+        return None
+    done = git_process("cat-file", "blob", blob, cwd=cwd, errors="replace")
+    if done.returncode != 0:
+        raise GitError(f"git cat-file {blob}: {done.stderr.strip()}")
+    return done.stdout
+
+
 def diff_text(cwd: Path, base: str, head: str = "HEAD", *, stat: bool = False, three_dot: bool = False) -> str:
     """The text of ``git diff base..head`` (or ``--stat``), for a reviewer's prompt.
 
