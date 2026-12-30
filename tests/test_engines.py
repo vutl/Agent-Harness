@@ -1162,3 +1162,37 @@ def test_case_insensitive_only_on_macos(monkeypatch):
     for platform, expected in (("darwin", True), ("linux", False)):
         monkeypatch.setattr(engines.sys, "platform", platform)
         assert engines._case_insensitive() is expected
+
+
+@pytest.mark.parametrize("tools,available,offered", [
+    ("code", True, True), ("edit", True, False), (["exec"], True, True), ("code", False, False),
+])
+def test_api_role_exec_grant(settings, tmp_path, monkeypatch, tools, available, offered):
+    settings.data["roles"]["api_role"] = {
+        "engine": "api", "model": "m", "provider": "anthropic", "tools": tools,
+    }
+    calls = []
+
+    class Shell:
+        def unavailable(self):
+            return "" if available else "no sandbox"
+
+        def execute(self, command, timeout):
+            calls.append((command, timeout))
+            return "exit code 2", False
+
+    class Provider:
+        kind = name = "anthropic"
+
+        def complete(self, *, messages, tools, **kwargs):
+            assert ("exec" in [spec.name for spec in tools]) == offered
+            if offered and messages[-1].role == "user":
+                call = providers.ToolCall("x", "exec", {"command": "check"})
+                return providers.Reply("", [call], providers.Usage(), "tool_use", "m")
+            if offered:
+                assert messages[-1].content == "exit code 2" and not messages[-1].is_error
+            return providers.Reply("done", [], providers.Usage(), "end", "m")
+
+    monkeypatch.setattr(engines, "api_provider", lambda *args: Provider())
+    result = engines.run_role(settings, "api_role", "check", log_dir=tmp_path, shell=Shell())
+    assert result.ok and calls == ([("check", 120)] if offered else [])

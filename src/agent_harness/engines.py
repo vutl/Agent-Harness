@@ -1137,8 +1137,8 @@ def policy(settings: Settings, config: dict[str, Any] | None = None) -> dict[str
     return {**DEFAULT_POLICY, **settings.section("permissions"), **((config or {}).get("permissions") or {})}
 
 
-def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path) -> CallResult:
-    """A role on ``engine = "api"``: provider + model + tools ("read" or "edit"), unattended
+def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path, shell: Any = None) -> CallResult:
+    """A role on ``engine = "api"``: provider + model + tools ("read", "edit", "code", or a list), unattended
     (policy "ask" decisions are refused). Provider failures raise QuotaExhausted so the fallback runs."""
     config = settings.role(role)
     provider = api_provider(settings, config["provider"])
@@ -1160,8 +1160,10 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
             if reply.text:
                 transcript.append(reply.text)
 
+    execute = shell.execute if shell is not None and not shell.unavailable() else None
+    ctx = Context(root=cwd, policy=policy(settings, config), shell=execute)
     agent = Agent(provider, config["model"], CODING_SYSTEM.format(root=cwd, rules=settings.rules_text()),
-                  tool_set(config.get("tools", "read")), Context(root=cwd, policy=policy(settings, config)),
+                  tool_set(config.get("tools", "read")), ctx,
                   role=role, session=log_dir.name, budget=Budget(max_turns=int(config.get("max_turns", 60))),
                   on_event=on_event)
     started = time.time()
@@ -1224,7 +1226,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
             if schema:
                 call_prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"
                                 + Path(schema).read_text(encoding="utf-8"))
-            result = run_api(settings, role, call_prompt, cwd=cwd, log_dir=log_dir)
+            result = run_api(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, shell=shell)
             if schema:
                 result.text = extract_json(result.text)
             return result

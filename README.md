@@ -154,7 +154,7 @@ model = "some-model"
 engine = "api"
 provider = "anthropic"
 model = "claude-sonnet-5-5"
-tools = "edit"                     # or "read"
+tools = "edit"                     # or "read" or "code"
 
 [permissions]                      # allow | ask | deny; patterns match the command or path
 "bash(make test*)" = "allow"
@@ -165,6 +165,13 @@ tools = "edit"                     # or "read"
 ah chat "the test fails; find the bug and fix it"    # one task, then exit
 ah chat                                               # interactive
 ```
+
+The harness agent uses these tool sets for chat and API roles.
+
+- `read` includes read, glob and grep.
+- `edit` adds edit, write and host bash.
+- `code` adds sandboxed exec when the harness supplies a working sandbox.
+- `assistant` adds memory_read and memory_write to `code`.
 
 - **Defaults.** Reading and editing inside the repository are allowed, except secret-looking files
   (asked), credential stores such as `~/.ssh` (denied) and edits to git hooks/config, the harness's
@@ -214,13 +221,20 @@ ah memory list                  # what the agent keeps between sessions (.agent-
 
 - **CI fixes.** It polls GitHub with `gh` (no public endpoint). When checks fail on one of your PRs,
   it checks out the PR head in a worktree, lets the fixer role (`[serve] fixer`, default `executor`)
-  fix it, runs the tests and commits safely. Then it asks once: approve, and the fix is pushed on
-  top of the PR (never forced; if someone pushed meanwhile, it stops).
+  fix it, runs the tests and commits safely. The fixer can use the sandbox with Claude `Exec`
+  or API `exec` when its role grants the tool and the sandbox is available. Then it asks once: approve,
+  and the fix is pushed on top of the PR (never forced; if someone pushed meanwhile, it stops).
 - **Chat sessions.** `ah send` runs the harness's own agent with project memory. Each session works
   in its own worktree on a `harness/chat-…` branch, so your checkout is never touched
   (`[chat] workspace = "checkout"` works in the repository instead). A tool call that needs approval
   pauses the session; your answer resumes it. Long sessions are compacted. `ah ship-session <id>`
   commits a session's changes, runs the tests and asks once before it pushes and opens a PR.
+  With a working macOS sandbox, the session can use `exec` for tests and builds in its worktree.
+  The first command starts a session log in `runs/<id>/sandbox.jsonl`. Set `exec = "ask"` under
+  `[permissions]` for terminal approval or `"deny"` to block it. The default is `"allow"`.
+  If a command changes agent or shell settings, restore the paths in the notice before continuing.
+  A quarantine also stops the session until release. Checkout sessions, `ah chat` and systems
+  without a working sandbox have no `exec`. The service still denies runners in host `bash`.
 - **Quiet by default.** The outbox holds outcomes and questions, not progress. On macOS they also
   appear in the notification centre (`[serve] notify = "none"` turns that off).
 

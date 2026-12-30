@@ -320,3 +320,9 @@ def test_unavailable_reason_checks_the_backend_and_bridge(shell, monkeypatch):
     monkeypatch.setattr(sandbox, "unavailable_reason", lambda: "")
     monkeypatch.setattr(workershell, "_NC", str(shell.run.dir / "missing"))
     assert "missing" in shell.unavailable()
+
+
+def test_unavailable_outside_a_harness_worktree(shell, monkeypatch):
+    monkeypatch.setattr(sandbox, "unavailable_reason", lambda: "")
+    monkeypatch.setattr(workershell, "_NC", "/bin/sh")
+    assert "root of a registered harness worktree" in shell.unavailable()

@@ -227,7 +227,7 @@ def cmd_doctor(args: argparse.Namespace, settings: Settings) -> int:
                 else "blocked by default; a foreground `ah do --host-tests` asks for approval per run "
                      "(ah approve <id> from a terminal); orchestrate, serve and MCP jobs never run host tests")
         line(None, f"host tests [{hostexec.project_id(settings)}]: {mode}")
-        line(None, "warning: worktrees and command allowlists are not a sandbox; S3 is the real fix")
+        line(None, "warning: tests and exec use the macOS sandbox by default. bash and host tests run outside it.")
         rules = [n for n in settings.section("project").get("rules") or [] if (settings.root / n).is_file()]
         line(bool(rules), f"rule files: {', '.join(rules) or 'none (write AGENTS.md)'}")
         line(None, f"remote: {'yes' if gitops.has_remote(settings) else 'none (local merges only)'}; "

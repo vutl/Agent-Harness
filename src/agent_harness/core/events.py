@@ -83,7 +83,8 @@ MAX_ATTEMPTS = 3
 def human_only(row: dict[str, Any] | None) -> bool:
     """True for an approval only a person at a terminal may approve (``ah approve``: a tty and the typed
     ``approve <id>``): running the repository's test command on the host (``host_tests``), any shell command an
-    ``ah serve`` chat session asks about (a ``tool`` approval for ``bash``; an older row with no tool name counts)
+    ``ah serve`` chat session asks about (a ``tool`` approval for ``bash`` or ``exec``; an older row with no
+    tool name counts)
     and an ``edit``/``write`` the service marked ``human_only`` because the path is protected (git hooks and config,
     agent and shell config, CI workflows, ``.mcp.json``, a secret-looking file; see ``tools.needs_terminal``).
     Nothing that can reach the store or the web page approves them: the web page shows them and says where to
@@ -97,7 +98,7 @@ def human_only(row: dict[str, Any] | None) -> bool:
     detail = row.get("detail")
     if not isinstance(detail, dict):
         return True
-    return detail.get("tool", "bash") == "bash" or detail.get("human_only") is True
+    return detail.get("tool", "bash") in ("bash", "exec") or detail.get("human_only") is True
 
 
 class ClaimLost(RuntimeError):

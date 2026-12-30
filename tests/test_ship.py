@@ -187,6 +187,7 @@ def test_ci_fixer_prompt_carries_log_and_diff_and_never_asks_for_commands(shippi
 
     def role(settings, role, prompt, *, cwd=None, **kwargs):
         if role == "executor":
+            assert kwargs["shell"].worktree == cwd and kwargs["shell"].run.id == meta["id"]
             prompts.append(prompt)
             (cwd / "fix.py").write_text("fixed")
             fake.ci = "pass"
@@ -199,6 +200,7 @@ def test_ci_fixer_prompt_carries_log_and_diff_and_never_asks_for_commands(shippi
     assert "FAILED test_feature - assert 1 == 2" in text       # the failing log excerpt
     assert "feature.py" in text                                # the branch's diff, computed by the harness
     assert "the harness runs" in text and "you cannot run commands" in text
+    assert "exec command tool" in text and "run tests in the sandbox" in text
     assert "Run the tests" not in text and "git add" not in text
 
 

@@ -3,6 +3,12 @@
 # <repo>/.agent-harness/config.toml may set only project facts (rules, tests, protected paths, linked files,
 # base branch) and can only narrow limits and permissions; anything else in it is ignored with a warning.
 
+# [serve] tools defaults to "assistant". In a session worktree, "code" and "assistant"
+# include exec when the macOS sandbox is available. The first command starts a session audit log.
+# [chat] workspace defaults to "worktree". "checkout" and ah chat have no exec.
+# [permissions] exec defaults to "allow". Set "ask" for terminal approval or "deny" to block it.
+# API roles default to tools = "read". Use "code" or list "exec" for sandboxed commands
+# when the harness supplies a shell. "edit" includes bash on the host.
 [binaries]
 # "auto": PATH first, then the VS Code extension bundles.
 codex = "auto"

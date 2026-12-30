@@ -11,9 +11,10 @@ from types import SimpleNamespace
 import pytest
 from test_do_seatbelt import home as home
 from test_seatbelt import _alive, kill_left_over
+from test_serve import Turns, chat_with, done_reply, drain, tool_reply
 from test_testbox import _DENIED, put
 
-from agent_harness import engines, pipeline, testbox
+from agent_harness import engines, pipeline, serve, testbox
 from conftest import git
 
 pytestmark = [pytest.mark.seatbelt, pytest.mark.skipif(sys.platform != "darwin", reason="requires Seatbelt")]
@@ -177,3 +178,38 @@ denied(lambda: (git_dir / "worker-probe").write_text("unexpected"), "git directo
             for marker in markers:
                 if marker.exists() and _alive(pid := int(marker.read_text())):
                     kill_left_over(SimpleNamespace(records=home / testbox._RECORDS), pid)
+
+
+def test_chat_exec_runs_a_test_in_seatbelt_and_ships(settings, home):
+    outside = home.parent / "outside"
+    test = f"""from pathlib import Path
+
+try:
+    Path({str(outside)!r}).write_text("outside")
+except PermissionError:
+    print("outside write denied")
+else:
+    raise AssertionError("outside write succeeded")
+"""
+    settings.data["tests"].update(command="python3 check.py", timeout=30)
+    provider = Turns(tool_reply("", "w", "write", path="check.py", content=test),
+                     tool_reply("", "e", "exec", command="python3 check.py"),
+                     tool_reply("", "b", "bash", command="python3 check.py"), done_reply())
+    svc = chat_with(settings, provider)
+    serve.send(settings, "add a test", "chat-seatbelt")
+    drain(svc)
+    messages, state = svc.sessions.load("chat-seatbelt")
+    written, ran, denied = [m for m in messages if m.role == "tool"]
+    assert not written.is_error and not ran.is_error and "exit code 0" in ran.content
+    assert "outside write denied" in ran.content and not outside.exists()
+    assert denied.is_error and "denied by policy: bash python3" in denied.content
+    assert not svc.store.approvals()
+    audit = settings.state_dir / "runs" / state["exec_run"] / "sandbox.jsonl"
+    record, = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert record["backend"] == "seatbelt" and record["status"] == "completed"
+    serve.request_ship(settings, "chat-seatbelt")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert approval["action"] == "ship" and approval["detail"]["tests_passed"]
+    assert git(Path(state["worktree"]), "show", "HEAD:check.py") == test.rstrip()
+    assert not outside.exists()

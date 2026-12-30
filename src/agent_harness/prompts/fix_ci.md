@@ -8,10 +8,11 @@ Failed checks:
 Failure log (tail):
 {log}
 
-The branch's changes so far (the harness computed this diff; you cannot run commands, and
-files you edit are the only thing you change):
+The branch's changes so far (the harness computed this diff):
 {diff}
 
-Read and edit files in the working directory. Do not try to run commands: the harness runs
-the tests ({tests}) itself after you finish, and stages and commits your changes. Final
-message: the cause and the fix.
+Read and edit files in the working directory. If you have the exec command tool, you may
+run tests in the sandbox. Without it, you cannot run commands. Do not try.
+The harness stages and commits your changes. In ah serve the harness runs the tests
+({tests}) itself. In ah ship it pushes the fix and waits for CI to run the checks.
+Finish with the cause and the fix.

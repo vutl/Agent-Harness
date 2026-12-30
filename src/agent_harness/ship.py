@@ -26,6 +26,7 @@ from .pipeline import (
     stage_and_commit,
     tests_command,
 )
+from .workershell import WorkerShell
 
 
 class ShipError(RuntimeError):
@@ -165,7 +166,7 @@ def ci_diff(worktree: Path, bases: list[str]) -> str:
 def fix_ci_prompt(settings: Settings, worktree: Path, *, branch: str, checks: str, log: str,
                   bases: list[str]) -> str:
     """The CI fixer's task: the failing log excerpt and the branch's diff, which the harness gathered. The harness
-    also runs the tests; the worker is not told to run anything."""
+    commits the fix. The service runs local tests and ah ship waits for CI."""
     return prompt("fix_ci", settings, branch=branch, checks=checks, log=log, diff=ci_diff(worktree, bases),
                   tests=shown_command(tests_command(settings)) or "no test command configured")
 
@@ -244,7 +245,9 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
         result = run_role(settings, executor, fix_ci_prompt(
             settings, worktree, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),
             bases=[base]),
-            cwd=worktree, log_dir=run.dir, add_dirs=[], timeout=5400, wait_for_quota=False)
+            cwd=worktree, log_dir=run.dir, add_dirs=[], timeout=5400, wait_for_quota=False,
+            shell=WorkerShell(settings, worktree, run))
+        gitops.check_quarantine(worktree)
         run.save(f"fix_ci.r{round_number + 1}.md", result.text)
         # After every fixer, the last one included, and before anything is committed or pushed: config the fixer
         # left (in any letter case) would run on the host the next time anything starts in this worktree.

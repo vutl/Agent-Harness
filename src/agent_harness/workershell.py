@@ -20,37 +20,23 @@ from typing import Any
 from . import gitops, mcp, testbox
 from .config import Settings, tests_timeout
 from .core import sandbox
+from .core.tools import DEFAULT_TIMEOUT, EXEC_SPEC, exec_error
 from .engines import WorkerBlocked
 from .pipeline import Run, _ran_to_its_end, _test_diagnostic, tests_command
 
 _NC = "/usr/bin/nc"
-_COMMAND_LIMIT = 20_000
 _OUTPUT_LIMIT = 30_000
-_DEFAULT_TIMEOUT = 120
 _LINE_LIMIT = 1024 * 1024
-_TOOLS = [{
-    "name": "exec",
-    "description": ("Run one shell command in the worktree in a sandbox. Use it for tests and builds. "
-                    "There is no network. Writes are allowed only in the worktree and a new temporary directory "
-                    "for each call. Git is read-only. Background processes end with the command."),
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "command": {"type": "string", "minLength": 1, "maxLength": _COMMAND_LIMIT},
-            "timeout": {"type": "integer", "minimum": 1, "default": _DEFAULT_TIMEOUT},
-        },
-        "required": ["command"],
-        "additionalProperties": False,
-    },
-}]
+_TOOLS = [{"name": EXEC_SPEC.name, "description": EXEC_SPEC.description, "inputSchema": EXEC_SPEC.parameters}]
 
 
 class WorkerShell:
-    def __init__(self, settings: Settings, worktree: Path, run: Run, cancel: sandbox.Cancellation | None = None,
+    def __init__(self, settings: Settings, worktree: Path, run: Run | None, cancel: sandbox.Cancellation | None = None,
                  tests: str | None = None):
         self.settings = settings
         self.worktree = worktree
-        self.run = run
+        self._run = run
+        self.audit_failed = False
         self.cancel = cancel
         # A worker must not make a program readable by naming it: the test command of the run decides that.
         self._program_of = (tests_command(settings) if tests is None else tests) or "sh"
@@ -60,8 +46,21 @@ class WorkerShell:
         self._refusal: sandbox.ExecResult | None = None  # set once: no command runs after it
         self._config = gitops.agent_config_fingerprint(worktree)
 
+    @property
+    def run(self) -> Run:
+        if self._run is None:
+            self._run = Run.new(self.settings, prefix="chat-")
+        return self._run
+
     def unavailable(self) -> str:
-        return sandbox.unavailable_reason() or ("" if os.access(_NC, os.X_OK) else f"{_NC} is unavailable")
+        if reason := sandbox.unavailable_reason():
+            return reason
+        if not os.access(_NC, os.X_OK):
+            return f"{_NC} is unavailable"
+        pin = gitops.verified_worktree_pin(self.worktree, root=self.settings.root)
+        if pin is None or pin.worktree != self.worktree.resolve():
+            return "not the root of a registered harness worktree"
+        return ""
 
     @contextmanager
     def open(self) -> Iterator[Path]:
@@ -163,18 +162,10 @@ class WorkerShell:
                           server_name="ah")
 
     def _call(self, _name: str, arguments: Any) -> tuple[str, bool]:
-        if not isinstance(arguments, dict):
-            return self._refuse("", "arguments must be an object")
-        command = arguments.get("command")
-        command = command if isinstance(command, str) else ""
-        timeout = arguments.get("timeout", _DEFAULT_TIMEOUT)
-        if not 1 <= len(command) <= _COMMAND_LIMIT:
-            return self._refuse(command, f"command must be a string of 1 to {_COMMAND_LIMIT} characters")
-        if arguments.keys() - {"command", "timeout"}:
-            return self._refuse(command, "only command and timeout are accepted")
-        if type(timeout) is not int or timeout < 1:
-            return self._refuse(command, "timeout must be a positive integer in seconds")
-        return self.execute(command, timeout)
+        if reason := exec_error(arguments):
+            command = arguments.get("command") if isinstance(arguments, dict) else None
+            return self._refuse(command if isinstance(command, str) else "", reason)
+        return self.execute(arguments["command"], arguments.get("timeout", DEFAULT_TIMEOUT))
 
     def _refuse(self, command: str, reason: str) -> tuple[str, bool]:
         result = self._refusal or sandbox.ExecResult("blocked", reason=reason)
@@ -207,6 +198,7 @@ class WorkerShell:
         output = self._output(result)
         audited = replace(result, reason=reason, output=b"", cut=None)
         if not self.run.audit_sandbox("worker", command, self.worktree, start, audited):
+            self.audit_failed = True
             if not self._refusal:
                 self._refusal = sandbox.ExecResult("blocked", reason="the audit record could not be written")
             result, reason, output = self._refusal, self._refusal.reason, ""

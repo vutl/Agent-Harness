@@ -48,6 +48,10 @@ class Agent:
     max_output: int = 8192
     on_event: Callable[..., None] | None = None
 
+    def __post_init__(self) -> None:
+        if self.ctx.shell is None and "exec" in self.tools:
+            self.tools = {name: tool for name, tool in self.tools.items() if name != "exec"}
+
     def _emit(self, kind: str, *args: Any) -> None:
         if self.on_event:
             self.on_event(kind, *args)
@@ -97,9 +101,8 @@ class Agent:
                 continue
             output, is_error = self._call(call)
             result = Message("tool", output, tool_call_id=call.id, tool_name=call.name, is_error=is_error)
-            # An approved call leaves a placeholder result before it runs (``Context.on_start``): the real result
-            # replaces it. A placeholder that is still there when the session is loaded again means the call started
-            # and its result was lost; it counts as answered above, so the call is never run a second time.
+            # An approved call or exec leaves a placeholder before it runs (``Context.on_start``). The real
+            # result replaces it. A placeholder still there on reload counts as answered, so the call never runs twice.
             placeholder = next((i for i in range(len(messages) - 1, last, -1)
                                 if messages[i].role == "tool" and messages[i].tool_call_id == call.id), None)
             if placeholder is None:
