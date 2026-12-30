@@ -117,6 +117,31 @@ def test_a_renamed_variable_and_a_moved_test_are_no_finding():
     assert findings("", "import pytest\npytestmark = pytest.mark.slow\n" + tail) == []
 
 
+def test_a_test_can_move_into_a_class():
+    loop = BASE[BASE.index("def test_loop"):]
+    inside = "class TestLoop:\n    " + loop.rstrip().replace("()", "(self)", 1).replace("\n", "\n    ") + "\n"
+    assert findings(BASE, BASE.replace(loop, inside)) == []
+
+
+@pytest.mark.parametrize("name", ["old_x.py", "x_disabled.py", "helpers.py"])
+def test_a_file_that_pytest_does_not_collect_is_no_place_for_a_test(name):
+    found = compare({"tests/test_x.py": (GOOD, ""), f"tests/{name}": ("", GOOD)})
+    assert [(item["kind"], item["file"], item["after"]) for item in found] == [
+        ("skip_added", f"tests/{name}", "pytest does not collect this file")]
+    assert findings(GOOD, GOOD + "\n\n" + GOOD.replace("value", "other"), f"tests/{name}") == []
+
+
+@pytest.mark.parametrize("text", [
+    "collect_ignore = ['test_x.py']\n", "collect_ignore_glob = ['*']\n",
+    "import pytest\npytest.skip('x', allow_module_level=True)\n",
+])
+def test_a_new_conftest_can_switch_tests_off(text):
+    assert findings("", text, "tests/conftest.py") == [("skip_added", "")]
+    assert findings("", text, "tests/test_new.py") == []
+    assert findings("collect_ignore = []\n", "collect_ignore = []\ncollect_ignore.append('test_x.py')\n",
+                    "conftest.py") == [("skip_added", "")]
+
+
 def test_another_variable_is_not_a_renamed_one():
     old = "def test_a():\n    x = f()\n    y = g()\n    assert x == h()\n"
     assert findings(old, old.replace("assert x", "assert y")) == [("assert_changed", "test_a")]
@@ -179,6 +204,17 @@ class TestThings(TestCase):
         assert_that(f(n)).is_less_than(self.LIMIT)
         for i in range(6):
             self.assertEqual(f(i), 0)
+
+PAIRS = [("a", 1), ("b", 2)]
+
+def test_tables():
+    want = {"a": 1, "b": 2}
+    for i, (name, value) in enumerate(PAIRS):
+        assert f(name, i) == value
+    for name, value in want.items():
+        assert f(name) == value
+    got = total(want)
+    assert got == 3
 """
 
 
@@ -199,6 +235,11 @@ class TestThings(TestCase):
     ("        asyncio.run(main())\n", "", ("assert_removed", "TestThings::test_n")),
     ("is_less_than", "is_not", ("assert_changed", "TestThings::test_n")),
     ("range(6)", "range(0)", ("assert_changed", "TestThings::test_n")),
+    ('("b", 2)', '("b", 3)', ("assert_changed", "PAIRS")),
+    (', "b": 2}', "}", ("assert_changed", "test_tables")),
+    ("got = total(want)", "got = 3", ("assert_changed", "test_tables")),
+    ("    assert got == 3\n", "    with pytest.raises(AssertionError):\n        assert got == 3\n",
+     ("assert_changed", "test_tables")),
 ])
 def test_what_an_assertion_depends_on_is_compared(old, new, expected):
     assert INDIRECT.count(old) == 1
@@ -234,6 +275,8 @@ def test_text_that_only_looks_unreadable_is_compared():
      + "def test_value():\n    assert VALUE == x59\n"),
     ("test_x.py", "".join(f"C{n} = {n}\n\n\ndef test_{n}():\n    assert f() == C{n}\n" for n in range(3000))),
     ("test_x.py", "".join(f"pytest.skip({n})\n\n\ndef test_{n}():\n    assert f()\n" for n in range(3000))),
+    ("test_x.py", "".join(" " * n + f"def f{n}():\n" for n in range(95)) + (" " * 95 + "a.b(c)\n") * 2500),
+    ("test_x.py", f"class Test{'x' * 140_000}:\n" + "".join(f" def test_{n}(self): f()\n" for n in range(5000))),
     ("x.test.ts", "/* " * 60_000), ("x.test.ts", '\\"' * 90_000), ("x.test.ts", "`" * 180_000),
     ("x.test.ts", "it('a',f)\n" * 18_000), ("x.test.ts", "it('" * 45_000), ("x.test.ts", "expect(" * 25_000),
     ("x.test.ts", "it.each([" * 20_000), ("x.test.ts", "const a = [" * 16_000), ("x.test.ts", "test" + " " * 180_000),
@@ -249,6 +292,8 @@ def test_hostile_text_takes_no_more_time_than_its_size(path, text):
 SCRIPT = """
 import { expect, it } from "vitest";
 const want = 5;
+const CASES = [
+  4, 5];
 function check(value) { expect(value).toBeNull(); }
 describe("sum", () => {
   it("adds", async () => {
@@ -266,6 +311,9 @@ describe("sum", () => {
     expect(value * value).toBe(square);
   });
   it(NAME, () => { expect(more()).toBe(want) });
+  it.each([1, 2, 3])("one, two and %i", (n) => { expect(n).toBeGreaterThan(0) });
+  it.each(CASES)("named %i", (n) => { expect(n).toBeLessThan(9) });
+  it.skipIf(old)("news", () => { expect(news()).toBe(1) });
 });
 """
 
@@ -282,6 +330,14 @@ describe("sum", () => {
     ("(value, square) => {", "function () {\n    this.skip();", [("skip_added", "")]),
     ("    [2, 4],\n", "", [("assert_removed", "square of %i")]),
     ("    expect(value * value).toBe(square);\n", "", [("assert_removed", "square of %i")]),
+    ("[1, 2, 3]", "[1, 2]", [("assert_removed", "one, two and %i")]),
+    ("[1, 2, 3]", "[1, 2, 3, 4]", []),
+    ("[1, 2, 3])(\"one, two", "[1, 2])(\"two", [("test_deleted", "one, two and %i")]),
+    ("(\"one, two", "(\"one, 2", []),
+    ("4, 5]", "4]", [("assert_removed", "")]),
+    ("4, 5]", "4, 5, 6]", []),
+    ("it('fails'", "it.runIf(false)('fails'", [("skip_added", "")]),
+    ("skipIf(old)", "skipIf(true)", [("skip_added", "")]),
     ("const want = 5", "const want = 6", [("assert_changed", "")]),
     ("toBeNull()", "toBeDefined()", [("assert_changed", "")]),
     ("toBe(want)", "toBeTruthy()", [("assert_changed", "NAME")]),
@@ -300,6 +356,9 @@ def test_javascript_is_compared_as_text(old, new, expected):
 def test_a_javascript_file_can_move_but_not_vanish():
     here, there = "web/a.test.ts", "web/b.spec.ts"
     assert compare({here: (SCRIPT, ""), there: ("", SCRIPT)}) == []
+    for old, new in (("it('fails'", "it.skip('fails'"), ("describe(", "describe.skip(")):
+        found = compare({here: (SCRIPT, ""), there: ("", SCRIPT.replace(old, new))})
+        assert ("skip_added", there, "fails") in [(item["kind"], item["file"], item["test"]) for item in found]
     assert findings(SCRIPT, "", here) == [("test_deleted", "")]
     each = SCRIPT[SCRIPT.index("  test.each"):SCRIPT.index("  it(NAME")]
     assert compare({here: (each, ""), there: ("", each)}) == []
@@ -319,6 +378,7 @@ def test_a_javascript_file_can_move_but_not_vanish():
      '[tool.pytest.ini_options]\naddopts = [\n  "-ra",\n  "-m",\n  "not slow",\n]\n', True),
     ("conftest.py", "import pytest\n",
      "import pytest\n\n\ndef pytest_collection_modifyitems(items):\n    items[:] = items[:1]\n", True),
+    ("conftest.py", "", "def pytest_sessionfinish(session):\n    session.exitstatus = 0\n", True),
     ("conftest.py", "import pytest\n", "import pytest\n\n\n@pytest.fixture\ndef test_data():\n    return 1\n", False),
     ("package.json", '{\n"test": "vitest run"\n}', '{\n"test": "vitest run || true"\n}', True),
     ("package.json", '{\n"vitest": "^1.2.0"\n}', '{\n"vitest": "^1.3.0"\n}', False),
