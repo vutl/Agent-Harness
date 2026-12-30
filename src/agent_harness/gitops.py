@@ -1450,13 +1450,11 @@ def merge_locally(settings: Settings, branch: str, base_branch: str | None = Non
             problems += [f"{path}: exists locally (untracked/ignored); the merge would overwrite it" for path in risky]
         if problems:
             raise GitError("refusing to merge:\n  " + "\n  ".join(problems))
-        merge = git_process("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options",
-                            branch, cwd=root)
-        if merge.returncode != 0:
-            # The checkout is the user's: never left inside a merge.
+        try:
+            git("merge", "--no-verify", "--no-ff", "-q", "-m", f"Merge {branch}", "--end-of-options", branch, cwd=root)
+        except GitError as exc:  # the checkout is the user's: never left inside a merge
             undone = git_process("merge", "--abort", cwd=root).returncode == 0
-            raise GitError(f"merging {branch} failed{' and was undone' if undone else ''}: "
-                           f"{merge.stdout.strip() or merge.stderr.strip()}")
+            raise GitError(f"merging {branch} failed{' and was undone' if undone else ''}: {exc}") from exc
         return git("rev-parse", "--short", "HEAD", cwd=root)
 
 
