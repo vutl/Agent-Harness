@@ -6,7 +6,7 @@ building blocks (inbox, timers, outbox, approvals and a worker). It has no depen
 Python standard library (3.11+).
 
 ```bash
-pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.7.0"
+pip install "agent-harness @ git+https://github.com/vutl/Agent-Harness@v0.8.0"
 ```
 
 Import from `agent_harness.core` only. The names listed on this page are the stable API (see
@@ -207,10 +207,29 @@ print(result.stop, result.text)
   - a minor release may add names or keyword arguments;
   - removing or renaming a name, or changing what it does, needs a minor release and an entry
     below.
-- Pin a tag (`@v0.7.0`) in applications.
+- Pin a tag (`@v0.8.0`) in applications.
 
 ### Changes
 
+- **0.8.0.** Agents run tests and builds in the macOS sandbox. A goal can be cancelled, waits for quota, survives a
+  crash without paying twice, and ends as a pull request. A changed test needs a reason. The core API only gains
+  names. What to know when you upgrade:
+  - A Claude executor gets one command tool, `exec`, when its tool set names `"Exec"` (the built-in set `code` does;
+    a set of the same name in your config needs the entry added). A repository's config cannot grant it.
+  - `ah serve` chat sessions and API roles get the tool `exec`, allowed by default. `exec = "ask"` or `"deny"` under
+    `[permissions]` changes that. Without a working sandbox (Linux, for example) there is no `exec`.
+  - For applications: `exec` is in the tool sets `code` and `assistant`, and runs only when the application supplies
+    `Context.shell`. Without it the tool is not offered.
+  - The tools `edit` and `write` refuse a file that has other hard links.
+  - `ah goal cancel <id>` stops a goal and its model calls, and keeps its worktrees, branches and verified merges.
+  - A runner that stops (SIGTERM, Ctrl+C) gives up its lease at once, so `ah goal resume` works without a wait.
+  - An empty quota or role budget no longer ends a node: the goal is `parked`, its work so far is committed on the
+    attempt branch, and the process waits up to `[supervisor] park_hold` seconds (default 1800) before it goes on.
+    After that, `ah goal resume` does. Scripts that looked for `needs_human` in this case need `parked`.
+  - `ah ship`, `ah merge` and `ah clean` take a goal. A `partial` goal is shipped for a person to judge, never merged.
+  - The text of a pull request no longer comes from `report.md`. It names no account and no path of your machine.
+  - A change to an existing test blocks a run unless the reviewer accepts it with a reason, which the pull request
+    shows. `[tests] integrity = false` in your user config turns this off.
 - **0.7.0.** `ah orchestrate`, `ah goal resume` and `ah serve` run tests in the macOS sandbox, as `ah do` does since
   0.6.0. Before, their tests were always `blocked`. The core API is unchanged. What to know when you upgrade:
   - No approval and no opt-in is needed, and none selects the host: only `ah do --host-tests` runs tests there.
