@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .. import gitops, integrate, pipeline, testbox
+from .. import gitops, integrate, pipeline
 from ..config import PACKAGE_DIR, Settings
 from ..core.cancel import Cancellation
 from ..core.graph import attempt_name
@@ -51,22 +51,8 @@ class CodingBackend:
             resume_worktree=self._worktree(settings, run.id) if resume else None, allow_fallback=allow_fallback)
 
     def checkpoint(self, settings: Settings, node: dict[str, Any], run: pipeline.Run) -> str:
-        """Commit what an interrupted executor call left, under the rules of a round commit.
-
-        What must not be committed stays in the worktree, and the resumed run meets the same refusal.
-        """
         worktree = self._worktree(settings, run.id)
-        if not worktree.exists():
-            return ""  # stopped before there was any work
-        if pipeline.resume_point(settings, run.id).get("next") == "executor":
-            try:
-                if command := pipeline.tests_command(settings):
-                    gitops.block_populated_gitlinks(worktree)
-                    testbox.preflight(settings, worktree, command, log=run.test_log)
-                pipeline.stage_and_commit(settings, worktree, f"harness {run.id}: checkpoint", run)
-            except testbox.PolicyRefused as refused:
-                run.test_log(f"no checkpoint commit: {refused}")
-        return gitops.git("rev-parse", "HEAD", cwd=worktree)
+        return pipeline.checkpoint(settings, worktree, run) if worktree.exists() else ""  # "": there was no work yet
 
     def resume_refusal(self, settings: Settings, node: dict[str, Any], attempt: dict[str, Any]) -> str:
         """Why a parked attempt cannot go on ("" when it can). A changed ``.git`` or a quarantine is raised instead."""

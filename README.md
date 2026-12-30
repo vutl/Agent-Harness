@@ -94,7 +94,7 @@ limiting to the API"*; the installed skill tells the head agent how.
 ah orchestrate --graph g.json --dry-run          # validate; print nodes, added edges, budget and graph_hash
 ah orchestrate --graph g.json --approve <hash>   # run it (without the right hash: exit 2, nothing runs)
 ah goal status <goal> [--json]
-ah goal resume <goal>                            # continue after a halt or an expired lease
+ah goal resume <goal>                            # continue after a halt, a crash or an empty quota
 ah goal cancel <goal>                            # record a request and wait up to 30 seconds for the runner
 ```
 
@@ -126,6 +126,10 @@ ah goal cancel <goal>                            # record a request and wait up 
   mapping, the test command, `protect` or the base sha: those come from your config. A node's `role`
   must be listed in your `[supervisor] allowed_roles.<kind>` (default: `executor` and `coder` for
   `code`), `inputs` and `verify` must stay empty, and a graph file with a duplicate key is refused.
+- **Empty quota** parks the goal: the work so far is committed on the attempt branch, and the process waits
+  for the quota, up to `[supervisor] park_hold` seconds (default 1800), then goes on with the same attempt.
+  A goal that is still `parked` when the process ends goes on with `resume`; `status` says until when it
+  waits. A role with a `fallback` goes there first, unless `[supervisor.fallback] code = "park"`.
 - `resume` merges a finished attempt again without new model calls, discards attempts that were still
   running and re-runs them as attempt N+1 (merged nodes stay). An unexpected error closes the attempt
   as failed, returns the node to `pending` while attempts remain and parks the goal in phase
@@ -614,12 +618,12 @@ repository list narrows it by intersection. An empty intersection blocks all mod
 
 The user config owns `[supervisor]`, including `approve_plan = "always"`,
 `interactive_reserve = 0.3`, `[supervisor.fallback] read = "route", code = "route"`
-(or `"park"` to opt in to parking), and future goal caps.
+(`"park"` waits for the quota of the role's own engine), and future goal caps.
 It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`, where `<id>`
 is the absolute path of the main checkout (`ah doctor` prints it). `unsandboxed = true` is the opt-in
 that lets a foreground `ah do --host-tests` run the project's test command without asking. A `command = "..."`
-in the same user-layer table binds that opt-in to exactly that command. The supervisor policy
-is stored for a later slice. The sandbox requires `network = "deny"`.
+in the same user-layer table binds that opt-in to exactly that command. `interactive_reserve` and
+`fallback.read` are stored for a later slice. The sandbox requires `network = "deny"`.
 
 ## Development
 

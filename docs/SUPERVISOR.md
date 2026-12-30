@@ -959,8 +959,8 @@ Rules:
 S1a is the serial runner of S1 without the items that belong to later slices: `ah orchestrate
 --graph FILE [--dry-run] [--approve HASH]`, `ah goal status|resume`, `core/graph.py`,
 `backends/coding.py`, `decompose.validate_graph`, `integrate.py`, `supervisor.py` and `budget.py`.
-S1b, part A adds cancel and process cleanup on reclaim. Still pending: quota checkpoint, the full
-crash-injection suite, integrity flags, the sanitised report, resolve nodes and escalation (S4), decomposition (S2),
+S1b, part A adds cancel and process cleanup on reclaim; part B adds parking for quota, the takeover of a
+finished attempt after a crash and the crash tests. Still pending: integrity flags, the sanitised report, resolve nodes and escalation (S4), decomposition (S2),
 the scope verifier (S3). `write_set` is used for overlap edges and the prompt; it is **not** enforced
 against the agent's edits yet, and `stage_safely`, `unsafe_changes` and the integration checks below
 remain the actual guards.
@@ -1060,7 +1060,6 @@ Deviations from the design above:
   again, idempotent by its key, with no new executor or reviewer call and no extra attempt. Only
   attempts that were `running` or `verifying` are discarded (worktree removed, branch kept,
   `discard:` receipt) and re-run as attempt N+1; if no attempt is left the node ends `failed`.
-  Reconciling a finished-but-unrecorded attempt is S1b.
 - **No dead ends.** An unexpected exception parks the goal in phase `halted` (not terminal, accepted
   by `resume`) after closing what it can: an exception from `backend.run` ends the attempt and the
   node `failed` (the usage carried by quota and budget exceptions is added to the goal); a failed
@@ -1092,6 +1091,42 @@ Deviations from the design above:
   start time is signalled. It gets SIGTERM, then SIGKILL after up to 5 s.
 - Deviation from the original design. SIGTERM stops the runner, releases its lease and leaves the
   goal resumable. Use `ah goal cancel` to cancel the goal.
+
+## S1b, part B: implemented
+
+- **Resume point.** Before every model call `pipeline.execute` writes to the run's `run.json` what comes
+  next: the round, `executor` or `reviewer`, the open findings, where the round started and how many
+  rounds are left. A run that an exception ended goes on there: an interrupted executor call is made
+  again with the same findings and a note that the worktree may hold unfinished work; an interrupted
+  review is made without a second executor call. When a run ends, the point is removed and the whole
+  outcome is stored instead.
+- **Empty quota.** `QuotaExhausted` and `BudgetExhausted`, after the role's own failover and fallback,
+  park the goal. What an interrupted executor call left is committed on the attempt branch as
+  `harness <attempt>: checkpoint`, under the rules of a round commit. One transaction then records the
+  usage, the receipt `checkpoint:<attempt>.<sha>`, attempt and node `quota_parked`, phase `parked` and
+  `wake_at`: the known reset or period end, at least 60 s away; without one 60 s, doubled for each park
+  of the attempt, at most 30 min.
+- **Waiting.** The process releases the lease and waits, for at most `[supervisor] park_hold` seconds in
+  all (default 1800); then it ends and the goal stays `parked`. Without the lease a cancel or an
+  `ah goal resume` in another terminal takes the goal at once, and the wait is idle time for the
+  wall-time budget. `ah goal resume` before `wake_at` tries at once.
+- **Going on.** A parked attempt goes on before new work starts, with the same number, when its worktree
+  passes the resume checks and its branch is at the checkpoint. Otherwise it is discarded and N+1
+  starts. Its rounds were admitted when it started, so only tokens and time are checked again. What it
+  spent is counted when it parks, and only the rest when it ends.
+- **After a crash** an attempt that is still `running` is settled from the stored outcome when branch,
+  base and head are the ones recorded: no second model call. Without an outcome it is discarded, also
+  when it had gone on from a checkpoint.
+- **Fallback policy.** `[supervisor.fallback] code = "park"` never goes to a role's `fallback` for a code
+  node, neither for the executor nor for the reviewer. With `"route"` (default) every call that another
+  role answered is listed in the notes of `ah goal status`.
+- `tests/test_supervisor_crash.py` ends a forked runner with `os._exit` at seven points and checks the
+  merges, the model calls and the usage after the resume.
+- Deviations from §3.6, §4 and §8:
+  - `route` needs no checkpoint: the fallback role is called inside the same `execute` call, in the same worktree.
+  - The outcome is rebuilt from `run.json`, not from a `node_report.json`, and there are no `commit:` receipts.
+  - The whole goal parks, since nodes run one at a time.
+  - No timer starts a goal whose process ended (S2).
 
 ## Resolved review issues
 

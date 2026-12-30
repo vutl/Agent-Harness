@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agent_harness import budget, config, engines, gitops, integrate, pipeline
+from agent_harness import budget, config, engines, gitops, integrate, pipeline, testbox
 from agent_harness.core import graph as g
 from agent_harness.core.graph import GraphStore
 from agent_harness.decompose import validate_graph
@@ -17,6 +17,9 @@ from agent_harness.supervisor import ApprovalRefused, StartRefused, Supervisor
 from conftest import TAMPER_MODES, git, tamper_git_dir
 
 APPROVE = json.dumps({"verdict": "approve", "issues": []})
+CHANGES = json.dumps({"verdict": "changes", "issues": [
+    {"severity": "blocking", "file": "a/mod.py", "line": 1, "problem": "wrong value", "fix": "use 7"}]})
+USAGE = {"input": 10, "output": 5, "cached": 20, "total": None}  # 17 quota tokens
 
 pytestmark = pytest.mark.usefixtures("stand_in_sandbox")
 
@@ -41,6 +44,11 @@ def sup_settings(repo, isolated_home):
 def reload(repo, **kwargs):
     write_config(repo, config.user_dir(), **kwargs)
     return config.load(repo)
+
+
+def no_waiting(repo):
+    """Settings with which a goal that parks for quota ends its process at once."""
+    return reload(repo, supervisor="[supervisor]\npark_hold = 0\n")
 
 
 def node(node_id, write_set, deps=(), **extra):
@@ -86,6 +94,32 @@ class Roles:
         return [call for call in self.calls if call[0] != "reviewer"]
 
 
+class Stops(Roles):
+    """``Roles`` whose calls with these numbers (from 0) raise; an executor has written half of its work by then."""
+
+    def __init__(self, monkeypatch, stops, *, verdicts=()):
+        super().__init__(monkeypatch, write_node_file)
+        self.stops, self.verdicts, self.prompts = stops, list(verdicts), []
+
+    def __call__(self, settings, role, prompt, *, cwd=None, **kwargs):
+        self.prompts.append(prompt)
+        if stop := self.stops.get(len(self.prompts) - 1):
+            self.calls.append((role, kwargs, cwd))
+            if role != "reviewer":
+                (cwd / node_of(cwd)).mkdir(exist_ok=True)
+                (cwd / node_of(cwd) / "half.py").write_text("HALF = 1\n")
+            raise stop
+        result = super().__call__(settings, role, prompt, cwd=cwd, **kwargs)
+        if role == "reviewer" and self.verdicts:
+            result.text = self.verdicts.pop(0)
+        return result
+
+    @property
+    def order(self):
+        """``executor a1``, ``reviewer a1``, ...: who was called for which attempt."""
+        return [f"{role} {cwd.name.rsplit('.', 1)[1]}" for role, _kwargs, cwd in self.calls]
+
+
 def write_node_file(cwd):
     directory = cwd / node_of(cwd)
     directory.mkdir(exist_ok=True)
@@ -96,6 +130,18 @@ def run_goal(settings, graph, **kwargs):
     supervisor = Supervisor(settings)
     goal = supervisor.start(graph, approve=approve_hash(graph, settings), **kwargs)
     return supervisor, goal, supervisor.store.goal(goal)
+
+
+def patient(settings, on_sleep=lambda now: None):
+    """A supervisor whose clock only moves while it sleeps; returns it and the clock (a list with one number)."""
+    now = [1000.0]
+
+    def sleep(seconds):
+        assert 0 < seconds <= 1  # a cancel is seen within a second
+        now[0] += seconds
+        on_sleep(now[0])
+
+    return Supervisor(settings, clock=lambda: now[0], sleep=sleep), now
 
 
 def merge_effects(supervisor, goal):
@@ -860,6 +906,18 @@ def test_cancel_parked_goal_refuses_unknown_and_finished(sup_settings, repo):
     assert store.goal(finished)["cancel_requested"] is None
 
 
+def test_cancel_although_git_cannot_read_the_integration_worktree(sup_settings, repo):
+    supervisor = Supervisor(sup_settings)
+    goal, fence, worktree, _branch = make_goal(supervisor, sup_settings, repo, TWO)
+    with supervisor.store.transaction(fence) as tx:
+        tx.set_phase(g.INTEGRATE)
+    supervisor.store.release(fence)
+    with open(git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index"), "wb") as index:
+        index.write(b"broken")
+    assert supervisor.cancel(goal)
+    assert_cancelled(supervisor, goal, repo, git(repo, "rev-parse", "main"), {"a": "cancelled", "b": "cancelled"})
+
+
 def test_request_before_ref_update_blocks_merge(sup_settings, monkeypatch, repo):
     supervisor = Supervisor(sup_settings)
     main = git(repo, "rev-parse", "main")
@@ -1498,31 +1556,29 @@ def test_resume_uses_the_budget_the_goal_was_approved_with(repo, isolated_home, 
     assert supervisor.status(goal)["budget"]["limits"]["max_executor_rounds"] == 6
 
 
-@pytest.mark.parametrize("exc,node_status,goal_status", [
-    (engines.QuotaExhausted("limit", usage={"input": 10, "output": 5, "cached": 20, "total": None}),
-     "needs_human", "quota_exhausted"),
-    (engines.BudgetExhausted("day", 0.0, usage={"input": 10, "output": 5, "cached": 20, "total": None}),
-     "budget_stopped", "budget:role"),
+@pytest.mark.parametrize("exc,goal_status", [
+    (engines.QuotaExhausted("limit", usage=USAGE), "quota_exhausted"),
+    (engines.BudgetExhausted("day", 0.0, usage=USAGE), "budget:role"),
 ])
-def test_usage_carried_by_an_exhaustion_exception_is_added_to_the_goal(sup_settings, monkeypatch, exc, node_status,
+def test_usage_carried_by_an_exhaustion_exception_is_added_to_the_goal(repo, isolated_home, monkeypatch, exc,
                                                                       goal_status):
     """m2: tokens spent by the call that ran into quota or budget count against the goal."""
     def stop(settings, **kwargs):
         raise exc
 
     monkeypatch.setattr(pipeline, "execute", stop)
-    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
+    supervisor, goal, row = run_goal(no_waiting(repo), graph_of(node("a", ["a"])))
     assert row["usage"]["tokens_used"] == 10 + 5 + 2 and row["usage"]["unmeasured_calls"] == 0
-    assert row["phase"] == "needs_human" and row["status"] == goal_status
-    assert supervisor.store.node(goal, "a")["status"] == node_status
+    assert row["phase"] == "parked" and row["status"] == goal_status
+    assert supervisor.store.node(goal, "a")["status"] == "quota_parked"
     attempt = supervisor.store.attempt(goal, "a", 1)
     assert attempt["usage"]["tokens_used"] == 17 and attempt["status"] != "running"
 
 
-def test_exhaustion_without_usage_adds_nothing(sup_settings, monkeypatch):
+def test_exhaustion_without_usage_adds_nothing(repo, isolated_home, monkeypatch):
     monkeypatch.setattr(pipeline, "execute", lambda settings, **kw: (_ for _ in ()).throw(
         engines.QuotaExhausted("no account")))
-    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
+    supervisor, goal, row = run_goal(no_waiting(repo), graph_of(node("a", ["a"])))
     assert row["usage"]["tokens_used"] == 0 and row["usage"]["unmeasured_calls"] == 0
 
 
@@ -1732,7 +1788,7 @@ def test_recover_and_restore_remove_ignored_artifacts_but_not_links_or_kept_entr
     assert (worktree / "shared_data").is_symlink() and (repo / "shared_data" / "keep.txt").read_text() == "keep"
 
 
-def test_usage_of_calls_made_before_an_exhaustion_exception_is_added_to_the_goal(sup_settings, monkeypatch):
+def test_usage_of_calls_made_before_an_exhaustion_exception_is_added_to_the_goal(repo, isolated_home, monkeypatch):
     """R8: the executor call that finished before the reviewer ran into quota counts, plus the exception's tokens."""
     usage = {"input": 10, "output": 5, "cached": 20, "total": None}  # 17 quota tokens a call
 
@@ -1744,7 +1800,7 @@ def test_usage_of_calls_made_before_an_exhaustion_exception_is_added_to_the_goal
                                   log_path=None, usage=usage)
 
     monkeypatch.setattr(pipeline, "run_role", fake)
-    supervisor, goal, row = run_goal(sup_settings, graph_of(node("a", ["a"])))
+    supervisor, goal, row = run_goal(no_waiting(repo), graph_of(node("a", ["a"])))
     assert row["status"] == "quota_exhausted"
     assert row["usage"] == {"executor_calls": 1, "reviewer_calls": 0, "tokens_used": 34, "unmeasured_calls": 0}
     assert supervisor.store.attempt(goal, "a", 1)["usage"] == row["usage"]
@@ -1781,3 +1837,188 @@ def test_usage_of_calls_made_before_another_exception_is_added_to_the_goal(sup_s
     row = store.goal(goal)
     assert row["phase"] == "ready"
     assert row["usage"] == {"executor_calls": 2, "reviewer_calls": 1, "tokens_used": 51, "unmeasured_calls": 0}
+
+
+# --- quota: park, wait, go on (S1b, part B) --------------------------------------------------------------
+
+ONE = graph_of(node("a", ["a"]))
+
+
+def quota(reset_at=None, usage=None):
+    return engines.QuotaExhausted("limit", reset_at=reset_at, usage=usage)
+
+
+def test_quota_in_an_executor_call_parks_and_the_same_attempt_goes_on(repo, isolated_home, monkeypatch):
+    settings = reload(repo, supervisor="[supervisor.budget]\nmax_wall_time = 10\n")  # the wait is not run time
+    roles = Stops(monkeypatch, {0: quota(1600.0, USAGE)})
+    supervisor, now = patient(settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, settings))
+    store, row = supervisor.store, supervisor.store.goal(supervisor.last_goal)
+    assert goal == supervisor.last_goal and row["phase"] == "ready" and row["wake_at"] is None
+    assert now[0] == 1600 and row["idle"] == 600
+    assert roles.order == ["executor a1", "executor a1", "reviewer a1"]
+    assert pipeline.INTERRUPTED not in roles.prompts[0] and pipeline.INTERRUPTED in roles.prompts[1]
+    attempt = store.attempt(goal, "a", 1)
+    assert row["usage"] == {"executor_calls": 1, "reviewer_calls": 1, "tokens_used": 17, "unmeasured_calls": 2}
+    assert attempt["usage"] == row["usage"] and attempt["status"] == "ready"
+    [checkpoint] = [effect for effect in store.effects(goal) if effect["kind"] == "checkpoint"]
+    assert checkpoint["state"] == "done" and gitops.is_ancestor(repo, checkpoint["sha"], attempt["head_sha"])
+    assert git(repo, "show", f"{checkpoint['sha']}:a/half.py") == "HALF = 1"
+    assert "a/half.py" in branch_files(repo, f"harness/{goal}")
+
+
+def test_quota_in_the_reviewer_does_not_pay_the_executor_twice(repo, isolated_home, monkeypatch):
+    # The one executor call that the goal may make is spent when it parks: the review of it must still run.
+    settings = reload(repo, supervisor="[supervisor.budget]\nmax_executor_rounds = 1\n")
+    roles = Stops(monkeypatch, {1: quota(1100.0)})
+    supervisor, _now = patient(settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, settings))
+    row = supervisor.store.goal(goal)
+    assert row["phase"] == "ready" and roles.order == ["executor a1", "reviewer a1", "reviewer a1"]
+    assert (row["usage"]["executor_calls"], row["usage"]["reviewer_calls"]) == (1, 1)
+    attempt = supervisor.store.attempt(goal, "a", 1)
+    assert "checkpoint" not in git(repo, "log", "--format=%s", attempt["branch"])  # the round was committed already
+
+
+@pytest.mark.parametrize("last,after", [(APPROVE, []), (CHANGES, ["executor a2", "reviewer a2"])])
+def test_quota_in_a_fix_round_keeps_the_findings_and_the_rounds_left(sup_settings, monkeypatch, last, after):
+    roles = Stops(monkeypatch, {2: quota(1100.0)}, verdicts=[CHANGES, last])
+    supervisor, _now = patient(sup_settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, sup_settings))
+    assert supervisor.store.goal(goal)["phase"] == "ready"
+    # Two rounds an attempt: the second is done again after the stop, and there is no third one.
+    assert roles.order == ["executor a1", "reviewer a1", "executor a1", "executor a1", "reviewer a1", *after]
+    assert all("wrong value" in prompt for prompt in roles.prompts[2:5])
+    # The second executor call wrote nothing new: the round still counts the work of the call that was stopped.
+    first = supervisor.store.attempt(goal, "a", 1)
+    assert first["status"] == ("changes" if after else "ready") and first["outcome"]["rounds"] == 2
+
+
+def test_an_unknown_reset_time_waits_longer_each_time_and_not_beyond_park_hold(repo, isolated_home, monkeypatch):
+    settings = reload(repo, supervisor="[supervisor]\npark_hold = 200\n")
+    roles = Stops(monkeypatch, {0: quota(), 1: quota(), 2: quota()})
+    supervisor, now = patient(settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, settings))
+    row = supervisor.store.goal(goal)
+    # 60 s, then 120 s; the next 240 s are more than this process has left.
+    assert now[0] == 1180 and row["wake_at"] == 1180 + 240 and len(roles.calls) == 3
+    assert (row["phase"], row["status"], row["lease_owner"]) == ("parked", "quota_exhausted", None)
+    status = supervisor.status(goal)
+    assert status["wake_at"] == 1420 and [item["status"] for item in status["nodes"]] == ["quota_parked"]
+    supervisor.resume(goal)  # a person may go on before the time has come
+    row = supervisor.store.goal(goal)
+    assert now[0] == 1180 and row["phase"] == "ready" and supervisor.status(goal)["wake_at"] is None
+    assert roles.order == ["executor a1"] * 4 + ["reviewer a1"]
+
+
+def test_a_role_budget_parks_until_its_period_ends(sup_settings, monkeypatch):
+    roles = Stops(monkeypatch, {0: engines.BudgetExhausted("day", 1700.0)})
+    supervisor, now = patient(sup_settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, sup_settings))
+    assert supervisor.store.goal(goal)["phase"] == "ready" and now[0] == 1700 and len(roles.calls) == 3
+
+
+@pytest.mark.parametrize("value", ["\"soon\"", "[]"])
+def test_park_hold_must_be_a_number(repo, isolated_home, value):
+    settings = reload(repo, supervisor=f"[supervisor]\npark_hold = {value}\n")
+    with pytest.raises(StartRefused, match="park_hold"):
+        Supervisor(settings).start(ONE, approve=approve_hash(ONE, settings))
+
+
+@pytest.mark.parametrize("policy", ["route", "park"])
+def test_the_fallback_policy_of_code_nodes(repo, isolated_home, monkeypatch, policy):
+    settings = reload(repo, supervisor=f"[supervisor.fallback]\ncode = \"{policy}\"\n")
+    roles = Roles(monkeypatch, write_node_file)
+    run_goal(settings, ONE)
+    assert [kwargs.get("allow_fallback", True) for _role, kwargs, _cwd in roles.calls] == [policy == "route"] * 2
+
+
+def test_a_call_that_another_role_answered_is_reported_also_after_a_stop(sup_settings, monkeypatch):
+    roles = Stops(monkeypatch, {1: quota(1100.0)})
+
+    def routed(settings, role, prompt, **kwargs):
+        result = roles(settings, role, prompt, **kwargs)
+        result.role = "executor_gm" if role == "executor" else role
+        return result
+
+    monkeypatch.setattr(pipeline, "run_role", routed)
+    supervisor, _now = patient(sup_settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, sup_settings))
+    assert "a attempt 1, round 1: executor_gm (fake) instead of executor" in supervisor.status(goal)["notes"]
+
+
+def parked_goal(settings, monkeypatch, stops):
+    roles = Stops(monkeypatch, stops)
+    supervisor, now = patient(settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, settings))
+    assert supervisor.store.goal(goal)["phase"] == "parked"
+    return roles, supervisor, goal, now
+
+
+def test_a_checkpoint_whose_branch_moved_is_not_resumed(repo, isolated_home, monkeypatch):
+    settings = no_waiting(repo)
+    roles, supervisor, goal, _now = parked_goal(settings, monkeypatch, {0: quota(usage=USAGE)})
+    worktree, _branch = gitops.worktree_names(settings, g.attempt_name(goal, "a", 1))
+    git(worktree, "commit", "-q", "--allow-empty", "-m", "not from the harness")
+    supervisor.resume(goal)
+    store = supervisor.store
+    assert store.goal(goal)["phase"] == "ready" and roles.order == ["executor a1", "executor a2", "reviewer a2"]
+    first = store.attempt(goal, "a", 1)
+    assert first["status"] == "discarded" and first["usage"]["tokens_used"] == 17
+    assert store.goal(goal)["usage"]["tokens_used"] == 17  # counted when it parked, and not again
+    assert store.effect(f"discard:{g.attempt_name(goal, 'a', 1)}")["state"] == "done"
+
+
+def test_a_checkpoint_the_test_policy_refuses_is_not_committed(repo, isolated_home, monkeypatch):
+    def preflight(settings, worktree, command, *, log):
+        if (worktree / "a" / "half.py").exists():
+            raise testbox.PolicyRefused("not a tree to test")
+
+    monkeypatch.setattr(testbox, "preflight", preflight)
+    roles, supervisor, goal, _now = parked_goal(no_waiting(repo), monkeypatch, {0: quota()})
+    attempt = supervisor.store.attempt(goal, "a", 1)
+    assert git(repo, "rev-parse", attempt["branch"]) == attempt["base_sha"] == attempt["head_sha"]
+    supervisor.resume(goal)  # the run goes on and ends as it would have without the stop
+    item = supervisor.store.node(goal, "a")
+    assert item["status"] == "env_blocked" and len(roles.calls) == 1
+
+
+def test_a_checkpoint_that_fails_still_counts_the_tokens(sup_settings, monkeypatch):
+    def refuse(*args):
+        raise gitops.GitTamperError("not the .git that git wrote")
+
+    Stops(monkeypatch, {0: quota(usage=USAGE)})
+    monkeypatch.setattr(pipeline, "stage_and_commit", refuse)
+    supervisor, goal, row = run_goal(sup_settings, ONE)
+    assert row["status"] == "blocked:worktree_tampered:a" and row["usage"]["tokens_used"] == 17
+    assert supervisor.store.node(goal, "a")["status"] == "env_blocked"
+
+
+def test_cancel_of_a_parked_goal(repo, isolated_home, monkeypatch):
+    main = git(repo, "rev-parse", "main")
+    roles, supervisor, goal, _now = parked_goal(no_waiting(repo), monkeypatch, {0: quota(usage=USAGE)})
+    head = supervisor.store.attempt(goal, "a", 1)["head_sha"]
+    assert supervisor.cancel(goal)
+    assert_cancelled(supervisor, goal, repo, main, {"a": "cancelled"})
+    attempt = supervisor.store.attempt(goal, "a", 1)
+    assert attempt["status"] == "cancelled" and git(repo, "rev-parse", attempt["branch"]) == head
+    assert supervisor.store.goal(goal)["usage"]["tokens_used"] == attempt["usage"]["tokens_used"] == 17
+    assert len(roles.calls) == 1
+
+
+@pytest.mark.parametrize("event", ["cancel", "taken"])
+def test_the_waiting_process_leaves_the_goal_to_a_cancel_or_another_runner(sup_settings, monkeypatch, event):
+    roles = Stops(monkeypatch, {0: quota(1600.0)})
+    other = []
+
+    def on_sleep(now):
+        if now == 1010:
+            goal = supervisor.last_goal
+            other.append(supervisor.store.request_cancel(goal) if event == "cancel"
+                         else supervisor.store.claim(goal, "other", 180))
+
+    supervisor, now = patient(sup_settings, on_sleep)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, sup_settings))
+    row = supervisor.store.goal(goal)
+    assert other and now[0] == 1010 and len(roles.calls) == 1
+    assert (row["phase"], row["lease_owner"]) == (("cancelled", None) if event == "cancel" else ("parked", "other"))

@@ -830,6 +830,22 @@ def resume_point(settings: Settings, run_id: str) -> dict[str, Any]:
         return {}
 
 
+def checkpoint(settings: Settings, worktree: Path, run: Run) -> str:
+    """Commit what an interrupted executor call left, under the rules of a round commit; returns the head.
+
+    What must not be committed stays in the worktree, and the resumed run meets the same refusal.
+    """
+    if resume_point(settings, run.id).get("next") == "executor":
+        try:
+            if command := tests_command(settings):
+                gitops.block_populated_gitlinks(worktree)
+                testbox.preflight(settings, worktree, command, log=run.test_log)
+            stage_and_commit(settings, worktree, f"harness {run.id}: checkpoint", run)
+        except testbox.PolicyRefused as refused:
+            run.test_log(f"no checkpoint commit: {refused}")
+    return gitops.git("rev-parse", "HEAD", cwd=worktree)
+
+
 INTERRUPTED = ("An earlier call on this task was stopped before it ended. The worktree may hold its unfinished work: "
                "read it and go on from there.")
 

@@ -187,6 +187,13 @@ def test_no_fallback_raises(settings, monkeypatch, tmp_path):
         engines.run_role(settings, "scout", "hi", log_dir=tmp_path)
 
 
+def test_a_call_can_refuse_the_fallback(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "run_codex", lambda *a, **k: (_ for _ in ()).throw(engines.QuotaExhausted("x")))
+    monkeypatch.setattr(engines, "run_claude", lambda *a, **k: pytest.fail("fallback started"))
+    with pytest.raises(engines.QuotaExhausted):
+        engines.run_role(settings, "reviewer", "review", log_dir=tmp_path, allow_fallback=False)
+
+
 def test_default_account_is_codex_home(settings, monkeypatch, tmp_path):
     home = tmp_path / "codex"
     home.mkdir()

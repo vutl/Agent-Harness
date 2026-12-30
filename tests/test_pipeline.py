@@ -686,6 +686,20 @@ def test_execute_resumes_existing_worktree(repo, settings, monkeypatch):
     assert changed == {"first.py", "wip.txt", "second.py"}
 
 
+def test_execute_stores_its_outcome_for_a_caller_that_died(settings, monkeypatch):
+    run = pipeline.Run.new(settings, "stored")
+    assert pipeline.ExecOutcome.stored({}) is None
+    execution_roles(monkeypatch, lambda cwd, n: (cwd / "feature.py").write_text("1\n"), verdict="changes",
+                    issues=[ISSUE])
+    outcome = pipeline.execute(settings, run=run, task="task", plan="plan", executor="executor", max_rounds=0)
+    meta = pipeline.load_run(settings, run.id)
+    assert pipeline.ExecOutcome.stored(meta) == outcome and outcome.open_issues
+    assert pipeline.resume_point(settings, run.id) == {}  # it ended: a resume starts new rounds
+    run.reopen()
+    meta = pipeline.load_run(settings, run.id)
+    assert pipeline.ExecOutcome.stored(meta) is None and meta["executor_calls"] == 0 and meta["base"] == outcome.base
+
+
 def test_execute_resume_reuses_and_samples_baseline(repo, settings, monkeypatch):
     command = (
         """sh -c 'test -f linked.txt && """

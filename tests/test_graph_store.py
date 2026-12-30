@@ -73,6 +73,7 @@ def test_concurrent_open_migrates_old_goal_and_node_tables(tmp_path, clock):
             store = future.result(timeout=10)
             row = store.goal("g1")
             assert row["idle"] == 0 and row["idle_since"] is None and row["cancel_requested"] is None
+            assert row["wake_at"] is None
             node = store.node("g1", "a")
             assert node["pid"] == 123 and node["pid_start"] is None
 
