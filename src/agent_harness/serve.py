@@ -445,6 +445,7 @@ class Service:
 
     def _continue(self, session: str, messages: list[Message], state: dict[str, Any]) -> str:
         agent, shell = self._agent(session, state)
+        self.sessions.save(session, messages, state)  # with a new worktree: a retry goes on there
         ctx = agent.ctx
         messages, _used = compact(messages, agent.provider, agent.model, role="serve", session=session,
                                   limit_tokens=int(self.config.get("compact_at_tokens", 60_000)))
@@ -573,8 +574,8 @@ class Service:
                 note = "(submodule/gitlink changes, not shown as text: " + ", ".join(links) + ")"
                 diff += ("\n" if diff else "") + note
             # New files the agent has not committed yet (the index is left alone).
-            others = gitops.git_process("ls-files", "-z", "--others", "--exclude-standard", cwd=worktree,
-                                        errors="surrogateescape").stdout  # each name exactly as it is
+            others = gitops.bounded_process("ls-files", "-z", "--others", "--exclude-standard",
+                                            cwd=worktree).stdout  # each name exactly as it is
             for path in filter(None, others.split("\0")):
                 if not regular_file(worktree / path, worktree.resolve()):
                     continue
@@ -582,6 +583,8 @@ class Service:
                 diff += ("\n" if diff else "") + added.stdout.strip()
         except gitops.GitTamperError as exc:  # blocked: git is not run in a worktree whose .git was changed
             return f"(diff not shown: the session's worktree git directory was changed: {exc})"
+        except gitops.GitError as exc:
+            return f"(diff not shown: {exc})"
         return diff
 
     def on_ship(self, events: list[Event]) -> str:

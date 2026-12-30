@@ -464,17 +464,13 @@ def git_process(*args: str, cwd: Path, check: bool = False,
                 errors: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run git. ``errors="replace"`` decodes the output as UTF-8 with replacement characters, for text that only
     goes into a prompt (a non-UTF-8 file in a diff must not crash a run); path lists keep the strict default.
-    The output is as git wrote it: text mode would turn a carriage return in a file name into another name.
 
     In a harness worktree the call is pinned to the git directory git registered for it and refused with
     ``GitTamperError`` when the worktree's ``.git`` is no longer the pointer git wrote (see the module docstring).
     Every other call is a main-checkout call: user configuration applies, discovery stops at the checkout."""
     argv, env = _git_call(args, cwd)
-    done = subprocess.run(argv, cwd=cwd, capture_output=True, env=env)
-    output, error = done.stdout.decode("utf-8", errors or "strict"), done.stderr.decode("utf-8", "replace")
-    if check and done.returncode:
-        raise subprocess.CalledProcessError(done.returncode, argv, output, error)
-    return subprocess.CompletedProcess(argv, done.returncode, output, error)
+    decoding: dict[str, Any] = {"encoding": "utf-8", "errors": errors} if errors else {"text": True}
+    return subprocess.run(argv, cwd=cwd, capture_output=True, check=check, **decoding, env=env)
 
 
 def bounded_process(*args: str, cwd: Path, verifying: str | None = None) -> subprocess.CompletedProcess[str]:
