@@ -303,7 +303,7 @@ def handle(message: dict[str, Any], *, tools: list[dict[str, Any]] = TOOLS,
 def serve(stdin: Any = None, stdout: Any = None, *,
           handler: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
           line_limit: int | None = None) -> int:
-    """Answer one JSON message per line until the client leaves or sends a line longer than ``line_limit`` bytes."""
+    """Answer one JSON message per line until the client leaves or sends a line longer than ``line_limit``."""
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
     handler = handle if handler is None else handler
     while line := stdin.readline(-1 if line_limit is None else line_limit + 1):

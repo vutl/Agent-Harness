@@ -93,7 +93,8 @@ def test_invalid_arguments_are_audited(shell, monkeypatch, arguments):
     (180, {}, 120), (23, {}, 23), (180, {"timeout": 300}, 180), (180, {"timeout": 5}, 5),
 ])
 def test_timeout_limits(shell, monkeypatch, cap, arguments, seconds):
-    shell.settings.data["tests"].update(timeout=cap, command="runner -q")
+    shell.settings.data["tests"]["timeout"] = cap
+    shell._program_of = "runner -q"
 
     def run(settings, worktree, command, *, timeout, program_of, execution_id, cancel, log):
         assert command == "check" and program_of == "runner -q"
@@ -148,10 +149,28 @@ def test_no_command_runs_after_a_lost_audit_record(shell, monkeypatch):
         return sandbox.ExecResult("completed", exit_code=0, output=b"fine")
 
     monkeypatch.setattr(testbox, "run", run)
-    (shell.run.dir / "sandbox.jsonl").mkdir()
+    (shell.run.dir / "sandbox.jsonl").mkdir()  # not a file that can be appended to
     for command in ("first", "second"):
         assert call(shell, command=command) == ("blocked: the audit record could not be written", True)
     assert ran == ["first"]
+
+
+def test_a_lost_audit_record_of_a_quarantine_withholds_the_output(shell, monkeypatch):
+    result = sandbox.ExecResult("completed", exit_code=0, output=b"not audited", reason="unclean", quarantined=True)
+    monkeypatch.setattr(testbox, "run", lambda *a, **kw: result)
+    (shell.run.dir / "sandbox.jsonl").mkdir()
+    assert call(shell, command="first") == ("blocked: unclean", True) and shell._refusal.quarantined
+
+
+def test_the_test_command_of_the_run_names_the_program_to_read(settings, monkeypatch):
+    seen = []
+    monkeypatch.setattr(testbox, "run", lambda *a, program_of, **kw: (
+        seen.append(program_of) or sandbox.ExecResult("completed", exit_code=0)))
+    settings.data["tests"]["command"] = "configured -q"
+    for tests in (None, "override -q", ""):
+        shell = workershell.WorkerShell(settings, settings.root, Run.new(settings, "worker-shell"), tests=tests)
+        assert call(shell, command="named") == ("exit code 0", False)
+    assert seen == ["configured -q", "override -q", "sh"]
 
 
 def test_handover_is_refused_after_a_configuration_change_or_a_quarantine(shell, monkeypatch):
@@ -270,7 +289,8 @@ def test_interrupt_during_join_still_removes_directory(shell, short_home, monkey
 
 
 @pytest.mark.outside_sandbox("a Unix socket")
-def test_a_client_that_leaves_cancels_its_command(shell, short_home, monkeypatch):
+@pytest.mark.parametrize("unread", [b"", b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'])
+def test_a_client_that_leaves_cancels_its_command(shell, short_home, monkeypatch, unread):
     started, ended = threading.Event(), threading.Event()
 
     def run(*args, cancel, **kwargs):
@@ -287,7 +307,9 @@ def test_a_client_that_leaves_cancels_its_command(shell, short_home, monkeypatch
         with connect(config) as client:
             request = message("tools/call", name="exec", arguments={"command": "wait"})
             client.sendall(json.dumps(request).encode() + b"\n")
-            assert started.wait(30) and not ended.is_set()
+            assert started.wait(30)
+            client.sendall(unread)
+            assert not ended.wait(0.2)
         assert ended.wait(30) and not shell._closing.is_set()
     assert [r["status"] for r in audit(shell)] == ["cancelled"]
 

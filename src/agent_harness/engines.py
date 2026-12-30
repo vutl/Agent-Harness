@@ -1000,7 +1000,9 @@ def _claude_requested_tools(settings: Settings, config: dict[str, Any]) -> list[
 
 
 def _claude_exec(settings: Settings, config: dict[str, Any]) -> bool:
-    entries = settings.section("claude_tool_sets").get(config.get("tool_set") or "", [])
+    if not config.get("tool_set"):
+        return False
+    entries = settings.section("claude_tool_sets").get(config["tool_set"], [])
     return "Exec" in entries and any(_tool_name(entry) in ("Edit", "Write") for entry in entries)
 
 

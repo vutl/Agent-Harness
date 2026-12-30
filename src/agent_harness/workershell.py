@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shutil
 import socket
 import tempfile
@@ -45,11 +46,14 @@ _TOOLS = [{
 
 
 class WorkerShell:
-    def __init__(self, settings: Settings, worktree: Path, run: Run, cancel: sandbox.Cancellation | None = None):
+    def __init__(self, settings: Settings, worktree: Path, run: Run, cancel: sandbox.Cancellation | None = None,
+                 tests: str | None = None):
         self.settings = settings
         self.worktree = worktree
         self.run = run
         self.cancel = cancel
+        # A worker must not make a program readable by naming it: the test command of the run decides that.
+        self._program_of = (tests_command(settings) if tests is None else tests) or "sh"
         self._closing = threading.Event()
         self._lock = threading.Lock()
         self._connection: socket.socket | None = None
@@ -137,10 +141,13 @@ class WorkerShell:
         with self._lock:
             if self._connection is None:
                 return False
+            poll = select.poll()
+            poll.register(self._connection, select.POLLIN)
+            state = next((state for _, state in poll.poll(0)), 0)
+            if state & ~select.POLLIN:  # closed, although a message may still wait to be read
+                return True
             try:
-                return self._connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
-            except BlockingIOError:
-                return False
+                return bool(state) and self._connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
             except OSError:
                 return True
 
@@ -185,9 +192,8 @@ class WorkerShell:
                 if self.is_set():
                     result = sandbox.ExecResult("blocked", reason="cancelled")
                 else:
-                    # A worker must not make a program readable by naming it: the test command decides that.
                     result = testbox.run(self.settings, self.worktree, command, timeout=seconds,
-                                         program_of=tests_command(self.settings) or "sh",
+                                         program_of=self._program_of,
                                          execution_id=execution_id, cancel=self, log=self.run.test_log)
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
             result = sandbox.ExecResult("blocked", reason=f"{type(exc).__name__}: {exc}")
@@ -200,10 +206,10 @@ class WorkerShell:
             self._refusal = sandbox.ExecResult("blocked", reason=reason, quarantined=True)
         output = self._output(result)
         audited = replace(result, reason=reason, output=b"", cut=None)
-        if not self.run.audit_sandbox("worker", command, self.worktree, start, audited) and not self._refusal:
-            reason = "the audit record could not be written"
-            self._refusal = sandbox.ExecResult("blocked", reason=reason)
-            result, output = self._refusal, ""
+        if not self.run.audit_sandbox("worker", command, self.worktree, start, audited):
+            if not self._refusal:
+                self._refusal = sandbox.ExecResult("blocked", reason="the audit record could not be written")
+            result, reason, output = self._refusal, self._refusal.reason, ""
         failed = True
         if result.quarantined:
             line = f"blocked: {reason}"

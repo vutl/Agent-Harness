@@ -1019,7 +1019,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
     if sandbox_tests:
         from .workershell import WorkerShell
 
-        executor_kwargs["shell"] = WorkerShell(settings, worktree, run, cancel=cancel)
+        executor_kwargs["shell"] = WorkerShell(settings, worktree, run, cancel=cancel, tests=command)
     role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
 
     def call_kwargs() -> dict[str, Any]:
