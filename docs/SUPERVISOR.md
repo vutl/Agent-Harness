@@ -271,12 +271,12 @@ class ApprovalPolicy(Protocol):
 | Mode | Meaning | Status |
 |---|---|---|
 | `always` (default) | Every task graph, and every graph change listed in §8.1, needs a human approval. | Implemented (S1 CLI confirmation, S2 approvals table) |
-| `risk_based` | Approval only when the graph exceeds configured scope, budget or risk thresholds (for example a write-set outside allowed dirs, an estimate over a limit, a higher-tier role, a new backend). | Interface only. Needs a configured goal budget and calibrated estimates (S6: within 2× of actual). |
+| `risk_based` | Approval only when the graph exceeds configured scope, budget or risk thresholds (for example a write-set outside allowed dirs, an estimate over a limit, a higher-tier role, a new backend). | Implemented for write sets and the number of tasks (S2, part A). Thresholds on cost need calibrated estimates (S6: within 2× of actual). |
 | `preauthorized` | Runs without a prompt inside a pre-approved workflow template (user layer: template hash, allowed backends, roles, write scopes and maximum budget), for recurring work. Any deviation from the template goes to the human. | Interface only. |
 
 - The mode is a user-layer key; a repo layer cannot set it.
-- Until the other modes are implemented, `ah orchestrate` refuses any value other than `always`
-  (fail-closed), rather than silently treating it as `always`.
+- `ah orchestrate` refuses a value it does not know, `preauthorized` included (fail-closed), rather than silently
+  treating it as `always`.
 - **S1 approval.** S1 has no approvals-table flow yet. For a CLI `--graph` file, `always` is
   satisfied by an interactive confirmation that shows the graph hash, baseline hashes, estimate
   and budget, or by `--approve <graph_hash>` matching the computed hash. The confirmation is stored
@@ -1202,17 +1202,26 @@ Deviations from the design above:
   graph, its hash and the base commit. `approval.reasons` says why a person has to decide: always with
   `approve_plan = "always"`; with `"risk_based"` when a write set leaves `[supervisor] auto_approve.write` or there are
   more than `max_nodes` tasks. The question is an approval of action `goal_plan` in session `goal:<id>` whose text is
-  the whole graph. It is answered by `ah approve`, at the terminal that planned the goal, or on the web page. An
-  answer counts for the graph hash it was asked about, and for no other.
+  the whole graph. It is answered by `ah approve`, at the terminal that planned the goal, or on the web page; a
+  terminal shows the graph and then asks for a `yes`. `ah notifications` shows it whole too. An answer counts for the
+  graph hash it was asked about, and for no other. `ah approve` refuses a client of the MCP server, but an agent with
+  a shell on the host can still call it: the sandbox, not this check, is what keeps workers from it.
 - **The start is part of the resume.** `ah goal resume` starts an approved goal that has no nodes yet. A start that
   was killed left at most a worktree and a branch at the base commit: they are removed and made again. A start that
-  fails leaves the goal `halted` with the reason. `ah orchestrate --graph FILE --approve HASH` still discards it.
+  fails, or that the configuration refuses by now, leaves the goal `halted` with the reason.
+  `ah orchestrate --graph FILE --approve HASH` still discards it; with `--detach` it is a goal like the others.
 - **Who goes on.** `Supervisor.due` lists the goals that need nobody: answered, parked with the quota back, or with an
   expired lease, which only a dead process leaves. A goal that somebody stopped gave its lease up and is not one.
   `supervisor.wake` runs `ah goal resume <goal> --wait` as a background job `<goal>.r<N>`: one at a time, not within
-  10 minutes of the last, and three in all; then a notification asks for a person. `ah approve`, `--detach` and every
-  round of `ah serve` call it. The goal's lease decides between two of them.
-- **Telling.** The end of a goal, a halt and a quarantine are entries of the outbox with the next command.
+  10 minutes of the last, and at most three without progress (a task that ended, or a stop to wait for quota); then a
+  notification asks for a person. `ah approve`, `--detach` and every round of `ah serve` call it. The goal's lease
+  decides between two of them.
+- **Sleep and shutdown.** A background run whose lease ran out while the machine slept claims the goal again, three
+  times without progress. SIGTERM ends it without giving the lease up, so after a restart the goal is due. A job that
+  was cancelled is not started again by itself.
+- **Telling.** The end of a goal, a halt, a quarantine and a background run that was refused are entries of the outbox
+  with the next command. `ah serve` and the background run put them on the desktop, each once, and no question that
+  was answered meanwhile.
 - **MCP.** `harness_goal(goal, dry_run?)` plans in the background and submits; `harness_goal_status` reads;
   `harness_cancel` also cancels a goal. There is no tool that approves.
 - Deviations from §2.1 and §10:
@@ -1224,6 +1233,8 @@ Deviations from the design above:
     with parallel goals (S5).
   - `risk_based` looks at write sets and the number of tasks. What bounds a goal that nobody watches is the same in
     both modes: the sandbox, the budget, the protected paths, and that nothing leaves the goal's branch.
+- Limits: a planning job holds the MCP server's job slot while it runs; all due goals start at the same time (S5 adds
+  slots); write sets are compared with the main checkout as it is when the goal starts.
 
 ## S2, part B: implemented
 

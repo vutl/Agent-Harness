@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import itertools
 import json
 import os
 import secrets
@@ -39,7 +40,7 @@ from . import approval, budget, gitops, integrate, integrity, jobs, pipeline, re
 from .backends import get_backend
 from .config import Settings
 from .core import graph as g
-from .core import quarantine
+from .core import hostexec, quarantine
 from .core.events import EventStore
 from .core.tools import _defer_sigterm
 from .decompose import ValidatedGraph, validate_graph
@@ -75,30 +76,41 @@ class ApprovalRefused(StartRefused):
         super().__init__(f"approval required: rerun with --approve {graph_hash}")
 
 
-WAKES, WAKE_AGAIN = 3, 600  # background jobs for one goal, and the seconds between two of them
+# Tries to go on with a goal that gets nowhere, and the seconds between two background jobs for it.
+WAKES, WAKE_AGAIN = 3, 600
 
 
 def wake(settings: Settings, goal: str) -> str | None:
     """Go on with ``goal`` in a background job; the job's id, or ``None`` when there is nothing to start.
 
     The goal's lease decides who runs it, this only saves a process that would find it taken. A job ends when its goal
-    has ended or stopped, so a goal that still can go on after ``WAKES`` of them takes its process (or the machine)
-    down, or is refused each time: that is for a person.
+    has ended or stopped, so a goal that still can go on after ``WAKES`` of them, with nothing done since the first,
+    takes its process (or the machine) down, or is refused each time: that is for a person. So is a job that somebody
+    cancelled.
     """
-    ended = []
-    while (job := jobs.status(settings, f"{goal}.r{len(ended) + 1}")) is not None:
+    ended: list[dict[str, Any]] = []
+    for number in itertools.count(1):
+        name = f"{goal}.r{number}"
+        job = jobs.status(settings, name)
+        if job is None:
+            try:
+                jobs.check_name(settings, name)
+            except jobs.JobCollision:  # reserved by a start that died before it had a process
+                continue
+            break
         if job["state"] in jobs.ACTIVE_STATES:
             return None
         ended.append(job)
-    if ended and time.time() - ended[-1]["started"] < WAKE_AGAIN:
+    if ended and (ended[-1]["state"] == "cancelled" or time.time() - ended[-1]["started"] < WAKE_AGAIN):
         return None
-    if len(ended) >= WAKES:
-        EventStore(settings.state_dir / "serve.db").notify(
+    database = settings.state_dir / "serve.db"
+    since = g.GraphStore(database).progressed(goal)
+    if sum(job["started"] >= since for job in ended) >= WAKES:
+        EventStore(database).notify(
             "outcome", f"goal {goal} does not go on by itself",
-            f"{len(ended)} background runs ended early; output of the last one: {ended[-1]['log']}\n"
-            f"Next: ah goal resume {goal}", session=f"goal:{goal}", ref=f"stuck:{goal}", once=True)
+            f"{WAKES} background runs ended early; output of the last one: {ended[-1]['log']}\n"
+            f"Next: ah goal resume {goal}", session=f"goal:{goal}", ref=f"stuck:{name}", once=True)
         return None
-    name = f"{goal}.r{len(ended) + 1}"
     # -P -E: see jobs.start
     command = [sys.executable, "-P", "-E", "-m", "agent_harness.cli", "goal", "resume", goal, "--wait"]
     try:
@@ -121,6 +133,7 @@ class Supervisor:
         self.owner = owner or f"supervisor-{os.getpid()}-{secrets.token_hex(3)}"
         self._cancel = g.GoalCancellation()
         self.last_goal: str | None = None  # the goal row ``start`` created, once it exists
+        self._background = False           # nobody watches: ``resume(wait=True)``
 
     # --- start / resume -------------------------------------------------------------
 
@@ -142,14 +155,23 @@ class Supervisor:
             approval_id=asked, base_sha=base_sha, budget=validated.limits)
         self.last_goal = goal
 
-    def submit(self, graph: dict[str, Any], *, spec: str = "", summary: str = "") -> str:
+    @staticmethod
+    def _check_hash(validated: ValidatedGraph, approve: str | None) -> None:
+        if approve is None or not hmac.compare_digest(str(approve), validated.graph_hash):
+            raise ApprovalRefused(validated.graph_hash)
+
+    def submit(self, graph: dict[str, Any], *, spec: str = "", summary: str = "", approve: str | None = None) -> str:
         """Store ``graph`` as a goal that ``resume`` starts once it is approved; ``summary`` is what a person reads.
+        ``approve``: the hash, like for ``start``; then nobody is asked.
 
         The question comes first: a goal that nobody was asked about could never be approved.
         """
         validated, base_sha = self._check_graph(graph)
         goal = g.new_goal_id(self.clock())
-        if why := approval.reasons(self.settings, validated):
+        if approve is not None:
+            self._check_hash(validated, approve)
+            self._create(goal, validated, base_sha, spec, mode="cli_flag")
+        elif why := approval.reasons(self.settings, validated):
             asked = self.events.request_approval(
                 f"goal:{goal}", approval.ACTION, f"start goal {goal}: {validated.graph['goal_summary'][:80]}",
                 {"goal": goal, "graph_hash": validated.graph_hash, "base_sha": base_sha, "reasons": why,
@@ -171,8 +193,7 @@ class Supervisor:
     def start(self, graph: dict[str, Any], *, approve: str | None = None, spec: str = "") -> str:
         """Validate, check the approval, create the goal and run it to a stopping point; returns the goal id."""
         validated, base_sha = self._check_graph(graph)
-        if approve is None or not hmac.compare_digest(str(approve), validated.graph_hash):
-            raise ApprovalRefused(validated.graph_hash)
+        self._check_hash(validated, approve)
         goal = g.new_goal_id(self.clock())
         with contextlib.ExitStack() as lease:
             with contextlib.ExitStack() as init:
@@ -189,10 +210,16 @@ class Supervisor:
         """Start an approved goal that has no nodes yet, also after an earlier start that died or failed."""
         if (answer := self.answer(row)) != "approved":
             raise StartRefused(f"goal {fence.goal}: its graph is not approved ({answer})")
-        validated = validate_graph(row["graph"], self.settings)  # the configuration may have changed since
-        if validated.graph_hash != row["graph_hash"]:
-            raise StartRefused(f"goal {fence.goal}: its graph is not the one that was approved")
-        self._clear_start(fence.goal, row["base_sha"])
+        try:
+            validated = validate_graph(row["graph"], self.settings)  # the configuration may have changed since
+            if validated.graph_hash != row["graph_hash"]:
+                raise StartRefused(f"goal {fence.goal}: its graph is not the one that was approved")
+            self._clear_start(fence.goal, row["base_sha"])
+        except (g.FenceLost, gitops.SandboxQuarantineError):
+            raise
+        except Exception as exc:  # a person approved this goal, and may not see this process
+            self._halt(fence, f"error:{type(exc).__name__}: {exc}"[:200], phase=g.HALTED)
+            raise
         with self._initialize(fence, validated, row["base_sha"], keep=True):
             pass
 
@@ -291,15 +318,15 @@ class Supervisor:
     def due(self) -> list[str]:
         """Goals that can go on without a person and that no process has.
 
-        One that was stopped gave up its lease and waits for ``ah goal resume``. An expired lease was left by a runner
-        that died."""
+        One that was stopped gave up its lease and waits for ``ah goal resume``, also when that was before its first
+        task. An expired lease was left by a runner that died."""
         now, found = self.store.clock(), []
         for row in self.store.unfinished():
             held = row["lease_owner"] is not None and row["lease_until"] is not None
             if held and row["lease_until"] > now or row["cancel_requested"] is not None:
                 continue
             if row["phase"] == g.APPROVE:
-                ready = self.answer(row) != "pending"
+                ready = self.answer(row) != "pending" and (held or not row["lease_token"])
             elif row["phase"] == g.PARKED:
                 ready = row["wake_at"] <= now
             else:
@@ -315,11 +342,29 @@ class Supervisor:
         runs again, idempotent by its key, with no new model call. An attempt that was still running is
         discarded and re-run as attempt N+1, unless its run had ended: then its result counts. A parked attempt
         goes on from its checkpoint, also before its ``wake_at``. ``announce`` is called once the lease is held.
-        ``wait``: stay for as long as the quota takes, not only ``park_hold`` seconds.
+        ``wait``: nobody watches. Stay for as long as the quota takes, not only ``park_hold`` seconds, claim the goal
+        again when its lease ran out (the machine slept), and leave a refusal in the notifications.
         """
-        self._go_on(goal, announce)
-        self.follow(goal, wait=wait)
-        return goal
+        self._background = wait
+        tries, since = 0, self.store.progressed(goal)
+        while True:
+            try:
+                self._go_on(goal, announce)
+                self.follow(goal, wait=wait)
+                return goal
+            except g.FenceLost:
+                if (now := self.store.progressed(goal)) > since:
+                    tries, since = 0, now
+                tries += 1
+                if not wait or tries >= WAKES or goal not in self.due():
+                    raise
+            except Exception as exc:
+                if wait and goal in self.due():  # it did not even start, so nothing has told
+                    reason = hostexec.reason_text(exc)
+                    self.events.notify("outcome", f"goal {goal} did not go on",
+                                       f"{reason}\nNext: ah goal resume {goal}", session=f"goal:{goal}",
+                                       ref=f"refused:{goal}:{reason}"[:300], once=True)
+                raise
 
     def _go_on(self, goal: str, announce: Callable[[], None] | None = None) -> None:
         row = self.check_resumable(goal)
@@ -523,7 +568,7 @@ class Supervisor:
         self._cancel = g.GoalCancellation()
         fence = None
         stop = threading.Event()
-        beat = None
+        beat, release = None, True
         try:
             with _defer_sigterm():
                 fence = self.store.claim(goal, self.owner, self._ttl())
@@ -543,13 +588,18 @@ class Supervisor:
                 if self.store.goal(fence.goal) is None:
                     raise
                 self._park_quarantine(fence, exc)
+        except SystemExit:
+            # SIGTERM. In the background that is a logout or a shutdown, not a person who stops the goal: the lease is
+            # left to run out, like that of a process that died.
+            release = not self._background
+            raise
         finally:
             stop.set()
             try:
                 if beat is not None and beat.ident is not None:
                     beat.join()
             finally:
-                if fence is not None:
+                if fence is not None and release:
                     with contextlib.suppress(Exception), _defer_sigterm():
                         self.store.release(fence)
 

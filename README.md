@@ -101,7 +101,7 @@ branch `<branch_prefix><goal>`. Your base branch is never written. Governance (t
 ```bash
 ah orchestrate "add rate limiting to the API"    # plan, validate, review, ask you, run (--dry-run: only plan)
 ah orchestrate --detach --task goal.md           # the same in the background; asks through `ah notifications`
-ah approve <id>                                  # start a goal that waits, in the background (ah deny <id>: drop it)
+ah approve <id>                                  # read the plan, then start it in the background (ah deny <id>: drop it)
 ah orchestrate --graph g.json --dry-run          # your own graph: print nodes, added edges, budget and graph_hash
 ah orchestrate --graph g.json --approve <hash>   # run it (without the right hash: exit 2, nothing runs)
 ah goal status [<goal>] [--json]                 # one goal, or every unfinished one
@@ -127,7 +127,7 @@ auto_approve = { write = ["src", "tests"], max_nodes = 3 }   # write = ["."]: th
 ```
 
 `ah serve` goes on by itself with goals that were approved on the web page, whose quota is back, or whose process
-died. The end of a goal, and a stop that needs you, is in `ah notifications`.
+died, also after a restart of the machine. A goal that you stopped waits for `ah goal resume`. The end of a goal, and a stop that needs you, is in `ah notifications`.
 
 You can also write the graph yourself:
 

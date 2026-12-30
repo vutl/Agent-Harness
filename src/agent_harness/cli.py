@@ -570,11 +570,13 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
     supervisor = Supervisor(settings)
     try:
         # The person who wrote a graph file approves it with its hash; only a graph that nobody wrote is asked about.
-        if args.graph and (args.approve or approval.reasons(settings, validated)):
+        by_hash = args.graph and (args.approve or approval.reasons(settings, validated))
+        if by_hash and not args.detach:
             goal = supervisor.start(graph, approve=args.approve, spec=text)
         else:
-            goal = supervisor.submit(validated.graph, spec=text, summary="\n".join(
-                [_graph_text(validated), _estimate_text(settings, validated)]))
+            goal = supervisor.submit(
+                validated.graph, spec=text, approve=(args.approve or "") if by_hash else None,
+                summary="\n".join([_graph_text(validated), _estimate_text(settings, validated)]))
             if run is not None:
                 run.meta(goal=goal)
             if (code := _wait_or_detach(settings, supervisor, goal, detach=args.detach)) is not None:
@@ -599,14 +601,23 @@ def cmd_orchestrate(args: argparse.Namespace, settings: Settings) -> int:
     return _print_goal(settings, goal)
 
 
+def _by_agent() -> bool:
+    """Started for a client of the MCP server: whoever answers here is not a person."""
+    return os.environ.get("AGENT_HARNESS_SURFACE") == "mcp"
+
+
+def _start_it() -> bool:
+    """Ask the person at the terminal, who has just read the graph."""
+    return hostexec.read_tty_line("Start it now? Type yes: ") == "yes"
+
+
 def _wait_or_detach(settings: Settings, supervisor: Any, goal: str, *, detach: bool) -> int | None:
     """The exit code when ``goal`` is not run in this process: it waits for its approval, or runs in the background."""
     from . import serve
     from .supervisor import wake
 
     asked = supervisor.status(goal)["approval"]
-    if (asked and not detach and os.environ.get("AGENT_HARNESS_SURFACE") != "mcp" and hostexec.tty_available()
-            and hostexec.read_tty_line("Start it now? Type yes: ") == "yes"):
+    if asked and not detach and not _by_agent() and hostexec.tty_available() and _start_it():
         supervisor.events.decide(asked, True, "at the terminal")
         asked = None
     if asked:
@@ -634,6 +645,10 @@ def _propose(settings: Settings, goal: str, run_id: str | None = None) -> tuple[
     except (BudgetExhausted, WorkerBlocked, ConfigError) as exc:
         proposal = Proposal("budget" if isinstance(exc, BudgetExhausted) else "blocked",
                             reason=hostexec.reason_text(exc))
+    except BaseException as exc:
+        run.meta(status="blocked" if isinstance(exc, Exception) else "cancelled",
+                 reason=hostexec.reason_text(f"{type(exc).__name__}: {exc}"))
+        raise
     run.meta(status=proposal.status, reason=proposal.reason)
     run.finish([f"- {proposal.status}: {proposal.reason or 'approved by the reviewer'}"])
     if proposal.validated is not None:
@@ -660,8 +675,9 @@ def _estimate_text(settings: Settings, validated: Any) -> str:
 
 
 def _text(value: Any) -> str:
-    """Graph text for the approver: JSON-escaped, so control and bidirectional characters cannot hide anything."""
-    return json.dumps(str(value))
+    """Graph text for the approver, quoted on one line: letters of every language as they are, control and
+    bidirectional characters as escapes, so that they cannot hide anything."""
+    return hostexec.printable(json.dumps(str(value), ensure_ascii=False))
 
 
 def _graph_text(validated: Any) -> str:
@@ -714,7 +730,7 @@ def _print_goal(settings: Settings, goal: str, success: str = "ready") -> int:
 
 @pipeline_sigterm(stop_goal)
 def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
-    from .core.graph import FenceLost
+    from .core.graph import FenceLost, GraphError
     from .supervisor import StartRefused, Supervisor
 
     _need_root(settings)
@@ -749,9 +765,9 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
         print(f"ah goal: {exc}", file=sys.stderr)
         _quarantine_help(args.id)
         return 1 if args.goal_command == "cancel" else 2
-    except (StartRefused, gitops.GitError) as exc:
+    except (StartRefused, GraphError, gitops.GitError) as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
-        if isinstance(exc, gitops.GitError) and supervisor.resumable(args.id):
+        if not isinstance(exc, StartRefused) and supervisor.resumable(args.id):
             return _halted(args.id)
         return 1 if args.goal_command == "cancel" else 2
     except FenceLost as exc:
@@ -1088,7 +1104,7 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
     if approve and human_only(approval):
         # Running the repository's test command or a chat session's shell command on the host, or a write to a
         # protected path: only a person at a terminal can allow it.
-        if os.environ.get("AGENT_HARNESS_SURFACE") == "mcp" or not hostexec.tty_available():
+        if _by_agent() or not hostexec.tty_available():
             sys.exit(f"approval {args.id} runs code on this machine unsandboxed or changes what runs later (the "
                      "repository's test command, a shell command or a write to a protected path); approve it "
                      "yourself from an interactive terminal (`ah approve` needs a tty), not from a script, an "
@@ -1103,7 +1119,11 @@ def cmd_decide(args: argparse.Namespace, settings: Settings) -> int:
             sys.exit("not approved: the confirmation did not match")
         human = True
     if approve and approval["action"] == ACTION:
+        if _by_agent():
+            sys.exit(f"approval {args.id} starts a goal: that is for a person, not for an agent or MCP")
         print(hostexec.describe_approval(approval))
+        if hostexec.tty_available() and not _start_it():
+            sys.exit("not approved: the goal still waits")
     if not store.decide(args.id, approve, args.note or "", human=human):
         sys.exit(f"approval {args.id} was already answered ({approval['status']})")
     if approval["action"] == ACTION:
@@ -1134,10 +1154,9 @@ def cmd_notifications(args: argparse.Namespace, settings: Settings) -> int:
         print("Waiting for you:")
         for approval in pending:
             print(f"  [{approval['id']}] {hostexec.printable(approval['title'])} ({_ago(approval['created'])})")
-            structured = hostexec.structured_tool_approval(approval)
-            summary = hostexec.describe_approval(approval, title_fallback=False)
-            # A tool call is shown whole (a command cut at some line is not what will run).
-            for line in summary.strip().splitlines()[: None if structured else 8]:
+            # Always whole: who answers has to know what was left out, and a command or a plan cut at some line is not
+            # what will run.
+            for line in hostexec.describe_approval(approval, title_fallback=False).strip().splitlines():
                 print(f"      {line}")
             print(f"      ah approve {approval['id']}   ·   ah deny {approval['id']}")
         print()
@@ -1145,9 +1164,9 @@ def cmd_notifications(args: argparse.Namespace, settings: Settings) -> int:
     for note in notes:
         if note["kind"] == "approval":
             continue
-        print(f"- {note['title']} ({_ago(note['created'])})")
+        print(f"- {hostexec.printable(note['title'])} ({_ago(note['created'])})")
         if note["body"]:
-            print("  " + note["body"].strip().replace("\n", "\n  ")[:3000])
+            print("  " + hostexec.printable(note["body"].strip(), multiline=True).replace("\n", "\n  ")[:3000])
     if not pending and not notes:
         print("nothing new" + ("" if args.all else " (--all shows earlier ones)"))
     return 0

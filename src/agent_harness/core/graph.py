@@ -400,7 +400,7 @@ class GraphStore:
                 "INSERT INTO goals (id, spec, phase, graph, graph_hash, approved_hash, approval_mode, approval_id, "
                 "base_sha, verified_head, budget, created, updated, idle_since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (goal, spec, APPROVE, _dump(graph), graph_hash, approved_hash, approval_mode, approval_id, base_sha,
-                 base_sha, _dump(budget), now, now, None if approved_hash else now))  # waiting for a person is idle
+                 base_sha, _dump(budget), now, now, now))  # idle until somebody claims it
             db.execute("INSERT INTO node_events (goal, node, ts, kind, data) VALUES (?,?,?,?,?)",
                        (goal, "", now, "goal_created", _dump({"graph_hash": graph_hash})))
 
@@ -546,6 +546,15 @@ class GraphStore:
             rows = db.execute("SELECT * FROM node_events WHERE goal=?" + (" AND node=?" if node else "")
                               + " ORDER BY seq", (goal, node) if node else (goal,)).fetchall()
         return [_row(row, ("data",)) for row in rows]  # type: ignore[misc]
+
+    def progressed(self, goal: str) -> float:
+        """When the goal last got somewhere: a task that ended, or a stop to wait for quota (0: not yet)."""
+        for event in reversed(self.events(goal)):
+            data = event["data"]
+            if event["kind"] == "node" and data["to"] in TERMINAL or (
+                    event["kind"] == "goal" and data.get("phase") == PARKED):
+                return event["ts"]
+        return 0.0
 
     # --- single-operation conveniences --------------------------------------------
 

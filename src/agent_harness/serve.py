@@ -39,7 +39,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -114,20 +114,22 @@ def sessions_for(settings: Settings) -> SessionStore:
 
 
 def notify_desktop(title: str, body: str) -> None:
-    """macOS notification centre; silently nothing elsewhere."""
+    """macOS notification centre; silently nothing elsewhere, and when it does not work."""
     if platform.system() != "Darwin":
         return
-    script = f"display notification {json.dumps(body[:200])} with title {json.dumps('ah: ' + title[:80])}"
-    subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10, check=False)
+    # The texts are arguments of the script, not a part of it: AppleScript has no escapes for most characters.
+    script = ("on run argv", "display notification (item 2 of argv) with title (item 1 of argv)", "end run")
+    command = ["osascript", *(part for line in script for part in ("-e", line)),
+               "ah: " + hostexec.printable(title[:80]), hostexec.printable(body[:200], multiline=True)]
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(command, capture_output=True, timeout=10, check=False)
 
 
 def deliver(store: EventStore, config: dict[str, Any], desktop: Callable[[str, str], None] | None) -> None:
     """Push new outbox entries to the desktop (approvals and outcomes only)."""
-    pending = store.undelivered()
-    if desktop and config.get("notify", "desktop") == "desktop":
-        for note in pending:
+    for note in store.take_undelivered():
+        if desktop and config.get("notify", "desktop") == "desktop":
             desktop(note["title"], note["body"])
-    store.mark_delivered([note["id"] for note in pending])
 
 
 class Service:
@@ -229,15 +231,23 @@ class Service:
         deliver(self.store, self.config, self.desktop)
 
     def wake_goals(self) -> None:
-        """Go on with the goals that can: see ``Supervisor.due``."""
+        """Go on with the goals that can (see ``Supervisor.due``), and show what goals had to say."""
         from .supervisor import Supervisor, wake
 
-        try:
+        @contextmanager
+        def logged(what: str) -> Iterator[None]:
+            try:
+                yield
+            except Exception as exc:  # the service and the other goals go on; the next round tries again
+                self.log(f"{what}: {type(exc).__name__}: {exc}"[:300])
+
+        with logged("goals"):
             for goal in Supervisor(self.settings).due():
-                if job := wake(self.settings, goal):
-                    self.log(f"goal {goal} goes on in the background (job {job})")
-        except Exception as exc:  # the service stays up; the next round tries again
-            self.log(f"goals: {type(exc).__name__}: {exc}"[:300])
+                with logged(f"goal {goal}"):
+                    if job := wake(self.settings, goal):
+                        self.log(f"goal {goal} goes on in the background (job {job})")
+        with logged("notifications"):
+            self.deliver()
 
     @contextmanager
     def _stop_on_sigterm(self) -> Iterator[Callable[[], bool]]:
