@@ -230,9 +230,8 @@ if "." not in Path.cwd().name and Path("a/mod.py").is_file() and not Path("probe
                 owner.send_signal(signum)
                 assert owner.wait(timeout=45) == -signum
                 before = snapshot(store, goal)
-                assert eventually(lambda: time.time() >= before[0]["lease_until"], seconds=30)
-
                 if signum == signal.SIGKILL:
+                    assert eventually(lambda: time.time() >= before[0]["lease_until"], seconds=30)
                     record, = testbox.blocking_records(tree)
                     assert record.owner_pid == owner.pid
                     assert cli.main(["goal", "resume", goal]) == 2
@@ -244,6 +243,7 @@ if "." not in Path.cwd().name and Path("a/mod.py").is_file() and not Path("probe
                     assert cli.main(["quarantine", "stop", record.path.stem]) == 0
                     assert cli.main(["quarantine", "release", record.path.stem, "--note", "checked"]) == 0
                 else:
+                    assert before[0]["lease_owner"] is None
                     goal_records = audit(settings.state_dir / "runs" / f"{goal}.supervisor")
                     assert [(line["phase"], line["status"]) for line in goal_records] == [("integrate", "cancelled")]
                 assert not _alive(owner.pid) and all(not _alive(pid) for pid in pids)

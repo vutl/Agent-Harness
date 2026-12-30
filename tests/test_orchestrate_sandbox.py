@@ -30,6 +30,13 @@ def snapshot(store, goal):
     return (store.goal(goal), store.nodes(goal), store.attempts(goal), store.effects(goal), store.events(goal))
 
 
+def released(before, now):
+    """The same state after the runner gave up its lease, and nothing else."""
+    goal, *rest = before
+    assert goal["lease_owner"] is not None
+    return ({**goal, "lease_owner": None, "lease_until": None, "idle_since": now}, *rest)
+
+
 @pytest.fixture
 def goal_case(repo, monkeypatch):
     settings = reload(repo, baseline=True)
@@ -210,7 +217,7 @@ def test_quarantine_found_after_the_claim_parks_the_goal(goal_case, monkeypatch)
     with pytest.raises(KeyboardInterrupt):
         case.start()
     goal = case.runner.last_goal
-    case.now[0] = case.store.goal(goal)["lease_until"] + 1
+    assert case.store.goal(goal)["lease_owner"] is None
     runner = case.next_runner()
     claim, check = runner.store.claim, gitops.check_quarantine
 
@@ -242,6 +249,7 @@ def test_goal_cli_forwards_sigterm_after_test_cleanup(goal_case, monkeypatch, tm
     graph_file.write_text(json.dumps(GRAPH))
     args = cli.build_parser().parse_args(
         ["orchestrate", "--graph", str(graph_file), "--approve", approve_hash(GRAPH, case.settings)])
+    next_runner = case.next_runner()
     monkeypatch.setattr(supervisors, "Supervisor", lambda settings: case.runner)
 
     def run(settings, tree, command, *, cancel, **kwargs):
@@ -264,18 +272,18 @@ def test_goal_cli_forwards_sigterm_after_test_cleanup(goal_case, monkeypatch, tm
         signal.signal(signal.SIGTERM, previous)
     goal = case.runner.last_goal
     before, = at_signal
-    worktree, branch = integrate.integration_names(case.settings, goal)
-    if phase == "goal_baseline":
-        assert case.store.goal(goal) is None and not worktree.exists()
-        assert not git(case.settings.root, "branch", "--list", branch)
-    else:
-        assert snapshot(case.store, goal) == before
-        assert git(case.settings.root, "rev-parse", branch) == before[0]["verified_head"]
+    branch = integrate.integration_names(case.settings, goal)[1]
+    assert snapshot(case.store, goal) == released(before, case.now[0])
+    assert git(case.settings.root, "rev-parse", branch) == before[0]["verified_head"]
     name = g.attempt_name(goal, "a", 1) if phase == "round" else f"{goal}.supervisor"
     run_dir = case.settings.state_dir / "runs" / name
     assert [(line["phase"], line["status"]) for line in audit(run_dir)][-1] == (phase, "cancelled")
     if phase == "round":
         assert json.loads((run_dir / "run.json").read_text())["tests_location"] == "sandbox (stand-in)"
+    monkeypatch.setattr(testbox, "run", lambda *args, **kwargs: completed())
+    assert next_runner.resume(goal) == goal
+    row = case.store.goal(goal)
+    assert row["phase"] == g.READY and row["baseline"]["outcome"] == "passed"
 
 
 @pytest.mark.parametrize("backend_error", [False, True])
@@ -331,7 +339,7 @@ def test_resume_cli_forwards_sigterm_while_merging(goal_case, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         case.start()
     goal = case.runner.last_goal
-    case.now[0] = case.store.goal(goal)["lease_until"] + 1
+    assert case.store.goal(goal)["lease_owner"] is None
     next_runner = case.next_runner()
     monkeypatch.setattr(supervisors, "Supervisor", lambda settings: next_runner)
     args = cli.build_parser().parse_args(["goal", "resume", goal])
@@ -342,7 +350,7 @@ def test_resume_cli_forwards_sigterm_while_merging(goal_case, monkeypatch):
         assert signal.getsignal(signal.SIGTERM) is forbidden
     finally:
         signal.signal(signal.SIGTERM, previous)
-    assert snapshot(case.store, goal) == at_signal[-1]
+    assert snapshot(case.store, goal) == released(at_signal[-1], case.now[0])
     assert case.store.node(goal, "a")["status"] == g.MERGING
     assert len(case.roles.calls) == 2
 
@@ -404,7 +412,7 @@ def test_quarantine_parks_the_goal_until_release(goal_case, monkeypatch, tmp_pat
     assert attempt["status"] == ("blocked" if phase in ("round", "sample") else "ready")
     assert row["usage"]["executor_calls"] == 1
     assert attempt["usage"]["executor_calls"] == (0 if phase == "sample" else 1)
-    case.now[0] = row["lease_until"] + 1
+    assert row["lease_owner"] is None
     before = snapshot(case.store, goal)
     with pytest.raises(gitops.SandboxQuarantineError, match="cleanup unconfirmed"):
         case.next_runner().resume(goal)
