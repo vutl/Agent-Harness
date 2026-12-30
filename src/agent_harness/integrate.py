@@ -153,7 +153,7 @@ def _restore(ctx: Context, verified: str) -> None:
     if current != verified:
         if not gitops.is_ancestor(ctx.worktree, verified, current):
             raise NeedsHuman(f"{ctx.branch} is not based on the verified head")
-        with ctx.store.transaction(ctx.fence):
+        with ctx.store.transaction(ctx.fence, after_cancel=True):
             gitops.update_ref(ctx.worktree, ctx.ref, verified, current)
     _git(ctx, "reset", "--hard", "-q", verified)
     _clean(ctx)
@@ -177,7 +177,7 @@ def recover(ctx: Context) -> bool:
             _clean(ctx)
             return False
         _restore(ctx, verified)
-        with ctx.store.transaction(ctx.fence) as tx:
+        with ctx.store.transaction(ctx.fence, after_cancel=True) as tx:
             tx.emit("recovered", data={"verified_head": verified})
         return True
 
@@ -291,7 +291,6 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
         if not gitops.is_ancestor(ctx.worktree, receipt["sha"], verified):
             raise NeedsHuman(f"{key} is verified but not part of the verified head")
         with store.transaction(fence) as tx:
-            tx.check_cancel()
             tx.set_node(node_id, g.DONE, expect=g.MERGING, ended=tx.now)
         return MergeResult("merged", sha=receipt["sha"])
     unverifiable = gitops.history_unverifiable(ctx.worktree)
@@ -302,7 +301,6 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     gitops.block_populated_gitlinks(ctx.worktree)  # a planted ``.git`` under a gitlink: removed, the node is blocked
 
     with store.transaction(fence) as tx:
-        tx.check_cancel()
         tx.record_effect(key, "started", node=node_id, kind="merge")
     merge = gitops.git_process("merge", "--no-ff", "--no-commit", "--no-verify", child, cwd=ctx.worktree)
     if merge.returncode != 0:
@@ -315,7 +313,6 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
                           "merge conflict: " + (detail[0] if detail else "merge failed"))
     if not _merging(ctx):  # the child is already part of the verified head: nothing to merge
         with store.transaction(fence) as tx:
-            tx.check_cancel()
             tx.record_effect(key, "verified", node=node_id, sha=verified)
             tx.set_node(node_id, g.DONE, expect=g.MERGING, ended=tx.now)
         return MergeResult("merged", sha=verified, detail="already contained")
@@ -370,7 +367,6 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     new = gitops.commit_tree(ctx.worktree, tree, [verified, child],
                              f"Merge {attempt['branch']} into {ctx.branch}")
     with store.transaction(fence) as tx:
-        tx.check_cancel()
         gitops.update_ref(ctx.worktree, ctx.ref, new, verified)
         tx.set_goal(verified_head=new)
         tx.record_effect(key, "verified", node=node_id, sha=new)

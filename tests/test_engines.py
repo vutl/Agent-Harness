@@ -4,6 +4,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -249,6 +250,18 @@ def test_run_cli_cancels_while_waiting_for_output_or_exit(monkeypatch, close_pip
             os.killpg(pids[0], 0)
     finally:
         setter.join()
+
+
+def test_cancel_after_the_process_ended_keeps_its_result(monkeypatch):
+    cancel = threading.Event()
+
+    def wait(timeout):
+        cancel.set()
+        return 0
+
+    monkeypatch.setattr(engines, "kill_and_reap", lambda process: pytest.fail("signalled a group that is gone"))
+    process = SimpleNamespace(stdin=None, stdout=None, stderr=None, wait=wait)
+    assert engines._communicate_cli(process, "", 5, None, None, cancel) == ("", "", 0)
 
 
 def test_codex_tokens_from_session_footer():

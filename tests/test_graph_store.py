@@ -114,7 +114,12 @@ def test_cancel_request_keeps_first_timestamp_and_refuses_terminal_goals(store, 
     clock.now += 1
     assert store.request_cancel(goal)
     assert store.goal(goal)["cancel_requested"] == requested
-    with store.transaction(fence) as tx:
+    events = store.events(goal)
+    with pytest.raises(g.CallCancelled), store.transaction(fence) as tx:
+        tx.set_phase(g.HALTED)
+    assert store.events(goal) == events
+    store.check(fence)
+    with store.transaction(fence, after_cancel=True) as tx:
         tx.set_phase(g.GOAL_CANCELLED)
     assert not store.request_cancel(goal)
 

@@ -388,9 +388,8 @@ def _communicate_cli(process: subprocess.Popen[bytes], prompt: str, timeout: int
             check_cancel()
             kill_and_reap(process)
             return "".join(out_chunks), f"TIMEOUT after {timeout}s\n{''.join(err_chunks)}", -1
-        break
-    check_cancel()
-    return "".join(out_chunks), "".join(err_chunks), code
+        # The process is reaped: its group id may belong to another program now, so a late cancel kills nothing.
+        return "".join(out_chunks), "".join(err_chunks), code
 
 
 # --- shared state (cooldowns, call log) -------------------------------------

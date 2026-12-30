@@ -224,18 +224,10 @@ class Tx:
             self.emit("goal", data={key: fields[key] for key in ("phase", "status") if key in fields})
 
     def set_phase(self, phase: str, status: str = "") -> None:
-        row = self.db.execute("SELECT phase, cancel_requested FROM goals WHERE id=?", (self.fence.goal,)).fetchone()
-        current = row["phase"]
+        current = self.db.execute("SELECT phase FROM goals WHERE id=?", (self.fence.goal,)).fetchone()["phase"]
         if current in GOAL_TERMINAL and phase != current:
             raise IllegalTransition(f"goal is already {current}")
-        if phase in GOAL_TERMINAL and phase != GOAL_CANCELLED and row["cancel_requested"] is not None:
-            raise CallCancelled()
         self.set_goal(phase=phase, status=status)
-
-    def check_cancel(self) -> None:
-        row = self.db.execute("SELECT cancel_requested FROM goals WHERE id=?", (self.fence.goal,)).fetchone()
-        if row["cancel_requested"] is not None:
-            raise CallCancelled()
 
     def discard_goal(self) -> None:
         """Remove the goal and everything under it (a start that failed before any node existed)."""
@@ -453,13 +445,20 @@ class GraphStore:
             raise LeaseLost(f"goal {fence.goal}: lease expired")
 
     @contextmanager
-    def transaction(self, fence: Fence) -> Iterator[Tx]:
-        """One ``BEGIN IMMEDIATE`` critical section after a fence check. Keep it short: never around a model call."""
+    def transaction(self, fence: Fence, *, after_cancel: bool = False) -> Iterator[Tx]:
+        """One ``BEGIN IMMEDIATE`` critical section after a fence check. Keep it short: never around a model call.
+
+        Refused with ``CallCancelled`` once a cancel request is recorded, so the runner decides nothing after it.
+        ``after_cancel`` is for what a cancelled goal still needs: the lease check, repair, parking, the cancel itself.
+        """
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 now = self.clock()
                 self._check(db, fence, now)
+                requested = db.execute("SELECT cancel_requested FROM goals WHERE id=?", (fence.goal,)).fetchone()[0]
+                if requested is not None and not after_cancel:
+                    raise CallCancelled(f"goal {fence.goal}: cancelled by request")
                 yield Tx(self, db, fence, now)
                 db.execute("COMMIT")
             except BaseException:
@@ -467,7 +466,7 @@ class GraphStore:
                 raise
 
     def check(self, fence: Fence) -> None:
-        with self.transaction(fence):
+        with self.transaction(fence, after_cancel=True):
             pass
 
     def renew(self, fence: Fence, ttl: float) -> None:

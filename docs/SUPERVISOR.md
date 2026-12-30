@@ -1077,6 +1077,8 @@ Deviations from the design above:
 - `ah goal cancel <id>` saves the first request time for an unfinished goal. The runner checks for it
   every second. The command waits up to 30 s for a live owner, or claims the goal and stops it itself
   if the lease is free. If it times out, the request stays saved.
+- Once the request is saved, the store refuses the runner's transactions, so nothing is decided after
+  it. Exceptions are the lease check, repair of the integration worktree, parking and the cancel itself.
 - The owner stops active tests and model calls. Codex and Claude kill and reap their process groups
   and record cancelled calls with whatever usage they reported. API roles check at agent events.
   Losing the lease stops work and leaves the goal state for the next owner.
@@ -1084,6 +1086,7 @@ Deviations from the design above:
   Recovery drops the unfinished merge where possible. Worktrees, branches and verified merges stay.
   A sandbox quarantine parks the goal with the request saved. After the quarantine is released,
   `resume` applies the request before running anything.
+- A sandbox quarantine or SIGTERM during the goal baseline keeps the goal. `resume` runs the baseline.
 - The runner tries to release its lease when it stops. The wall-time budget skips the time from
   release or expiry to the next claim. On reclaim, only a running node's process with a matching
   start time is signalled. It gets SIGTERM, then SIGKILL after up to 5 s.

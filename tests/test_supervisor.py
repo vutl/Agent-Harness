@@ -877,6 +877,23 @@ def test_request_before_ref_update_blocks_merge(sup_settings, monkeypatch, repo)
     assert supervisor.store.effect(f"merge:{goal}.a")["state"] == "started"
 
 
+def test_request_while_a_fix_is_prepared_creates_no_fix_node(sup_settings, monkeypatch, repo):
+    supervisor = Supervisor(sup_settings)
+    main = git(repo, "rev-parse", "main")
+    Roles(monkeypatch, write_node_file)
+    fix_base = integrate._fix_base_commit
+
+    def request_after_fix_base(*args):
+        base = fix_base(*args)
+        assert supervisor.store.request_cancel(supervisor.last_goal)
+        return base
+
+    monkeypatch.setattr(integrate, "_fix_base_commit", request_after_fix_base)
+    monkeypatch.setattr(integrate, "run_tests_outcome", lambda *a, **k: pipeline.TestOutcome("failed", "failed"))
+    goal = supervisor.start(TWO, approve=approve_hash(TWO, sup_settings))
+    assert_cancelled(supervisor, goal, repo, main, {"a": "cancelled", "b": "cancelled"})
+
+
 def test_quarantine_during_cancel_parks_until_resume(sup_settings, monkeypatch, repo):
     supervisor = Supervisor(sup_settings)
     store = supervisor.store
@@ -938,7 +955,7 @@ def test_reclaim_only_stops_a_matching_model_process(sup_settings, monkeypatch, 
         tx.set_node("a", g.RUNNING)
         tx.begin_attempt("a", 1, base_sha=open_attempt, branch=f"harness/{goal}.a.a1")
     Roles(monkeypatch, write_node_file)
-    with subprocess.Popen(["sleep", "30"], start_new_session=True) as process:
+    with subprocess.Popen(["sleep", "600"], start_new_session=True) as process:
         with ThreadPoolExecutor(1) as reaper:
             exited = reaper.submit(process.wait)
             try:

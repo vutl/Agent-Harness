@@ -312,8 +312,8 @@ def test_sigterm_preserves_the_sandbox_exception(goal_case, monkeypatch, backend
                 with pytest.raises(RuntimeError, match="backend error"):
                     case.start()
             else:
-                with pytest.raises(gitops.SandboxQuarantineError, match="cleanup unconfirmed"):
-                    case.start()
+                row = case.store.goal(case.start())
+                assert row["phase"] == g.HALTED and "cleanup unconfirmed" in row["status"]
         assert forwarded == [(signal.SIGTERM, 1, True)]
         assert signal.getsignal(signal.SIGTERM) is forbidden and signal.getsignal(signal.SIGINT) is sigint
     finally:
@@ -386,32 +386,20 @@ def test_quarantine_parks_the_goal_until_release(goal_case, monkeypatch, tmp_pat
     monkeypatch.setattr(gitops, "subprocess",
                         SimpleNamespace(run=git_run, CalledProcessError=subprocess.CalledProcessError))
     monkeypatch.setattr(testbox, "run", run)
-    if phase == "goal_baseline":
-        with pytest.raises(gitops.SandboxQuarantineError, match="cleanup unconfirmed") as caught:
-            case.start()
-        goal = case.runner.last_goal
-        tree, = blocked
-        assert str(tree) in str(caught.value) and tree.is_dir()
-        assert case.store.goal(goal) is None and case.roles.calls == []
-        branch = integrate.integration_names(case.settings, goal)[1]
-        assert git(case.settings.root, "rev-parse", branch)
-        with pytest.raises(supervisors.StartRefused, match="no goal"):
-            case.next_runner().resume(goal)
-        quarantine.release(blocking_records(tree)[0], "checked")
-        monkeypatch.setattr(testbox, "run", lambda *args, **kwargs: completed())
-        assert case.store.goal(case.start())["phase"] == g.READY
-        return
-
     goal = case.start()
     row = case.store.goal(goal)
     assert row["phase"] == g.HALTED and row["status"].startswith("blocked:sandbox_quarantine: cleanup unconfirmed")
-    node_id = "a-fix" if phase == "sample" else "a"
-    statuses = {"round": g.PENDING, "sample": g.PENDING, "integrate": g.MERGING, "final": g.DONE}
-    assert case.store.node(goal, node_id)["status"] == statuses[phase]
-    attempt = case.store.attempt(goal, node_id, 1)
-    assert attempt["status"] == ("blocked" if phase in ("round", "sample") else "ready")
-    assert row["usage"]["executor_calls"] == 1
-    assert attempt["usage"]["executor_calls"] == (0 if phase == "sample" else 1)
+    if phase == "goal_baseline":
+        assert case.roles.calls == [] and not case.store.attempts(goal) and not row["baseline"]
+        assert case.store.node(goal, "a")["status"] == g.PENDING
+    else:
+        node_id = "a-fix" if phase == "sample" else "a"
+        statuses = {"round": g.PENDING, "sample": g.PENDING, "integrate": g.MERGING, "final": g.DONE}
+        assert case.store.node(goal, node_id)["status"] == statuses[phase]
+        attempt = case.store.attempt(goal, node_id, 1)
+        assert attempt["status"] == ("blocked" if phase in ("round", "sample") else "ready")
+        assert row["usage"]["executor_calls"] == 1
+        assert attempt["usage"]["executor_calls"] == (0 if phase == "sample" else 1)
     assert row["lease_owner"] is None
     before = snapshot(case.store, goal)
     with pytest.raises(gitops.SandboxQuarantineError, match="cleanup unconfirmed"):

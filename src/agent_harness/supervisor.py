@@ -66,6 +66,8 @@ class ApprovalRefused(StartRefused):
 
 
 class Supervisor:
+    """Runs one goal at a time: a second one needs its own instance."""
+
     def __init__(self, settings: Settings, store: g.GraphStore | None = None,
                  clock: Callable[[], float] = time.time, owner: str | None = None) -> None:
         self.settings = settings
@@ -127,13 +129,12 @@ class Supervisor:
         except (g.FenceLost, KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
-            if isinstance(exc, gitops.SandboxQuarantineError):
-                self._refresh_cancel(fence)
-                if self._cancel.requested:
-                    raise
+            quarantined = isinstance(exc, gitops.SandboxQuarantineError)
+            if quarantined and self.store.goal(fence.goal)["phase"] == g.RUN:
+                raise  # the baseline's: the goal is parked and goes on after the release
             self._alive(fence)
             self._abandon(fence, owned_path, owned_branch)
-            if isinstance(exc, gitops.SandboxQuarantineError):
+            if quarantined:
                 raise gitops.SandboxQuarantineError(f"{wt_path}: {exc}") from exc
             raise
 
@@ -146,7 +147,6 @@ class Supervisor:
     def _abandon(self, fence: g.Fence, worktree: Path | None, branch: str | None) -> None:
         """Best effort: remove the worktree and branch this start created (when it did) and the goal row."""
         with self.store.transaction(fence) as tx:
-            tx.check_cancel()
             tx.discard_goal()
         root = gitops._root(self.settings)
         if worktree is not None and gitops.path_occupied(worktree):
@@ -377,7 +377,7 @@ class Supervisor:
             except (gitops.GitError, integrate.NeedsHuman, OSError):
                 pass
         attempts = self.store.attempts(goal)
-        with self.store.transaction(fence) as tx:
+        with self.store.transaction(fence, after_cancel=True) as tx:
             usage = row["usage"]
             for attempt in attempts:
                 if attempt["status"] != g.RUNNING:
@@ -466,7 +466,7 @@ class Supervisor:
     def _park_quarantine(self, fence: g.Fence, exc: gitops.SandboxQuarantineError) -> None:
         if self._cancel.lease_lost:
             raise g.LeaseLost(f"goal {fence.goal}: lease lost")
-        with self.store.transaction(fence) as tx:
+        with self.store.transaction(fence, after_cancel=True) as tx:
             tx.set_phase(g.HALTED, f"blocked:sandbox_quarantine: {exc}")
 
     def _ready(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -581,7 +581,6 @@ class Supervisor:
             name = g.attempt_name(fence.goal, node_id, n)
             branch = f"{prefix}{name}"
             with store.transaction(fence) as tx:
-                tx.check_cancel()
                 tx.set_node(node_id, g.RUNNING, expect=g.PENDING, pid=None, pgid=None, pid_start=None)
                 tx.begin_attempt(node_id, n, base_sha=base_sha, branch=branch)
             run = pipeline.Run.new(settings, name)
@@ -696,7 +695,6 @@ class Supervisor:
         with contextlib.suppress(OSError):
             start = quarantine.process_start(pid)
         with self.store.transaction(fence) as tx:
-            tx.check_cancel()
             tx.set_node(node_id, pid=pid, pgid=pid, pid_start=start)
 
     # --- the end of a goal ------------------------------------------------------------------
