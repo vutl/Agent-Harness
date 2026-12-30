@@ -67,7 +67,8 @@ file (WAL mode). It is safe to share between threads and processes.
   - `notify(kind, title, body="", *, session=None, ref=None)` records a notice; `kind` is
     `outcome`, `approval`, `error` or `reply`.
   - `notifications(unseen=False, limit=30, mark_seen=False)`, `undelivered()` and
-    `mark_delivered(ids)` read notices and track delivery to your channels.
+    `mark_delivered(ids)` read notices and track delivery to your channels. `take_undelivered()` does both in one
+    step, for several processes that deliver, and leaves out questions that were answered meanwhile.
 - **Approvals.**
   - `request_approval(session, action, title, detail=None) -> id` asks the user a question.
   - `decide(id, approved, note="")` answers it once. The answer becomes an `approval` event for

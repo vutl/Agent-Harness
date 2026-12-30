@@ -86,7 +86,7 @@ def wake(settings: Settings, goal: str) -> str | None:
     The goal's lease decides who runs it, this only saves a process that would find it taken. A job ends when its goal
     has ended or stopped, so a goal that still can go on after ``WAKES`` of them, with nothing done since the first,
     takes its process (or the machine) down, or is refused each time: that is for a person. So is a job that somebody
-    cancelled.
+    cancelled, until somebody takes the goal again or cancels it as well.
     """
     ended: list[dict[str, Any]] = []
     for number in itertools.count(1):
@@ -101,10 +101,15 @@ def wake(settings: Settings, goal: str) -> str | None:
         if job["state"] in jobs.ACTIVE_STATES:
             return None
         ended.append(job)
-    if ended and (ended[-1]["state"] == "cancelled" or time.time() - ended[-1]["started"] < WAKE_AGAIN):
+    if ended and time.time() - ended[-1]["started"] < WAKE_AGAIN:
         return None
     database = settings.state_dir / "serve.db"
-    since = g.GraphStore(database).progressed(goal)
+    store = g.GraphStore(database)
+    if ended and ended[-1]["state"] == "cancelled":
+        row = store.goal(goal)
+        if store.claimed(goal) <= ended[-1].get("cancel_requested", 0) and not (row and row["cancel_requested"]):
+            return None
+    since = store.progressed(goal)
     if sum(job["started"] >= since for job in ended) >= WAKES:
         EventStore(database).notify(
             "outcome", f"goal {goal} does not go on by itself",
@@ -319,18 +324,21 @@ class Supervisor:
         """Goals that can go on without a person and that no process has.
 
         One that was stopped gave up its lease and waits for ``ah goal resume``, also when that was before its first
-        task. An expired lease was left by a runner that died."""
+        task. An expired lease was left by a runner that died. A cancel request that is still there was not applied by
+        whoever had the goal or asked."""
         now, found = self.store.clock(), []
         for row in self.store.unfinished():
             held = row["lease_owner"] is not None and row["lease_until"] is not None
-            if held and row["lease_until"] > now or row["cancel_requested"] is not None:
+            if held and row["lease_until"] > now or row["phase"] == g.HALTED:
                 continue
-            if row["phase"] == g.APPROVE:
+            if row["cancel_requested"] is not None:
+                ready = True
+            elif row["phase"] == g.APPROVE:
                 ready = self.answer(row) != "pending" and (held or not row["lease_token"])
             elif row["phase"] == g.PARKED:
                 ready = row["wake_at"] <= now
             else:
-                ready = held and row["phase"] != g.HALTED
+                ready = held
             if ready:
                 found.append(row["id"])
         return found
@@ -352,14 +360,14 @@ class Supervisor:
                 self._go_on(goal, announce)
                 self.follow(goal, wait=wait)
                 return goal
-            except g.FenceLost:
-                if (now := self.store.progressed(goal)) > since:
-                    tries, since = 0, now
-                tries += 1
-                if not wait or tries >= WAKES or goal not in self.due():
-                    raise
             except Exception as exc:
-                if wait and goal in self.due():  # it did not even start, so nothing has told
+                if isinstance(exc, g.FenceLost):
+                    if (now := self.store.progressed(goal)) > since:
+                        tries, since = 0, now
+                    tries += 1
+                    if wait and tries < WAKES and goal in self.due():
+                        continue
+                if wait and goal in self.due():  # no process has it and nothing has told
                     reason = hostexec.reason_text(exc)
                     self.events.notify("outcome", f"goal {goal} did not go on",
                                        f"{reason}\nNext: ah goal resume {goal}", session=f"goal:{goal}",

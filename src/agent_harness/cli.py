@@ -756,7 +756,8 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
             return 0
         if args.goal_command == "cancel":
             if not supervisor.cancel(args.id):
-                print(f"goal {args.id}: cancel request recorded and will be applied")
+                print(f"goal {args.id}: cancel request recorded and will be applied by the process that has the goal, "
+                      f"or by `ah serve` or `ah goal resume {args.id}` when that process is gone")
             return _print_goal(settings, args.id, success="cancelled")
         goal = supervisor.resume(args.id, announce=lambda: print(
             "resuming: finished attempts are merged; a parked one goes on; attempts that did not finish are discarded "
