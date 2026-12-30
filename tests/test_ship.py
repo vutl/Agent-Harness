@@ -187,6 +187,7 @@ def test_ci_fixer_prompt_carries_log_and_diff_and_never_asks_for_commands(shippi
 
     def role(settings, role, prompt, *, cwd=None, **kwargs):
         if role == "executor":
+            assert kwargs["shell"].worktree == cwd and kwargs["shell"].run.id == meta["id"]
             prompts.append(prompt)
             (cwd / "fix.py").write_text("fixed")
             fake.ci = "pass"
@@ -199,7 +200,48 @@ def test_ci_fixer_prompt_carries_log_and_diff_and_never_asks_for_commands(shippi
     assert "FAILED test_feature - assert 1 == 2" in text       # the failing log excerpt
     assert "feature.py" in text                                # the branch's diff, computed by the harness
     assert "the harness runs" in text and "you cannot run commands" in text
+    assert "exec command tool" in text and "run tests in the sandbox" in text
     assert "Run the tests" not in text and "git add" not in text
+
+
+def test_configuration_left_by_a_fixer_stops_every_later_ship(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        (cwd / ".mcp.json").write_text("{}")
+        return engines.CallResult(True, "fixed", role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    monkeypatch.setattr(ship, "failed_log", lambda worktree, branch: "FAILED")
+    with pytest.raises(ship.ShipError, match="not committing or pushing"):
+        ship.ship(settings, meta)
+    before = len(fake.calls)
+    monkeypatch.setattr(ship, "push", lambda *args, **kwargs: pytest.fail("pushed"))
+    with pytest.raises(ship.ShipError, match=r"\.mcp\.json.*nothing pushed"):
+        ship.ship(settings, pipeline.load_run(settings, "ship"))
+    assert not [call for call in fake.calls[before:] if call[:2] == ("pr", "create")]
+
+
+def test_ship_compares_with_the_configuration_the_run_started_from(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    monkeypatch.setattr(ship, "push", lambda *args, **kwargs: pytest.fail("pushed"))
+    (Path(meta["worktree"]) / ".mcp.json").write_text("{}")
+    with pytest.raises(ship.ShipError, match=r"\.mcp\.json.*nothing pushed"):
+        ship.ship(settings, {**meta, "agent_config": {}})
+
+
+def test_a_ci_fixer_that_is_stopped_ends_the_ship_with_a_reason(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+
+    def role(*args, **kwargs):
+        raise engines.WorkerBlocked("configuration changed")
+
+    monkeypatch.setattr(ship, "run_role", role)
+    monkeypatch.setattr(ship, "failed_log", lambda worktree, branch: "FAILED")
+    with pytest.raises(ship.ShipError, match="configuration changed; nothing further"):
+        ship.ship(settings, meta)
 
 
 def test_fix_ci_template_does_not_assume_a_shell():

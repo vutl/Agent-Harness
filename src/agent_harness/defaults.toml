@@ -3,6 +3,12 @@
 # <repo>/.agent-harness/config.toml may set only project facts (rules, tests, protected paths, linked files,
 # base branch) and can only narrow limits and permissions; anything else in it is ignored with a warning.
 
+# [serve] tools defaults to "assistant". In a session worktree, "code" and "assistant"
+# include exec when the macOS sandbox is available. The first command starts a session audit log.
+# [chat] workspace defaults to "worktree". "checkout" and ah chat have no exec.
+# [permissions] exec defaults to "allow". Set "ask" for terminal approval or "deny" to block it.
+# API roles default to tools = "read". Use "code" or list "exec" for sandboxed commands
+# when the harness supplies a shell. "edit" includes bash on the host.
 [binaries]
 # "auto": PATH first, then the VS Code extension bundles.
 codex = "auto"
@@ -180,16 +186,14 @@ api_key_env = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
 
 [claude_tool_sets]
 # Tools a gateway role (dontAsk mode) may use; everything else is refused.
-# No Bash at all, whatever you put here: until the sandbox (S3) a Claude worker gets no shell, not even
-# `Bash(git log:*)` (`--restricted` confines only the file tools; `git log --output=<path>` wrote a file outside
-# the worktree). `Bash` entries in any tool set are dropped. The harness runs git, the tests and every other
-# command itself and hands the worker what it needs (for a review, the diff in the prompt).
+# Bash entries are dropped. Exec grants the sandboxed command tool to an editing executor when available.
 read = ["Read", "Glob", "Grep"]
 edit = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write"]
+code = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Exec"]
 web = ["WebSearch", "WebFetch"]
 
 # Anthropic-compatible gateways for `claude -p` (user config), e.g.:
 #   [gateways.router]
 #   base_url = "http://127.0.0.1:20128"
 #   token_env = "ROUTER_API_KEY"        # or token_file + token_key (a KEY=value file)
-# and a role with gateway = "router", tool_set = "read" | "edit".
+# and a role with gateway = "router", tool_set = "read" | "edit" | "code".

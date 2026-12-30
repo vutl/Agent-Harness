@@ -858,7 +858,11 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
              **({"git_dir": str(git_dir)} if git_dir is not None else {}))
     # What a worker or the shell reads when it starts here (.claude/, .codex/, .mcp.json, .envrc): recorded now, and
     # checked before every agent call. If it appeared or changed, the run stops: nothing the agent wrote there runs.
-    config_before = gitops.agent_config_fingerprint(worktree)
+    # Kept with the run: a resume or ``ah ship`` compares with what this run started from, never with what it left.
+    config_before = existing_meta.get("agent_config") if resume_worktree is not None else None
+    if config_before is None:
+        config_before = gitops.agent_config_fingerprint(worktree)
+        run.meta(agent_config=config_before)
 
     def config_changed() -> str:
         changed = gitops.agent_config_changes(worktree, config_before)
@@ -992,17 +996,21 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
                 run.log(f"tests on base: FAIL — {base_summary}; {len(baseline)} known failures will not block{reason}")
 
     def check_policy(*, backend: bool = False) -> ExecOutcome | None:
-        if not sandbox_tests or not command:
+        if not sandbox_tests:
             return None
         start = time.time()
         try:
+            if not command:
+                if not backend:
+                    gitops.check_quarantine(worktree)
+                return None
             if backend and (unavailable := sandbox.unavailable_reason()):
                 raise testbox.PolicyRefused(unavailable)
             testbox.preflight(settings, worktree, command, log=run.test_log)
         except (testbox.PolicyRefused, gitops.SandboxQuarantineError) as exc:
             reason = _test_diagnostic(run.redactor, exc)
             quarantined = isinstance(exc, gitops.SandboxQuarantineError)
-            run.audit_sandbox("round", command, worktree, start,
+            run.audit_sandbox("round", command or "", worktree, start,
                               sandbox.ExecResult("blocked", reason=reason, quarantined=quarantined))
             if quarantined:
                 raise gitops.SandboxQuarantineError(reason) from None
@@ -1011,6 +1019,11 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
 
     if not checked_tree and (refusal := check_policy(backend=True)):  # no test ran in this tree yet
         return refusal
+    executor_kwargs: dict[str, Any] = {}
+    if sandbox_tests:
+        from .workershell import WorkerShell
+
+        executor_kwargs["shell"] = WorkerShell(settings, worktree, run, cancel=cancel, tests=command)
     role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
 
     def call_kwargs() -> dict[str, Any]:
@@ -1030,7 +1043,7 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
         result = run_role(settings, executor,
                           prompt("execute", settings, plan=plan, feedback=feedback, tests=tests, protect=protect),
                           cwd=worktree, log_dir=run.dir, add_dirs=[],  # never the common .git (engines)
-                          timeout=5400, wait_for_quota=False, **call_kwargs())
+                          timeout=5400, wait_for_quota=False, **call_kwargs(), **executor_kwargs)
         call_usages.append(result.usage)
         executor_calls += 1
         record_calls()

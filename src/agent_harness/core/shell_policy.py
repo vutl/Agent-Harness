@@ -170,7 +170,7 @@ def unusual_characters(text: str) -> bool:
 
 
 # Interpreters, script runners, package scripts and test runners: programs that run repository code or code the
-# agent just wrote. An unattended session (``ah serve``) is denied all of them until the sandbox (S3) exists.
+# agent just wrote. An unattended session (``ah serve``) is denied all of them on the host.
 _RUNNER_PROGRAMS = re.compile(
     r"^(python[0-9.]*|pypy[0-9]*|ipython[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|lua|pytest|py\.test|tox|nox|"
     r"npm|npx|yarn|pnpm|uv|uvx|make|gmake|cmake|sh|bash|zsh|dash|ksh|fish|csh|tcsh|rake|bundle|tsx|ts-node|"

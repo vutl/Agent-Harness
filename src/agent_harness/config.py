@@ -223,7 +223,7 @@ KNOWN_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 _DEFAULT_MAX_TURNS = 60  # what an api role runs with when its config sets none (engines.py)
 _ROLE_USER_KEYS = ("engine", "gateway", "provider", "fallback")
 _SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
-_TOOLS_RANK = {"read": 0, "edit": 1, "assistant": 2}
+_TOOLS_RANK = {"read": 0, "edit": 1, "code": 2, "assistant": 3}
 
 
 def _rank(order: dict[str, int], value: Any, default: int) -> int:

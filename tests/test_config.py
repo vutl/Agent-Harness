@@ -630,3 +630,17 @@ def test_init_template_config_loads_without_warnings(repo, isolated_home):
 
     assert cli.main(["init", "--project"]) == 0
     assert config.load(repo).warnings == []
+
+
+@pytest.mark.parametrize("tools", ['"code"', '"assistant"', '["exec"]'])
+def test_repository_cannot_grant_exec(repo, isolated_home, tools):
+    user = '[serve]\ntools = "edit"\n[permissions]\nexec = "ask"\n' + API_ROLE + 'tools = "edit"\n'
+    project = (f'[serve]\ntools = {tools}\n[permissions]\nexec = "allow"\n'
+               f'[roles.api_role]\ntools = {tools}\n[roles.api_role.permissions]\nexec = "allow"\n')
+    settings = layers(repo, isolated_home, user=user, project=project)
+    assert settings.section("serve")["tools"] == settings.role("api_role")["tools"] == "edit"
+    assert settings.section("permissions")["exec"] == "ask"
+    assert "exec" not in settings.role("api_role").get("permissions", {})
+    assert warned(settings, "roles.api_role.permissions.exec")
+    narrowed = layers(repo, isolated_home, user=user, project='[roles.api_role.permissions]\nexec = "deny"\n')
+    assert narrowed.role("api_role")["permissions"]["exec"] == "deny"

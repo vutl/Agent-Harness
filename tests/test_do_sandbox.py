@@ -306,6 +306,19 @@ def test_sampled_baseline_and_reused_policy(settings, isolated, monkeypatch):
     assert not list((settings.state_dir / "sandbox").glob("run-*"))
 
 
+def test_a_resumed_run_compares_with_the_configuration_it_started_from(settings, isolated, monkeypatch):
+    seen = fake_roles(monkeypatch, executor_writes=lambda tree: put(tree / "feature"))
+    monkeypatch.setattr(sandbox, "run", lambda request, **kw: sandbox.ExecResult("completed", 0))
+    run = pipeline.Run.new(settings, "config")
+    options = dict(run=run, task="task", plan="plan", executor="executor", max_rounds=0, sandbox_tests=True)
+    outcome = pipeline.execute(settings, **options)
+    assert outcome.status == "ready" and pipeline.load_run(settings, "config")["agent_config"] == {}
+    put(outcome.worktree / ".envrc")  # left by a worker after its last check
+    seen.clear()
+    assert pipeline.execute(settings, resume_worktree=outcome.worktree, **options).status == "blocked"
+    assert seen == [] and pipeline.load_run(settings, "config")["agent_config"] == {}
+
+
 def test_dependency_cleanup(settings, isolated, monkeypatch, tmp_path):
     outside = tmp_path / "outside"
     put(outside / "keep")

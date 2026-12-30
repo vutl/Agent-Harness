@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -256,7 +257,9 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
     raise ToolFailure(f"unknown tool {name!r}")
 
 
-def handle(message: dict[str, Any]) -> dict[str, Any] | None:
+def handle(message: dict[str, Any], *, tools: list[dict[str, Any]] = TOOLS,
+           call: Callable[[str, Any], str | tuple[str, bool]] | None = None,
+           instructions: str = INSTRUCTIONS, server_name: str = "agent-harness") -> dict[str, Any] | None:
     """One JSON-RPC message in, one response out (None for notifications)."""
     method, params, msg_id = message.get("method"), message.get("params") or {}, message.get("id")
     if msg_id is None:
@@ -268,40 +271,54 @@ def handle(message: dict[str, Any]) -> dict[str, Any] | None:
     def error(code: int, text: str) -> dict[str, Any]:
         return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": text}}
 
+    if not isinstance(params, dict):
+        return error(-32602, "params must be an object")
     if method == "initialize":
         requested = params.get("protocolVersion")
         version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
         return ok({"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}},
-                   "serverInfo": {"name": "agent-harness", "version": __version__}, "instructions": INSTRUCTIONS})
+                   "serverInfo": {"name": server_name, "version": __version__}, "instructions": instructions})
     if method == "ping":
         return ok({})
     if method == "tools/list":
-        return ok({"tools": TOOLS})
+        return ok({"tools": tools})
     if method == "tools/call":
-        name, arguments = params.get("name"), params.get("arguments") or {}
-        if name not in {tool["name"] for tool in TOOLS}:
+        name, arguments = params.get("name"), params.get("arguments", {})
+        if not isinstance(name, str) or name not in {tool["name"] for tool in tools}:
             return error(-32602, f"unknown tool {name!r}")
         try:
-            text, failed = call_tool(name, arguments), False
+            if call is None:
+                call = call_tool
+                arguments = arguments or {}
+                if not isinstance(arguments, dict):
+                    raise ToolFailure("arguments must be an object")
+            result = call(name, arguments)
+            text, failed = result if isinstance(result, tuple) else (result, False)
         except (ToolFailure, ConfigError, KeyError, ValueError, OSError) as exc:
             text, failed = f"{type(exc).__name__}: {exc}" if not isinstance(exc, ToolFailure) else str(exc), True
         return ok({"content": [{"type": "text", "text": text}], "isError": failed})
     return error(-32601, f"method not found: {method}")
 
 
-def serve(stdin: Any = None, stdout: Any = None) -> int:
+def serve(stdin: Any = None, stdout: Any = None, *,
+          handler: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+          line_limit: int | None = None) -> int:
+    """Answer one JSON message per line until the client leaves or sends a line longer than ``line_limit``."""
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
-    for line in stdin:
+    handler = handle if handler is None else handler
+    while line := stdin.readline(-1 if line_limit is None else line_limit + 1):
+        if line_limit is not None and len(line) > line_limit:
+            break
         if not line.strip():
             continue
         try:
             message = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             response: dict[str, Any] | None = {"jsonrpc": "2.0", "id": None,
                                                "error": {"code": -32700, "message": "parse error"}}
         else:
             batch = message if isinstance(message, list) else [message]
-            replies = [r for r in (handle(m) for m in batch if isinstance(m, dict)) if r is not None]
+            replies = [r for r in (handler(m) for m in batch if isinstance(m, dict)) if r is not None]
             response = (replies if isinstance(message, list) else replies[0]) if replies else None
         if response is not None:
             stdout.write(json.dumps(response) + "\n")

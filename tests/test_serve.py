@@ -5,17 +5,18 @@ one approval, and an idle service makes no model calls.
 """
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from agent_harness import cli, gitops, pipeline, serve, ship, web
-from agent_harness.core import hostexec
+from agent_harness import cli, engines, gitops, pipeline, serve, ship, testbox, web, workershell
+from agent_harness.core import hostexec, sandbox
 from agent_harness.core import tools as core_tools
 from agent_harness.core.events import human_only
-from agent_harness.core.providers import Reply, ToolCall, Usage
+from agent_harness.core.providers import Message, Reply, ToolCall, Usage
 from agent_harness.core.tools import ApprovalNeeded, Context, call_hash, run_tool, tool_set
 from conftest import TAMPER_MODES, git, tamper_git_dir
 
@@ -91,9 +92,10 @@ def test_failed_ci_is_fixed_and_pushed_after_one_approval(service, remote):
     assert service.poll_github() == 0                     # the same failure is one event
     assert service.tick()                                 # fix, test, commit, ask
     assert "AssertionError: VALUE should be 2" in service.fixes[0]
-    # the fixer (a Claude worker may be one) is given the diff and told to run nothing: the harness runs the tests
+    # The fixer gets the diff and can use the sandbox if it has exec.
     assert "notes.txt" in service.fixes[0] and "Run the tests" not in service.fixes[0]
     assert "you cannot run commands" in service.fixes[0] and "the harness runs" in service.fixes[0]
+    assert "run tests in the sandbox" in service.fixes[0]
     assert remote_sha(remote) == before                   # nothing pushed without approval
     [approval] = service.store.approvals()
     assert approval["action"] == "push" and "PR #7" in approval["title"]
@@ -1202,7 +1204,8 @@ def test_a_provider_error_after_the_approved_command_ran_never_runs_it_again(set
     assert state["approved"] == [] and svc.store.approvals() == []          # no standing approval, no second question
     messages, _state = svc.sessions.load("chat-once-crash")
     [result] = bash_results(messages)
-    assert result.is_error and result.content.startswith("interrupted:") and "NOT run again" in result.content
+    assert not result.is_error and not result.content.startswith("interrupted:")  # the error came after the result
+    assert [m.content for m in messages if m.role == "user"] == ["go"]
     assert messages[-1].role == "assistant" and messages[-1].content == "finished"
     assert [e for e in svc.store.events("failed")] == []                    # the retry succeeded
 
@@ -1498,3 +1501,254 @@ def test_ship_approval_and_body_report_unconfigured_tests(chat_service):
     assert detail["tests_status"] == "not configured"
     assert "tests: not configured" in detail["summary"] and "tests: not configured" in detail["body"]
     assert "Tests: pass" not in detail["summary"] + detail["body"]
+
+
+@pytest.fixture
+def chat_commands(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sandbox, "unavailable_reason", lambda: "")
+    monkeypatch.setattr(workershell, "_NC", "/bin/sh")
+
+    def run(settings, worktree, command, **kwargs):
+        calls.append(command)
+        assert gitops.verified_worktree_pin(worktree, root=settings.root)
+        assert kwargs["program_of"] == "python3 check.py"
+        if command == "configure":
+            path = worktree / ".claude/settings.json"
+            path.parent.mkdir()
+            path.write_text("{}")
+        return sandbox.ExecResult("completed", 1, b"test output")
+
+    monkeypatch.setattr(testbox, "run", run)
+    return calls
+
+
+def exec_chat(settings, *replies):
+    settings.data["tests"]["command"] = "python3 check.py"
+    return chat_with(settings, Turns(*replies))
+
+
+def test_exec_audit_across_messages_and_resume(settings, chat_commands):
+    settings.data["chat"] = {"permissions": {"exec(ask)": "ask"}}
+    svc = exec_chat(settings, tool_reply("", "a", "exec", command="first"), done_reply(),
+                    tool_reply("", "b", "exec", command="ask", timeout=4),
+                    tool_reply("", "c", "exec", command="last"), done_reply())
+    serve.send(settings, "first", "chat-exec")
+    drain(svc)
+    messages, state = svc.sessions.load("chat-exec")
+    assert state["edited"] and chat_commands == ["first"]
+    assert "exit code 1" in messages[-2].content and not messages[-2].is_error
+    audit = settings.state_dir / "runs" / state["exec_run"] / "sandbox.jsonl"
+    assert len(audit.read_text().splitlines()) == 1
+    serve.send(settings, "again", "chat-exec")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert human_only(approval) and not svc.store.decide(approval["id"], True)
+    assert "sandbox" in approval["detail"]["summary"] and "ask" in approval["detail"]["summary"]
+    assert chat_commands == ["first"]
+    assert svc.store.decide(approval["id"], True, human=True)
+    drain(svc)
+    assert chat_commands == ["first", "ask", "last"]
+    assert [json.loads(line)["command"] for line in audit.read_text().splitlines()] == chat_commands
+    assert list(audit.parent.parent.glob("*/sandbox.jsonl")) == [audit]
+
+
+@pytest.mark.parametrize("command", ["quarantine", "configure"])
+def test_exec_blocks_until_repaired(settings, chat_commands, monkeypatch, command):
+    svc = exec_chat(settings, tool_reply("", "a", "exec", command=command), done_reply("resumed"))
+    check = gitops.check_quarantine
+    released = False
+
+    def quarantine(worktree, **kwargs):
+        if command == "quarantine" and chat_commands and not released:
+            raise gitops.SandboxQuarantineError("pending cleanup")
+        return check(worktree, **kwargs)
+
+    monkeypatch.setattr(gitops, "check_quarantine", quarantine)
+    for message in ("start", "still blocked"):
+        serve.send(settings, message, "chat-blocked")
+        drain(svc)
+    notices = [n for n in svc.store.notifications() if n["kind"] == "outcome"]
+    assert len(notices) == 2 and all("Blocked" in n["title"] for n in notices)
+    reason = "pending cleanup" if command == "quarantine" else ".claude/settings.json"
+    assert all(reason in n["body"] for n in notices)
+    messages, state = svc.sessions.load("chat-blocked")
+    assert [m.content for m in messages if m.role == "tool"] == [serve.INTERRUPTED]
+    assert chat_commands == [command]
+    assert state["exec_config"] == {}
+    if command == "configure":
+        path = Path(state["worktree"]) / reason
+        path.unlink()
+        path.parent.rmdir()
+    released = True
+    serve.send(settings, "continue", "chat-blocked")
+    drain(svc)
+    messages, state = svc.sessions.load("chat-blocked")
+    assert messages[-1].content == "resumed" and "exec_config" not in state
+    assert chat_commands == [command]
+
+
+def test_approved_config_write_before_exec(settings, chat_commands):
+    svc = exec_chat(settings, tool_reply("", "w", "write", path=".mcp.json", content="{}"),
+                    tool_reply("", "e", "exec", command="check"), done_reply())
+    serve.send(settings, "configure", "chat-config")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    assert human_only(approval) and svc.store.decide(approval["id"], True, human=True)
+    drain(svc)
+    messages, state = svc.sessions.load("chat-config")
+    assert (Path(state["worktree"]) / ".mcp.json").read_text() == "{}"
+    assert messages[-1].content == "done" and chat_commands == ["check"]
+
+
+def test_exec_retry_after_provider_error(settings, chat_commands):
+    settings.data["tests"]["command"] = "python3 check.py"
+    provider = FlakyTurns(tool_reply("", "e", "exec", command="check"), done_reply(), fail_on={2})
+    svc = chat_with(settings, provider)
+    svc.worker.retry_in = 0
+    serve.send(settings, "go", "chat-retry")
+    drain(svc)
+    messages, state = svc.sessions.load("chat-retry")
+    assert chat_commands == ["check"] and state["started"] == ["e"]
+    assert [m.role for m in messages] == ["user", "assistant", "tool", "assistant"]  # the request once
+    assert "exit code 1" in messages[2].content and messages[-1].content == "done"
+
+
+def test_the_start_of_exec_is_saved_before_it_runs(settings, chat_commands, monkeypatch):
+    svc = exec_chat(settings, tool_reply("", "e", "exec", command="check"), done_reply())
+    run, seen = testbox.run, []
+
+    def spy(*args, **kwargs):
+        messages, state = svc.sessions.load("chat-start")
+        seen.append(([m.content for m in messages if m.role == "tool"], state["started"], state["exec_config"]))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(testbox, "run", spy)
+    serve.send(settings, "go", "chat-start")
+    drain(svc)
+    assert seen == [([serve.INTERRUPTED], ["e"], {})] and chat_commands == ["check"]
+
+
+def test_a_retried_message_is_neither_deferred_again_nor_lost(settings):
+    svc = chat_with(settings, Turns(done_reply("answer")))
+    serve.send(settings, "go", "chat-again")
+    [event] = svc.store.claim("test")
+    svc.sessions.save("chat-again", [], {"waiting": "a1"})
+    assert svc.on_message([event]).startswith("deferred") and svc.on_message([event]).startswith("deferred")
+    assert len(svc.store.events("pending")) == 1  # one copy, however often the event is tried
+    svc.sessions.save("chat-again", [Message("user", "go")], {"waiting": "a1", "received": [event.id]})
+    assert svc.on_message([event]).startswith("deferred") and len(svc.store.events("pending")) == 1
+    svc.sessions.save("chat-again", [Message("user", "go")], {"received": [event.id]})
+    assert svc.on_message([event]) == "done" and svc.on_message([event]) == "already answered"
+    replies = [note for note in svc.store.notifications() if note["kind"] == "reply"]
+    assert [note["body"] for note in replies] == ["answer", "answer"]  # told again: the first try may have failed
+
+
+def test_every_message_of_a_large_batch_is_remembered(settings, monkeypatch):
+    monkeypatch.setattr(serve, "KEPT_IDS", 2)
+    svc = chat_with(settings, FlakyTurns(done_reply(), fail_on={1}))
+    svc.worker.retry_in = 0
+    for number in range(4):
+        serve.send(settings, f"text {number}", "chat-many")
+    drain(svc)
+    messages, _state = svc.sessions.load("chat-many")
+    assert [m.role for m in messages] == ["user", "assistant"]
+
+
+def test_a_ci_fixer_stopped_by_changed_configuration_is_told_once(service, monkeypatch):
+    svc = service
+
+    def fix(worktree, task, run):
+        (worktree / ".mcp.json").write_text("{}")
+        raise engines.WorkerBlocked("changed")
+
+    svc.fixer = None
+    monkeypatch.setattr(svc, "_fix_with_role", fix)
+    assert svc.poll_github() == 1
+    drain(svc)
+    titles = [note["title"] for note in svc.store.notifications()]
+    assert len(titles) == 1 and "agent/shell configuration; not offered" in titles[0]
+    assert svc.store.approvals() == [] and svc.store.events("failed") == []
+
+
+def test_a_blocked_session_does_not_open_an_approved_pr(chat_service, monkeypatch):
+    svc = chat_service
+    serve.send(svc.settings, "feature", "chat-pr")
+    drain(svc)
+    serve.request_ship(svc.settings, "chat-pr")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    messages, state = svc.sessions.load("chat-pr")
+    svc.sessions.save("chat-pr", messages, {**state, "exec_config": {}})
+    (Path(state["worktree"]) / ".mcp.json").write_text("{}")
+    monkeypatch.setattr(ship, "push", lambda *args, **kwargs: pytest.fail("pushed"))
+    assert svc.store.decide(approval["id"], True)
+    drain(svc)
+    assert not svc.created
+    assert "Blocked: agent or shell configuration changed" in [n["title"] for n in svc.store.notifications()]
+
+
+@pytest.mark.parametrize("workspace,available", [("checkout", True), ("worktree", False), ("worktree", True)])
+def test_exec_offer_and_prompt(settings, chat_commands, monkeypatch, workspace, available):
+    settings.data["chat"] = {"workspace": workspace}
+    if not available:
+        monkeypatch.setattr(sandbox, "unavailable_reason", lambda: "self-test failed")
+    svc = exec_chat(settings)
+    agent, _ = svc._agent("chat-tools", {})
+    offered = available and workspace == "worktree"
+    assert ("exec" in agent.tools) == offered
+    assert ("Use exec" in agent.system) == offered
+    assert not list((settings.state_dir / "runs").glob("*")) and not chat_commands
+
+
+def test_service_ci_role_gets_a_shell(service, monkeypatch):
+    def role(settings, name, task, *, cwd, shell, **kwargs):
+        assert shell.worktree == cwd and shell.run.id == cwd.name
+        (cwd / "app.py").write_text("VALUE = 2\n")
+        return engines.CallResult(True, "fixed", name, "m", None, 0, None)
+
+    service.fixer = None
+    monkeypatch.setattr(engines, "run_role", role)
+    assert service.poll_github() == 1 and service.tick()
+    [approval] = service.store.approvals()
+    assert approval["action"] == "push"
+
+
+def test_session_diff_skips_untracked_pipes_and_outside_links(settings, monkeypatch):
+    svc = chat_with(settings, Turns())
+    state = {}
+    worktree = svc.workspace("chat-diff", state)
+    svc.sessions.save("chat-diff", [], state)
+    os.mkfifo(worktree / "pipe")
+    (worktree / "outside").symlink_to(settings.root / "app.py")
+    (worktree / "new").write_text("new line\n")
+    outside = settings.root / "secret.txt"
+    outside.write_text("outside\n")
+    inside = worktree / f" {outside}"  # stripped, this name is the path of the other file
+    inside.parent.mkdir(parents=True)
+    inside.write_text("inside\n")
+    (worktree / "a\rb").write_text("carriage\n")
+    process = gitops.git_process
+
+    def checked(*args, **kwargs):
+        if "--no-index" in args:
+            assert args[-1] in ("new", f" {outside}", "a\rb")
+        return process(*args, **kwargs)
+
+    monkeypatch.setattr(gitops, "git_process", checked)
+    diff = svc.session_diff("chat-diff")
+    assert "+new line" in diff and "+inside" in diff and "+carriage" in diff and "+outside" not in diff
+
+
+def test_lost_exec_audit_stops_commands_across_turns(settings, chat_commands, monkeypatch):
+    monkeypatch.setattr(pipeline.Run, "audit_sandbox", lambda *args: False)
+    svc = exec_chat(settings, tool_reply("", "a", "exec", command="one"), done_reply(),
+                    tool_reply("", "b", "exec", command="two"), done_reply())
+    for text in ("first", "next"):
+        serve.send(settings, text, "chat-audit")
+        drain(svc)
+    messages, state = svc.sessions.load("chat-audit")
+    assert state["audit_failed"] and chat_commands == ["one"]
+    results = [m for m in messages if m.role == "tool"]
+    assert all(m.is_error for m in results)
+    assert "audit record" in results[0].content and "unknown tool" in results[1].content

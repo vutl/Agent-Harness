@@ -43,13 +43,16 @@ from typing import Any
 from . import gitops, ship
 from .config import Settings
 from .core import hostexec
-from .core.agent import CODING_SYSTEM, Agent, Budget
+from .core.agent import CODING_SYSTEM, Agent, Budget, record_result
 from .core.events import Event, EventStore
 from .core.memory import Memory
 from .core.providers import Message
 from .core.session import SessionStore, compact
-from .core.tools import Context, tool_set
+from .core.tools import Context, regular_file, tool_set
 from .core.worker import Worker
+from .engines import WorkerBlocked
+from .pipeline import Run
+from .workershell import WorkerShell
 
 FAILED = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR", "ACTION_REQUIRED"}
 PENDING = {"QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED", "EXPECTED"}
@@ -64,9 +67,22 @@ gotchas) with memory_write; read notes listed in the memory index with memory_re
 
 KEPT_IDS = 200   # approval and call ids a session's saved state remembers (the newest)
 
-INTERRUPTED = ("interrupted: the user approved this call and it started, but the harness stopped before its result "
+INTERRUPTED = ("interrupted: this call started, but the harness stopped before its result "
                "was recorded. It was NOT run again. Check the current state (read the file, list the directory) "
                "before deciding whether to try something else.")
+
+
+class ConfigChanged(gitops.GitTamperError):
+    pass
+
+
+def check_chat_worktree(worktree: Path, state: dict[str, Any]) -> None:
+    gitops.check_quarantine(worktree)
+    if "exec_config" in state:
+        if changed := gitops.agent_config_changes(worktree, state["exec_config"]):
+            paths = ", ".join(hostexec.reason_text(path) for path in changed[:10])
+            raise ConfigChanged(f"Restore the agent or shell configuration changed by exec: {paths}")
+        state.pop("exec_config")
 
 
 def id_list(value: Any) -> list[str]:
@@ -114,7 +130,7 @@ class Service:
         self.settings, self.root = settings, settings.root
         self.store = store or store_for(settings)
         self.gh, self.desktop, self.log = gh, desktop, log
-        self.fixer = fixer or self._fix_with_role
+        self.fixer = fixer
         self.provider_factory = provider_factory or self._chat_provider
         self.sessions, self.memory = sessions_for(settings), memory_for(settings)
         self.config = settings.section("serve")
@@ -175,6 +191,9 @@ class Service:
                 if isinstance(exc, gitops.SandboxQuarantineError):
                     title = "Blocked: test processes may still run"
                     reason = f"Inspect the quarantined worktree with ah quarantine. {exc}"
+                elif isinstance(exc, ConfigChanged):
+                    title = "Blocked: agent or shell configuration changed"
+                    reason = str(exc)
                 else:
                     title = "Blocked: worktree git directory changed"
                     reason = f"a worktree's git directory was changed: {exc}"
@@ -248,16 +267,17 @@ class Service:
     def _git(self, *args: str, cwd: Path) -> str:
         return gitops.git(*args, cwd=cwd)
 
-    def _fix_with_role(self, worktree: Path, task: str) -> str:
+    def _fix_with_role(self, worktree: Path, task: str, run: Run) -> str:
         from .engines import run_role
 
         role = self.config.get("fixer", "executor")
         result = run_role(self.settings, role, task, cwd=worktree, log_dir=self.settings.state_dir / "serve-logs",
-                          add_dirs=[], timeout=5400, wait_for_quota=False)
+                          add_dirs=[], timeout=5400, wait_for_quota=False,
+                          shell=WorkerShell(self.settings, worktree, run))
         return result.text
 
     def on_ci_failed(self, events: list[Event]) -> str:
-        from .pipeline import Run, format_tests, run_tests, stage_and_commit, tests_state_of
+        from .pipeline import format_tests, run_tests, stage_and_commit, tests_state_of
 
         data = events[-1].payload
         pr, head, sha = data["pr"], data["head"], data["sha"]
@@ -277,7 +297,11 @@ class Service:
                                   bases=[f"{remote}/{base_name}", base_name])
         config_before = gitops.agent_config_fingerprint(worktree)  # .claude/, .codex/, .mcp.json, .envrc (any case)
         safe = run.redactor.text  # for all text of a worker that the user, a commit or a pull request will show
-        summary = safe(self.fixer(worktree, task))
+        try:
+            summary = safe(self.fixer(worktree, task) if self.fixer else self._fix_with_role(worktree, task, run))
+        except WorkerBlocked as blocked:
+            summary = safe(str(blocked))  # the checks below decide what becomes of the worktree
+        gitops.check_quarantine(worktree)
         run.save("fix.md", summary)
         # Before the tests, a commit or a push: config the fixer left would run on the host the next time anything
         # starts in this worktree, so the fix is not offered at all.
@@ -363,12 +387,14 @@ class Service:
         """Where a chat session works. By default its own worktree on a ``harness/chat-…`` branch from the
         base branch, so the user's checkout is never touched and the session can be shipped as a PR;
         ``[chat] workspace = "checkout"`` works in the repository itself (no shipping)."""
-        if self.settings.section("chat").get("workspace", "worktree") == "checkout":
-            return self.root
-        if state.get("worktree") and Path(state["worktree"]).exists():
+        checkout = self.settings.section("chat").get("workspace", "worktree") == "checkout"
+        if "exec_config" in state or (not checkout and state.get("worktree") and Path(state["worktree"]).exists()):
             worktree = Path(state["worktree"])
-            gitops.check_quarantine(worktree)
-            return worktree
+            check_chat_worktree(worktree, state)
+            if not checkout:
+                return worktree
+        if checkout:
+            return self.root
         base = gitops.configured_base(self.settings)
         verified = gitops.git_process("rev-parse", "--verify", "-q", "--end-of-options", base, cwd=self.root)
         ref = base if verified.returncode == 0 else "HEAD"
@@ -378,24 +404,49 @@ class Service:
         state.update(worktree=str(worktree), branch=branch, base=base_sha)
         return worktree
 
-    def _agent(self, session: str, state: dict[str, Any]) -> tuple[Agent, Context]:
+    def _agent(self, session: str, state: dict[str, Any]) -> tuple[Agent, WorkerShell | None]:
         from .engines import policy
 
-        provider, model = self.provider_factory()
-        ctx = Context(root=self.workspace(session, state), policy=policy(self.settings, self.settings.section("chat")),
+        provider, model = self.provider_factory()  # first: a session without a model gets no worktree
+        root = self.workspace(session, state)
+        ctx = Context(root=root, policy=policy(self.settings, self.settings.section("chat")),
                       defer=True, memory=self.memory, approved=approved_pairs(state.get("approved")),
                       denied=set(id_list(state.get("denied"))), expired=set(id_list(state.get("expired"))),
                       edited=bool(state.get("edited", False)),
-                      deny_runners=True)   # nobody is at a terminal: no interpreter, script or test runner (until S3)
+                      deny_runners=True)
+        shell = None
+        tools = tool_set(self.config.get("tools", "assistant"))
+        if "exec" in tools and root != self.root and not state.get("audit_failed"):
+            run = Run.new(self.settings, state["exec_run"]) if state.get("exec_run") else None
+            shell = WorkerShell(self.settings, root, run)
+            if shell.unavailable():
+                shell = None
+            else:
+                ctx.shell = self._chat_shell(shell, state)
         index = self.memory.index_text()
         system = ASSISTANT_SYSTEM.format(root=self.root, rules=self.settings.rules_text(),
                                          memory="\n" + index if index else "")
-        agent = Agent(provider, model, system, tool_set(self.config.get("tools", "assistant")), ctx, role="serve",
+        agent = Agent(provider, model, system, tools, ctx, role="serve",
                       session=session, budget=Budget(max_turns=int(self.config.get("max_turns", 40))))
-        return agent, ctx
+        if "exec" in agent.tools:
+            agent.system += "\nUse exec to run tests and builds in the sandbox without approval by default."
+        return agent, shell
+
+    @staticmethod
+    def _chat_shell(shell: WorkerShell, state: dict[str, Any]) -> Callable[[str, int], tuple[str, bool]]:
+        def execute(command: str, timeout: int) -> tuple[str, bool]:
+            result = shell.execute(command, timeout)
+            if shell.audit_failed:
+                state["audit_failed"] = True
+            check_chat_worktree(shell.worktree, state)
+            return result
+
+        return execute
 
     def _continue(self, session: str, messages: list[Message], state: dict[str, Any]) -> str:
-        agent, ctx = self._agent(session, state)
+        agent, shell = self._agent(session, state)
+        self.sessions.save(session, messages, state)  # with a new worktree: a retry goes on there
+        ctx = agent.ctx
         messages, _used = compact(messages, agent.provider, agent.model, role="serve", session=session,
                                   limit_tokens=int(self.config.get("compact_at_tokens", 60_000)))
         started = id_list(state.get("started"))
@@ -408,25 +459,35 @@ class Service:
                     "started": started[-KEPT_IDS:], "edited": ctx.edited}
 
         def on_start(call: Any) -> None:
-            # An approval is used up here, before its command runs, and that is saved: the pair is gone and the call
+            # Save the start of exec or an approved call before it runs. The approval is gone and the call
             # has a placeholder result ("interrupted, not re-run"). A provider error or a crash after the command ran
             # (the event is retried) finds the call answered and never runs it again; the real result replaces the
             # placeholder when the call finishes. If this cannot be saved, the call does not run.
+            if call.name == "exec" and shell is not None:
+                state["exec_run"] = shell.run.id
+                state["exec_config"] = gitops.agent_config_fingerprint(ctx.root)
             started.append(call.id)
-            messages.append(Message("tool", INTERRUPTED, tool_call_id=call.id, tool_name=call.name, is_error=True))
+            record_result(messages, Message("tool", INTERRUPTED, tool_call_id=call.id, tool_name=call.name,
+                                            is_error=True))
             self.sessions.save(session, messages, snapshot())
 
         ctx.on_start = on_start
-        # Saved before each tool call, so the web chat shows the work as it happens.
+        # Saved before each tool call, so the web chat shows the work as it happens, and when a result has replaced a
+        # placeholder, so that a later error does not lose it.
         agent.on_event = lambda kind, *_args: (self.sessions.save(session, messages, snapshot())
-                                               if kind == "tool_call" else None)
-        result = agent.run(messages)
+                                               if kind in ("tool_call", "started_call_answered") else None)
+        try:
+            result = agent.run(messages)
+        except Exception:
+            if state.get("audit_failed"):
+                self.sessions.save(session, messages, snapshot())
+            raise
         state = snapshot()
         if result.stop == "approval":
             call = result.pending.call
             # The approval shows what will run (the tool and its full arguments), never the model's words about it;
             # those are kept apart as an untrusted note. It is bound to this exact call (id and ``call_hash``).
-            # A bash command, or an edit of a protected path, is terminal-only (``ah approve``: tty and typed
+            # A shell command, or an edit of a protected path, is terminal-only (``ah approve``: tty and typed
             # confirmation): the web page and anything else that can reach the store cannot answer it
             # (``events.human_only``).
             approval = self.store.request_approval(
@@ -436,20 +497,30 @@ class Service:
             self.sessions.save(session, messages, state)
             return f"waiting for approval {approval}"
         self.sessions.save(session, messages, state)
-        self.tell("reply", f"Reply in {session}", (result.text or f"(stopped: {result.stop})")[:4000], session=session)
+        self._tell_reply(session, result.text or f"(stopped: {result.stop})")
         return result.stop
+
+    def _tell_reply(self, session: str, text: str) -> None:
+        self.tell("reply", f"Reply in {session}", text[:4000], session=session)
 
     def on_message(self, events: list[Event]) -> str:
         session = events[0].session or "chat"
         messages, state = self.sessions.load(session)
+        received = [number for number in state.get("received") or [] if isinstance(number, int)]
+        new = [event for event in events if event.id not in received]  # a retried event is in the session already
         if state.get("waiting"):
             # A new message while a question is open: it is answered first, the message waits.
-            for event in events:
-                self.store.put("message", event.payload, session=session, at=time.time() + 60)
+            for event in new:
+                self.store.put("message", event.payload, session=session, at=time.time() + 60,
+                               dedupe=f"deferred:{event.id}")
             return "deferred: session waits for an approval"
-        text = "\n\n".join(str(event.payload.get("text", "")) for event in events).strip()
-        messages.append(Message("user", text))
-        self.sessions.save(session, messages, state)       # the message shows at once, and survives a crash
+        if new:
+            messages.append(Message("user", "\n\n".join(str(e.payload.get("text", "")) for e in new).strip()))
+            state["received"] = [*received, *(event.id for event in new)][-max(KEPT_IDS, len(new)):]
+            self.sessions.save(session, messages, state)   # the message shows at once, and survives a crash
+        elif messages[-1].role == "assistant" and not messages[-1].tool_calls:
+            self._tell_reply(session, messages[-1].content)  # the first try may have failed before it told the user
+            return "already answered"
         return self._continue(session, messages, state)
 
     def _resume_chat(self, session: str, data: dict[str, Any]) -> str:
@@ -490,7 +561,8 @@ class Service:
         try:
             # Against the work tree: ``SUBMODULES_SKIP`` (git must not look inside a submodule the session's worker
             # wrote). A gitlink the session committed is listed below instead (commit against commit is safe).
-            diff = gitops.git("diff", gitops.SUBMODULES_SKIP, state["base"], cwd=worktree, check=False)
+            plain = ("--no-ext-diff", "--no-textconv")  # no program that the worktree's attributes name
+            diff = gitops.git("diff", gitops.SUBMODULES_SKIP, *plain, state["base"], cwd=worktree, check=False)
             try:
                 links = [entry.path for entry in gitops.branch_diff(worktree, state["base"], "HEAD")
                          if gitops.GITLINK_MODE in (entry.old_mode, entry.new_mode)]
@@ -502,19 +574,22 @@ class Service:
                 note = "(submodule/gitlink changes, not shown as text: " + ", ".join(links) + ")"
                 diff += ("\n" if diff else "") + note
             # New files the agent has not committed yet (the index is left alone).
-            for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree,
-                                   check=False).splitlines():
-                if path.endswith("/") or (worktree / path).is_dir():  # a nested repository: never opened
+            others = gitops.bounded_process("ls-files", "-z", "--others", "--exclude-standard",
+                                            cwd=worktree).stdout  # each name exactly as it is
+            for path in filter(None, others.split("\0")):
+                if not regular_file(worktree / path, worktree.resolve()):
                     continue
-                added = gitops.git_process("diff", "--no-index", "--", "/dev/null", path, cwd=worktree)
+                added = gitops.git_process("diff", "--no-index", *plain, "--", "/dev/null", path, cwd=worktree)
                 diff += ("\n" if diff else "") + added.stdout.strip()
         except gitops.GitTamperError as exc:  # blocked: git is not run in a worktree whose .git was changed
             return f"(diff not shown: the session's worktree git directory was changed: {exc})"
+        except gitops.GitError as exc:
+            return f"(diff not shown: {exc})"
         return diff
 
     def on_ship(self, events: list[Event]) -> str:
         """Commit a chat session's changes and ask one approval to push them and open a PR."""
-        from .pipeline import Run, format_tests, run_tests, stage_and_commit, tests_state_of
+        from .pipeline import format_tests, run_tests, stage_and_commit, tests_state_of
 
         session = events[-1].session or ""
         title = str(events[-1].payload.get("title") or "").strip()
@@ -524,6 +599,7 @@ class Service:
             self.tell("outcome", f"{session}: nothing to ship", "this session has no worktree of its own",
                       session=session)
             return "no worktree"
+        check_chat_worktree(worktree, state)
         asks = [m.content for m in messages if m.role == "user" and m.content.strip()]
         title = title or (asks[0].strip().splitlines()[0][:72] if asks else f"Changes from {session}")
         run = Run.new(self.settings, prefix=f"ship-{session}-")
@@ -563,6 +639,7 @@ class Service:
         if not worktree.exists() or self._git("rev-parse", "HEAD", cwd=worktree) != detail["commit"]:
             self.tell("outcome", f"{session}: changed since you approved; PR not opened", session=session)
             return "stale"
+        check_chat_worktree(worktree, self.sessions.load(session)[1])  # a later command may have blocked the session
         ship.push(self.settings, worktree, detail["branch"])
         body = Run.new(self.settings, detail["run"]).save("pr-body.md", detail["body"])
         url = ship.open_pr(self.settings, worktree, detail["branch"], detail["title"], body)

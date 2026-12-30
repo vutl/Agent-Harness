@@ -324,3 +324,111 @@ def test_chat_one_shot(repo, isolated_home, monkeypatch, capsys):
     assert "→ bash make deploy" in captured.out and "✗ not approved" in captured.out
     assert "I could not deploy." in captured.out and "[done, 2 turns" in captured.err
     assert os.environ.get("AGENT_HARNESS_SURFACE") is None
+
+
+@pytest.mark.parametrize("arguments", [
+    None, [], {}, {"command": 3}, {"command": ""}, {"command": "x" * 20_001}, {"command": "ok", "cwd": "."},
+    *[{"command": "ok", "timeout": value} for value in (True, None, 1.5, "2", 0, -1)],
+])
+def test_exec_checks_arguments_before_starting(ctx, arguments):
+    ctx.shell = lambda *args: pytest.fail("invalid command ran")
+    ctx.on_start = lambda call: pytest.fail("invalid command started")
+    assert t.run_tool(ctx, ToolCall("x", "exec", arguments), t.tool_set("code"))[1]
+    assert not ctx.edited
+
+
+def test_exec_results_and_limits(ctx):
+    calls = []
+
+    def execute(command, timeout):
+        calls.append((command, timeout))
+        return ("blocked", True) if command == "fail" else ("exit code 1", False)
+
+    ctx.shell = execute
+    tools = t.tool_set("code")
+    assert t.run_tool(ctx, call("exec", command="x" * 20_000), tools) == ("exit code 1", False)
+    assert ctx.edited
+    assert t.run_tool(ctx, call("exec", command="fail", timeout=2), tools) == ("blocked", True)
+    assert calls == [("x" * 20_000, 120), ("fail", 2)]
+    ctx.policy["exec"] = "deny"
+    assert t.run_tool(ctx, call("exec", command="denied"), tools)[0].startswith("denied by policy")
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("names", ["read", "edit", "code", "assistant", ["exec"]])
+def test_exec_needs_a_shell_and_a_tool_grant(ctx, names):
+    available = t.tool_set(names)
+    agent = Agent(ScriptedProvider(), "m", "sys", available, ctx)
+    assert "exec" not in agent.tools
+    assert ("exec" in available) == (names not in ("read", "edit"))
+    assert t.run_tool(ctx, call("exec", command="test"), available)[0].startswith("unknown tool")
+
+
+def test_exec_approval_limits_and_host_policy(ctx):
+    ctx.defer = ctx.deny_runners = True
+    ctx.policy["exec"] = "ask"
+    ctx.shell = lambda *args: pytest.fail("unexpected execution")
+    tools = t.tool_set("assistant")
+    for command in ("a" * 4001, "a\n" * 60, "x\u202e"):
+        assert t.run_tool(ctx, call("exec", command=command), tools)[0].startswith("denied by policy")
+    with pytest.raises(t.ApprovalNeeded):
+        t.run_tool(ctx, call("exec", command="a" * 4000), tools)
+    for command, decision in [("pwd", "allow"), ("echo ok", "ask"), ("python3 test.py", "deny")]:
+        step = call("bash", command=command)
+        for has_exec in (False, True):
+            assert t.decide_with_reason(ctx.policy, step, ctx.root, deny_runners=True, has_exec=has_exec)[0] == decision
+    assert "Use exec" in t.run_tool(ctx, step, tools)[0]
+    assert "Use exec" not in t.run_tool(ctx, step, t.tool_set("edit"))[0]
+
+
+def test_grep_and_glob_skip_outside_links_and_pipes(ctx, tmp_path, monkeypatch):
+    root = (tmp_path / "src").resolve()
+    ctx.root = root
+    (root / "link").symlink_to(tmp_path / "README.md")
+    os.mkfifo(root / "pipe")
+    monkeypatch.setattr(t.shutil, "which", lambda name: None)
+    read = t.Path.read_text
+
+    def regular_only(path, *args, **kwargs):
+        assert path.is_file() and path.resolve().is_relative_to(root)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(t.Path, "read_text", regular_only)
+    assert t.tool_grep(ctx, "hello|add") == "app.py:1:def add(a, b):"
+    assert "link" not in t.tool_glob(ctx, "*") and "pipe" not in t.tool_glob(ctx, "*")
+    with pytest.raises(t.ToolError):
+        t.tool_write(ctx, "pipe", "content")
+
+
+def test_a_file_with_another_name_is_not_written(ctx):
+    protected = ctx.root / ".mcp.json"
+    protected.write_text("{}")
+    os.link(protected, ctx.root / "notes.txt")
+    for step in (call("write", path="notes.txt", content="x"),
+                 call("edit", path="notes.txt", old_string="{}", new_string="x")):
+        output, failed = t.run_tool(ctx, step, t.tool_set("edit"))
+        assert failed and "other names" in output
+    assert protected.read_text() == "{}"
+
+
+def exec_steps(ctx, *steps):
+    ctx.shell = lambda command, timeout: (ctx.ran.append(command) or "exit code 0", False)
+    ctx.ran = []
+    return [ToolCall(name, "exec", {"command": command}) for name, command in steps]
+
+
+def test_a_repeated_call_id_is_one_call(ctx):
+    steps = exec_steps(ctx, ("a", "1"), ("a", "2"), ("b", "3"))
+    result = Agent(ScriptedProvider(reply("", *steps), reply("done")), "m", "sys", t.tool_set("code"), ctx).run(
+        [Message("user", "go")])
+    assert ctx.ran == ["1", "3"] and [m.tool_call_id for m in result.messages if m.role == "tool"] == ["a", "b"]
+    assert [call.id for call in result.messages[1].tool_calls] == ["a", "b"]  # every declared call has one result
+
+
+def test_a_result_goes_before_a_message_that_came_while_the_turn_was_open(ctx):
+    steps = exec_steps(ctx, ("a", "1"), ("b", "2"))
+    messages = [Message("user", "go"), Message("assistant", "", tool_calls=steps),
+                Message("tool", "blocked", tool_call_id="a", tool_name="exec", is_error=True), Message("user", "more")]
+    Agent(ScriptedProvider(reply("done")), "m", "sys", t.tool_set("code"), ctx).run(messages)
+    assert ctx.ran == ["2"] and [m.tool_call_id for m in messages[2:4]] == ["a", "b"]
+    assert messages[4].content == "more"

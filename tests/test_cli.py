@@ -51,7 +51,7 @@ def test_doctor_shows_host_test_policy(repo, isolated_home, monkeypatch, capsys)
     cli.main(["doctor"])
     out = capsys.readouterr().out
     assert f"host tests [{repo.resolve()}]: blocked by default" in out
-    assert "worktrees and command allowlists are not a sandbox; S3 is the real fix" in out
+    assert "tests and exec use the macOS sandbox by default. bash and host tests run outside it." in out
     for key in ("permissions.bash", "binaries.codex", "chat.tools", "roles.executor.sandbox"):
         assert out.count(f"warning: ignored repository {key};") == 1  # listed once, not per call
     isolated_home.mkdir(parents=True, exist_ok=True)

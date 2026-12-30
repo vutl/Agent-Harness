@@ -949,11 +949,8 @@ _EDIT_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"]
 _EDITING_MODES = ("acceptEdits", "bypassPermissions")
 
 
-# The only tools a Claude worker may ever name, in ``--tools`` or ``--allowedTools``, whatever a tool set, the user's
-# config or a repository says. The web tools only for a role with ``web = true``. Everything else (``Bash`` and its
-# spellings, ``BashOutput``, ``PowerShell``, ``Monitor``, ``Task``/agents, ``Skill``, ``NotebookEdit``, ``mcp__*``,
-# a tool that does not exist yet) is dropped with a warning: a worker reads and edits files in its worktree, and the
-# harness runs git, the tests and every other command itself.
+# Built-in tools a Claude worker may use. The web tools require web = true.
+# Exec grants the harness's sandboxed MCP tool separately.
 CLAUDE_FILE_TOOLS = ("Read", "Glob", "Grep", "Edit", "MultiEdit", "Write")
 CLAUDE_WEB_TOOLS = ("WebSearch", "WebFetch")
 
@@ -981,10 +978,7 @@ def claude_base_tools(config: dict[str, Any], allowed: list[str], dropped: list[
     get ``Edit,Write``, otherwise ``--restricted`` would silently take a coding role's tools away. The names that
     were refused are appended to ``dropped`` when given.
 
-    **Never ``Bash``**, whatever the tool set or the user's config (until the sandbox, S3): ``--restricted``
-    confines only the file tools, so even ``Bash(git log:*)`` let a worker run
-    ``git log --format=... --output=<path outside the worktree>`` and write that file. A Claude worker reads and
-    edits files; the harness runs git, the tests and every other command itself."""
+    Never allow ``Bash``. Claude's ``--restricted`` confines only the file tools."""
     names = [_tool_name(entry) for entry in allowed]
     if not config.get("tool_set"):
         names = (_EDIT_TOOLS if config.get("permission_mode") in _EDITING_MODES else _READ_TOOLS) + names
@@ -997,7 +991,23 @@ def claude_base_tools(config: dict[str, Any], allowed: list[str], dropped: list[
     return kept
 
 
+def _claude_requested_tools(settings: Settings, config: dict[str, Any]) -> list[str]:
+    tool_sets = settings.section("claude_tool_sets")
+    requested = list(tool_sets.get(config["tool_set"], [])) if config.get("tool_set") else []
+    if config.get("web"):
+        requested += tool_sets.get("web", ["WebSearch", "WebFetch"])
+    return requested
+
+
+def _claude_exec(settings: Settings, config: dict[str, Any]) -> bool:
+    if not config.get("tool_set"):
+        return False
+    entries = settings.section("claude_tool_sets").get(config["tool_set"], [])
+    return "Exec" in entries and any(_tool_name(entry) in ("Edit", "Write") for entry in entries)
+
+
 def claude_command(settings: Settings, config: dict[str, Any], *, read_dirs: list[Path] | None = None,
+                   mcp_config: Path | None = None,
                    warn: Callable[[str], None] | None = None) -> list[str]:
     """The ``claude -p`` command line of a role: always the same isolation, whatever the role or login.
 
@@ -1011,20 +1021,17 @@ def claude_command(settings: Settings, config: dict[str, Any], *, read_dirs: lis
       worktree's ``.claude/settings.json`` hook would otherwise run on the host as soon as the worker starts,
       even in a directory that was never trusted), and writes outside the working directory or into ``.git``
       are refused. Managed (organisation) plugins still load; they are outside the harness's control.
-    - ``--strict-mcp-config`` with no ``--mcp-config`` (no role passes one): no MCP servers at all, neither the
-      user's plugin servers (the ``ah`` plugin's can start harness jobs) and claude.ai connectors, nor a
-      repository's ``.mcp.json``.
+    - ``--strict-mcp-config`` excludes user and project MCP servers. An executor with Exec can get the
+      harness's sandboxed command tool through ``--mcp-config``.
     - ``--tools`` names the built-in tools the role may use, because ``--restricted`` would otherwise drop
       tools the role is allowed (``--allowedTools`` only pre-approves patterns among them)."""
-    tool_sets = settings.section("claude_tool_sets")
-    requested = list(tool_sets.get(config["tool_set"], [])) if config.get("tool_set") else []
-    if config.get("web"):
-        requested += tool_sets.get("web", ["WebSearch", "WebFetch"])
-    # An allowlist, not a blocklist: no shell, no agents, no skills, no MCP, no tool a future CLI adds.
+    requested = _claude_requested_tools(settings, config)
+    exec_granted = _claude_exec(settings, config)
     allowed = [entry for entry in requested if claude_tool_allowed(entry, config)]
     if warn is not None:
-        for entry in dict.fromkeys(entry for entry in requested if not claude_tool_allowed(entry, config)):
-            warn(_drop_warning(entry))
+        for entry in dict.fromkeys(requested):
+            if not claude_tool_allowed(entry, config) and not (entry == "Exec" and exec_granted):
+                warn(_drop_warning(entry))
     command = [binary(settings, "claude"), "-p", "--model", config["model"],
                "--permission-mode", config.get("permission_mode", "plan"), "--output-format", "json",
                "--restricted", "--strict-mcp-config", "--tools", ",".join(claude_base_tools(config, allowed))]
@@ -1037,6 +1044,9 @@ def claude_command(settings: Settings, config: dict[str, Any], *, read_dirs: lis
             # plugins, auto-memory and CLAUDE.md discovery (the prompt names the
             # rule files to read). OAuth roles cannot: --bare never reads OAuth.
             command.append("--bare")
+    if exec_granted and mcp_config is not None:
+        command += ["--mcp-config", str(mcp_config)]
+        allowed.append("mcp__ah__exec")
     if allowed:
         command += ["--allowedTools", ",".join(dict.fromkeys(allowed))]
     if read_dirs and config.get("permission_mode", "plan") == "plan":
@@ -1047,27 +1057,41 @@ def claude_command(settings: Settings, config: dict[str, Any], *, read_dirs: lis
 
 def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path,
                timeout: int = 3600, on_child: Callable[[int], None] | None = None,
-               read_dirs: list[Path] | None = None) -> CallResult:
+               read_dirs: list[Path] | None = None, shell: Any = None) -> CallResult:
     """Claude has one login: no account failover. A gateway role raises
     QuotaExhausted on any failure so its fallback runs."""
+    from contextlib import ExitStack
+
     config = settings.role(role)
     gateway = config.get("gateway")
     account = f"gateway:{gateway}" if gateway else "claude"
     identity = _call_identity(settings, role, "claude", config["model"], account)
     _check_budget(settings, identity)
     tool_warnings: list[str] = []
-    command = claude_command(settings, config, read_dirs=read_dirs, warn=tool_warnings.append)
-    for line in tool_warnings:  # once per process on stderr (the job log); every call's own log carries them too
-        if line not in _warned:
-            _warned.add(line)
-            print(f"warning: {line}", file=sys.stderr, flush=True)
-    env = gateway_env(settings, gateway) if gateway else None
-    log_path, _ = _reserve_logs(log_dir, role, "claude")
-    started = time.time()
-    cli_kwargs: dict[str, Any] = {}
-    if on_child is not None:
-        cli_kwargs["on_child"] = on_child
-    raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env, **cli_kwargs)
+    with ExitStack() as stack:
+        mcp_config = None
+        if _claude_exec(settings, config):
+            reason = "no worker shell was supplied" if shell is None else shell.unavailable()
+            if not reason:
+                try:
+                    mcp_config = stack.enter_context(shell.open())
+                except (OSError, ValueError) as exc:  # ValueError: the private directory was refused
+                    reason = str(exc) or type(exc).__name__
+            if reason:
+                tool_warnings.append(f"claude tool 'Exec' unavailable: {reason}")
+        command = claude_command(settings, config, read_dirs=read_dirs, warn=tool_warnings.append,
+                                 mcp_config=mcp_config)
+        for line in tool_warnings:
+            if line not in _warned:
+                _warned.add(line)
+                print(f"warning: {line}", file=sys.stderr, flush=True)
+        env = gateway_env(settings, gateway) if gateway else None
+        log_path, _ = _reserve_logs(log_dir, role, "claude")
+        started = time.time()
+        cli_kwargs: dict[str, Any] = {}
+        if on_child is not None:
+            cli_kwargs["on_child"] = on_child
+        raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env, **cli_kwargs)
     finished = time.time()
     log_path.write_text("".join(f"warning: {line}\n" for line in tool_warnings) + f"{err}\n---\n{raw}",
                         encoding="utf-8")
@@ -1113,8 +1137,8 @@ def policy(settings: Settings, config: dict[str, Any] | None = None) -> dict[str
     return {**DEFAULT_POLICY, **settings.section("permissions"), **((config or {}).get("permissions") or {})}
 
 
-def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path) -> CallResult:
-    """A role on ``engine = "api"``: provider + model + tools ("read" or "edit"), unattended
+def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path, shell: Any = None) -> CallResult:
+    """A role on ``engine = "api"``: provider + model + tools ("read", "edit", "code", or a list), unattended
     (policy "ask" decisions are refused). Provider failures raise QuotaExhausted so the fallback runs."""
     config = settings.role(role)
     provider = api_provider(settings, config["provider"])
@@ -1136,8 +1160,15 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
             if reply.text:
                 transcript.append(reply.text)
 
+    def execute(command: str, seconds: int) -> tuple[str, bool]:
+        result = shell.execute(command, seconds)
+        shell.check_handover()  # nobody works on after a quarantine or a change of agent configuration
+        return result
+
+    ctx = Context(root=cwd, policy=policy(settings, config),
+                  shell=execute if shell is not None and not shell.unavailable() else None)
     agent = Agent(provider, config["model"], CODING_SYSTEM.format(root=cwd, rules=settings.rules_text()),
-                  tool_set(config.get("tools", "read")), Context(root=cwd, policy=policy(settings, config)),
+                  tool_set(config.get("tools", "read")), ctx,
                   role=role, session=log_dir.name, budget=Budget(max_turns=int(config.get("max_turns", 60))),
                   on_event=on_event)
     started = time.time()
@@ -1170,7 +1201,7 @@ def extract_json(text: str) -> str:
 def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = None, log_dir: Path | None = None,
              schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
              add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
-             max_tokens: int | None = None, read_dirs: list[Path] | None = None,
+             max_tokens: int | None = None, read_dirs: list[Path] | None = None, shell: Any = None,
              _seen: tuple[str, ...] = ()) -> CallResult:
     """Run ``role``; when its engine is out of quota, its ``fallback`` takes over.
 
@@ -1200,7 +1231,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
             if schema:
                 call_prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"
                                 + Path(schema).read_text(encoding="utf-8"))
-            result = run_api(settings, role, call_prompt, cwd=cwd, log_dir=log_dir)
+            result = run_api(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, shell=shell)
             if schema:
                 result.text = extract_json(result.text)
             return result
@@ -1214,6 +1245,8 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
                 claude_kwargs["on_child"] = on_child
             if read_dirs:
                 claude_kwargs["read_dirs"] = read_dirs
+            if shell is not None:
+                claude_kwargs["shell"] = shell
             result = run_claude(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, timeout=timeout, **claude_kwargs)
             if schema:
                 result.text = extract_json(result.text)
@@ -1230,6 +1263,9 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
             raise
         hop_usage = getattr(exc, "usage", None)
         hop_kwargs: dict[str, Any] = {"read_dirs": read_dirs} if read_dirs else {}
+        if shell is not None:
+            shell.check_handover()
+            hop_kwargs["shell"] = shell
         if max_tokens is not None:
             # What the failed hop already spent counts against the cap: the fallback gets the rest.
             left = max_tokens - ((quota_tokens(hop_usage) or 0) if hop_usage else 0)

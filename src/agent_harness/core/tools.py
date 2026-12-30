@@ -10,6 +10,7 @@ command line (``core.shell_policy``). When several entries match, the strictest 
 
 - reading, searching and editing inside the root: allowed, except secret-looking files (ask), credential
   stores (deny) and edits to git hooks/config or the harness's own config (ask);
+- exec: allow in the sandbox when a shell is supplied;
 - bash: ask, except read-only git and listing commands, judged per simple command; shell features
   that could change what runs (substitution, redirection, subshells...) need an answer;
 - test runners (``pytest``, ``npm test``, ``go test``, ``cargo test``...): ask, always. They run the repository's
@@ -28,6 +29,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 from collections.abc import Callable, Iterator
@@ -65,7 +67,7 @@ def scrub_env(env: dict[str, str]) -> dict[str, str]:
 DEFAULT_POLICY = {
     "read": "allow", "glob": "allow", "grep": "allow", "edit": "allow", "write": "allow",
     "memory_read": "allow", "memory_write": "allow",
-    "bash": "ask",
+    "bash": "ask", "exec": "allow",
     # Each simple command is matched on its own (see shell_policy): "git status" and "git status ..."
     # are allowed, "git statusx" and "git status; other" are not.
     **{f"bash({prefix}{suffix})": "allow" for prefix in (
@@ -111,15 +113,16 @@ class Context:
     # Call ids whose approval cannot be used (a row that was not bound to the call's arguments): the model is told
     # the approval expired and may ask again; it is never told the user declined.
     expired: set[str] = field(default_factory=set)
-    # Called once an approval has been used up, before the approved call runs: the caller saves that fact (the pair
+    # Called before an approved call or exec runs: the caller saves that fact (the pair
     # gone, a "started" placeholder as the call's result), so an error or a crash after the command ran cannot make
     # a retry run it again. If it raises, the call does not run.
     on_start: Callable[[ToolCall], None] | None = None
     memory: Any = None                        # core.memory.Memory for the memory tools
     edited: bool = False                      # the session changed files: test runners need an answer
     # Unattended sessions (``ah serve``): interpreters, script runners and test runners are denied, not asked
-    # about, because nobody at a terminal can vouch for the code they would run (until the sandbox, S3).
+    # about, because nobody at a terminal can vouch for the code they would run on the host.
     deny_runners: bool = False
+    shell: Callable[[str, int], tuple[str, bool]] | None = None
 
     def path(self, value: str) -> Path:
         candidate = Path(value).expanduser()
@@ -150,7 +153,7 @@ def needs_terminal(call: ToolCall, root: Path | None) -> bool:
     """True when only a person at a terminal may approve ``call``: every shell command, and an ``edit`` or ``write``
     of a protected path (git hooks and config, the harness's and the agents' own config, CI workflows, ``.mcp.json``,
     a ``.git`` component) or of a secret-looking file. Whatever cannot be judged counts as protected."""
-    if call.name == "bash":
+    if call.name in ("bash", "exec"):
         return True
     if call.name in ("edit", "write"):
         try:
@@ -166,7 +169,7 @@ def decide(policy: dict[str, str], call: ToolCall, root: Path | None = None, *, 
 
 
 def decide_with_reason(policy: dict[str, str], call: ToolCall, root: Path | None = None, *,
-                       edited: bool = False, deny_runners: bool = False) -> tuple[str, str]:
+                       edited: bool = False, deny_runners: bool = False, has_exec: bool = False) -> tuple[str, str]:
     """(allow / ask / deny, reason). bash commands are parsed and each simple command is judged on its own
     (core.shell_policy). For other tools, rules with a pattern beat the tool-wide rule and the strictest
     matching rule wins; file tools also ask about secret-looking files and protected paths (git hooks and
@@ -178,15 +181,21 @@ def decide_with_reason(policy: dict[str, str], call: ToolCall, root: Path | None
         if too_long := shell_policy.command_too_long(text):
             return "deny", too_long
         if deny_runners and (runner := shell_policy.runner_in_command(text)):
+            hint = " Use exec for tests and builds in the sandbox." if has_exec else ""
             return "deny", (f"{runner} runs code on the host and nobody is at a terminal to vouch for it "
-                            "(unattended sessions cannot run interpreters, script runners or tests until the "
-                            "sandbox exists)")
+                            "(unattended sessions cannot run interpreters, script runners or tests on the host)" + hint)
         return shell_policy.bash_decision(policy, text, root, edited=edited)
     prefix = call.name + "("
     specific = [decision for rule, decision in policy.items()
                 if rule.startswith(prefix) and rule.endswith(")") and fnmatch.fnmatchcase(text, rule[len(prefix):-1])]
     decision = shell_policy.strictest(specific) if specific else policy.get(call.name, "ask")
     reason = ""
+    if call.name == "exec" and decision == "ask":
+        if shell_policy.unusual_characters(text):
+            return "deny", shell_policy.HIDDEN_COMMAND_REASON
+        if too_long := shell_policy.command_too_long(text):
+            return "deny", too_long
+        reason = "This command runs in the sandbox."
     if call.name in FILE_TOOLS and decision == "allow":
         decision, reason = shell_policy.file_decision(call.name, str(call.arguments.get("path") or ""), root)
     return decision, reason
@@ -198,11 +207,22 @@ def _clip(text: str, limit: int = MAX_OUTPUT) -> str:
     return text[:limit // 2] + f"\n... [{len(text) - limit:,} characters cut] ...\n" + text[-limit // 2:]
 
 
+def regular_file(path: Path, root: Path) -> bool:
+    """Whether ``path``, found by walking ``root``, is a file to read: not a pipe, nor a link that leads out."""
+    try:
+        mode = path.lstat().st_mode
+        return stat.S_ISREG(mode) or (stat.S_ISLNK(mode) and path.is_file() and path.resolve().is_relative_to(root))
+    except (OSError, RuntimeError):
+        return False
+
+
 def _walk(root: Path):
     for directory, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for name in sorted(files):
-            yield Path(directory) / name
+            path = Path(directory) / name
+            if regular_file(path, root):
+                yield path
 
 
 # --- tools ---------------------------------------------------------------------
@@ -230,6 +250,8 @@ def tool_glob(ctx: Context, pattern: str) -> str:
 
 def tool_grep(ctx: Context, pattern: str, path: str = ".", glob: str = "") -> str:
     target = ctx.path(path)
+    if not target.is_dir() and not target.is_file():
+        raise ToolError(f"{path}: not a file or directory")
     rg = shutil.which("rg")
     if rg:
         command = [rg, "--line-number", "--no-heading", "--color", "never", "--max-columns", "400", "-e", pattern]
@@ -272,6 +294,8 @@ def _write_target(ctx: Context, path: str) -> Path:
         gitops.guard_worktree(target)
     except gitops.GitError as exc:
         raise ToolError(str(exc)) from exc
+    if target.is_file() and target.stat().st_nlink > 1:  # the policy judged this name, not the others
+        raise ToolError(f"{path}: this file has other names (hard links); remove it first or write another file")
     return target
 
 
@@ -292,6 +316,8 @@ def tool_edit(ctx: Context, path: str, old_string: str, new_string: str, replace
 
 def tool_write(ctx: Context, path: str, content: str) -> str:
     target = _write_target(ctx, path)
+    if target.exists() and not target.is_file():
+        raise ToolError(f"{path}: not a regular file")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return f"wrote {ctx.relative(target)} ({len(content.splitlines())} lines)"
@@ -370,6 +396,48 @@ def worker_process(command: list[str] | str, **kwargs: Any) -> Iterator[subproce
         raise
 
 
+COMMAND_LIMIT = 20_000
+DEFAULT_TIMEOUT = 120
+EXEC_SPEC = ToolSpec(
+    "exec",
+    "Run one shell command in the worktree in a sandbox. Use it for tests and builds. "
+    "There is no network. Writes are allowed only in the worktree and a new temporary directory "
+    "for each call. Git is read-only. Background processes end with the command.",
+    {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "minLength": 1, "maxLength": COMMAND_LIMIT},
+            "timeout": {"type": "integer", "minimum": 1, "default": DEFAULT_TIMEOUT},
+        },
+        "required": ["command"],
+        "additionalProperties": False,
+    },
+)
+
+
+def exec_error(arguments: Any) -> str:
+    if not isinstance(arguments, dict):
+        return "arguments must be an object"
+    command = arguments.get("command")
+    if not isinstance(command, str) or not 1 <= len(command) <= COMMAND_LIMIT:
+        return f"command must be a string of 1 to {COMMAND_LIMIT} characters"
+    if arguments.keys() - {"command", "timeout"}:
+        return "only command and timeout are accepted"
+    timeout = arguments.get("timeout", DEFAULT_TIMEOUT)
+    if type(timeout) is not int or timeout < 1:
+        return "timeout must be a positive integer in seconds"
+    return ""
+
+
+def tool_exec(ctx: Context, command: str, timeout: int = DEFAULT_TIMEOUT) -> str:
+    if ctx.shell is None:
+        raise ToolError("sandbox unavailable")
+    output, failed = ctx.shell(command, timeout)
+    if failed:
+        raise ToolError(output)
+    return output
+
+
 def tool_bash(ctx: Context, command: str, timeout: int | None = None) -> str:
     seconds = min(int(timeout or ctx.bash_timeout), 600)
     env = bash_environment(ctx.root)
@@ -423,6 +491,7 @@ BUILTINS: dict[str, tuple[ToolSpec, Callable[..., str]]] = {
     "write": (ToolSpec("write", "Create or overwrite a file.", {
         "type": "object", "properties": {"path": _PATH, "content": {"type": "string"}},
         "required": ["path", "content"]}), tool_write),
+    "exec": (EXEC_SPEC, tool_exec),
     "bash": (ToolSpec("bash", "Run a shell command in the working directory (no secrets in its environment).", {
         "type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}},
         "required": ["command"]}), tool_bash),
@@ -436,17 +505,22 @@ BUILTINS["memory_write"] = (ToolSpec(
                                          "description": {"type": "string", "description": "one line for the index"},
                                          "text": {"type": "string"}},
         "required": ["name", "description", "text"]}), tool_memory_write)
-TOOL_SETS = {"read": ["read", "glob", "grep"], "edit": ["read", "glob", "grep", "edit", "write", "bash"],
-             "assistant": ["read", "glob", "grep", "edit", "write", "bash", "memory_read", "memory_write"]}
+TOOL_SETS = {"read": ["read", "glob", "grep"]}
+TOOL_SETS["edit"] = [*TOOL_SETS["read"], "edit", "write", "bash"]
+TOOL_SETS["code"] = [*TOOL_SETS["edit"], "exec"]
+TOOL_SETS["assistant"] = [*TOOL_SETS["code"], "memory_read", "memory_write"]
 
 
 def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, Callable[..., str]]]
              ) -> tuple[str, bool]:
     """(output, is_error) after the permission check."""
-    if call.name not in available:
+    if call.name not in available or (call.name == "exec" and ctx.shell is None):
         return f"unknown tool {call.name!r}", True
+    if call.name == "exec" and (error := exec_error(call.arguments)):
+        return error, True
     decision, reason = decide_with_reason(ctx.policy, call, ctx.root, edited=ctx.edited,
-                                          deny_runners=ctx.deny_runners)
+                                          deny_runners=ctx.deny_runners,
+                                          has_exec="exec" in available and ctx.shell is not None)
     because = f" ({reason})" if reason else ""
     if decision == "deny":
         return f"denied by policy: {call.name} {subject(call)}{because}", True
@@ -466,9 +540,9 @@ def run_tool(ctx: Context, call: ToolCall, available: dict[str, tuple[ToolSpec, 
         elif not (ctx.approve and ctx.approve(call, subject(call) + because)):
             return f"not approved: {call.name} {subject(call)} (ask the user or choose another way)", True
     _spec, handler = available[call.name]
-    if call.name in ("edit", "write") or (call.name == "bash" and decision != "allow"):
-        ctx.edited = True             # an approved command may change files too
-    if used_approval and ctx.on_start is not None:
+    if call.name in ("edit", "write", "exec") or (call.name == "bash" and decision != "allow"):
+        ctx.edited = True
+    if (used_approval or call.name == "exec") and ctx.on_start is not None:
         ctx.on_start(call)            # saved before the command runs: the approval is gone, the call has started
     try:
         return handler(ctx, **call.arguments), False

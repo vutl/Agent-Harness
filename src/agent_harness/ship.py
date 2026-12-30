@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from . import gitops
 from .config import Settings
-from .engines import run_role
+from .engines import WorkerBlocked, run_role
 from .pipeline import (
     VERDICT_SCHEMA,
     Run,
@@ -26,6 +26,7 @@ from .pipeline import (
     stage_and_commit,
     tests_command,
 )
+from .workershell import WorkerShell
 
 
 class ShipError(RuntimeError):
@@ -165,7 +166,7 @@ def ci_diff(worktree: Path, bases: list[str]) -> str:
 def fix_ci_prompt(settings: Settings, worktree: Path, *, branch: str, checks: str, log: str,
                   bases: list[str]) -> str:
     """The CI fixer's task: the failing log excerpt and the branch's diff, which the harness gathered. The harness
-    also runs the tests; the worker is not told to run anything."""
+    commits the fix. The service runs local tests and ah ship waits for CI."""
     return prompt("fix_ci", settings, branch=branch, checks=checks, log=log, diff=ci_diff(worktree, bases),
                   tests=shown_command(tests_command(settings)) or "no test command configured")
 
@@ -212,6 +213,14 @@ def ship(settings: Settings, run_meta: dict[str, Any], *, executor: str = "execu
         run.meta(status="blocked", reason=reason, blocked_by=exc.blocked_by)
         run.log(f"BLOCKED — {reason}; nothing further is committed, pushed or merged")
         raise ShipError(reason) from exc
+    except WorkerBlocked as exc:
+        raise ShipError(f"{exc}; nothing further is committed, pushed or merged; work kept") from exc
+
+
+def check_agent_config(worktree: Path, before: dict[str, str], consequence: str) -> None:
+    if changed := gitops.agent_config_changes(worktree, before):
+        raise ShipError("agent/shell configuration appeared or changed in the worktree since the run started ("
+                        + ", ".join(changed[:10]) + f"); {consequence}")
 
 
 def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge: str | None) -> str:
@@ -219,6 +228,13 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
     gitops.check_quarantine(worktree)
     run = Run(settings, run_meta["id"], settings.state_dir / "runs" / run_meta["id"], [])
     policy = merge or settings.section("git").get("merge", "manual")
+    # .claude/, .codex/, .mcp.json, .envrc as the run found them when it started (for a run of an older version: as its
+    # first `ah ship` found them). What an agent changed must not become the state that the next `ah ship` starts from.
+    config_before = run_meta.get("agent_config")
+    if config_before is None:
+        config_before = gitops.agent_config_fingerprint(worktree)
+        run.meta(agent_config=config_before)
+    check_agent_config(worktree, config_before, "nothing pushed; work kept")
     if not gitops.has_remote(settings):
         raise ShipError("no git remote configured; use `ah merge <run>` for a guarded local merge")
     if not gitops.git("log", "--oneline", f"{base}..HEAD", cwd=worktree):
@@ -231,27 +247,24 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
     run.meta(pr=pr)
     run.log(f"PR: {pr}")
     rounds = int(settings.section("git").get("fix_ci_rounds", 2))
-    config_before = gitops.agent_config_fingerprint(worktree)  # .claude/, .codex/, .mcp.json, .envrc
     for round_number in range(rounds + 1):
         state, output = wait_for_checks(worktree, pr)
         run.log(f"CI: {state}")
         if state != "fail" or round_number == rounds:
             break
-        if changed := gitops.agent_config_changes(worktree, config_before):
-            raise ShipError("agent/shell configuration appeared or changed in the worktree since the run started ("
-                            + ", ".join(changed[:10]) + "); not running the CI fixer; work kept")
+        check_agent_config(worktree, config_before, "not running the CI fixer; work kept")
         round_start = gitops.git("rev-parse", "HEAD", cwd=worktree)
         result = run_role(settings, executor, fix_ci_prompt(
             settings, worktree, branch=branch, checks=output[-3000:], log=failed_log(worktree, branch),
             bases=[base]),
-            cwd=worktree, log_dir=run.dir, add_dirs=[], timeout=5400, wait_for_quota=False)
+            cwd=worktree, log_dir=run.dir, add_dirs=[], timeout=5400, wait_for_quota=False,
+            shell=WorkerShell(settings, worktree, run))
+        gitops.check_quarantine(worktree)
         run.save(f"fix_ci.r{round_number + 1}.md", result.text)
         # After every fixer, the last one included, and before anything is committed or pushed: config the fixer
         # left (in any letter case) would run on the host the next time anything starts in this worktree.
-        if changed := gitops.agent_config_changes(worktree, config_before):
-            raise ShipError("agent/shell configuration appeared or changed in the worktree since the run started ("
-                            + ", ".join(changed[:10]) + "); not committing or pushing this CI fix and not running "
-                            "the CI fixer again; work kept")
+        check_agent_config(worktree, config_before, "not committing or pushing this CI fix and not running "
+                           "the CI fixer again; work kept")
         stage_and_commit(settings, worktree, f"harness {run.id}: fix CI round {round_number + 1}", run)
         if not result.ok:
             raise ShipError(f"CI executor failed in round {round_number + 1}; inspect {result.log_path}; work kept")

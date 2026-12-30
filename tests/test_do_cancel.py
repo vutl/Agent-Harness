@@ -23,7 +23,7 @@ def scratch(settings, tmp_path, monkeypatch):
     records = tmp_path / "records"
     records.mkdir(mode=0o700)
 
-    def prepare(settings, tree, command, *, log=None, execution_id=None):
+    def prepare(settings, tree, command, *, log=None, execution_id=None, timeout=None, program_of=None):
         path = tmp_path / f"scratch-{len(paths)}"
         path.mkdir()
         paths.append(path)

@@ -556,7 +556,8 @@ def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", di
                    agent_note: str = "", full: bool = False) -> str:
     """What a tool call will do, from the call itself (never from the model's words), for an approval prompt: the
     tool, then the model's note when there is one (one logical line, clipped, labelled untrusted: before the command,
-    so it cannot sit below padding), and for ``bash`` the command (every line numbered, with the line count; padding
+    so it cannot sit below padding), and for ``bash`` or ``exec`` the command (every line numbered, with the line
+    count; padding
     made visible: blank-line runs and space runs are collapsed to counts, over-long lines wrap on ``+`` rows), for
     ``edit``/``write`` the path and a short preview of the text (the whole text with ``full``), otherwise the
     arguments, and the policy reason (``Asked because:``, wrapped like the note). Made safe to show by ``printable``
@@ -564,7 +565,11 @@ def tool_call_text(tool: str, arguments: dict[str, Any], *, reason: str = "", di
     lines = [f"Tool: {printable(tool)}"]
     if str(agent_note).strip():
         lines.extend(note_line(agent_note).split("\n"))
-    if tool == "bash":
+    if tool in ("bash", "exec"):
+        if tool == "exec":
+            lines.append("Runs in the sandbox.")
+            if "timeout" in arguments:
+                lines.append(f"Timeout in seconds: {printable(arguments['timeout'])}")
         command = str(arguments.get("command", ""))
         count = command.count("\n") + 1
         lines.append(f"Command ({count} line{'s' if count != 1 else ''}, {len(command)} characters):")
@@ -611,7 +616,8 @@ def tool_approval_title(call: Any) -> str:
     text = printable(subject(call))
     if len(text) > TITLE_LIMIT:
         text = f"{text[:TITLE_LIMIT]}…(+{len(text) - TITLE_LIMIT} chars)"
-    return f"{call.name}: {text}"
+    name = "exec (sandbox)" if call.name == "exec" else call.name
+    return f"{name}: {text}"
 
 
 def tool_approval_detail(call: Any, root: Path | None, reason: str = "", agent_note: str = "") -> dict[str, Any]:
@@ -626,7 +632,7 @@ def tool_approval_detail(call: Any, root: Path | None, reason: str = "", agent_n
         "call_id": call.id, "tool": call.name, "arguments": arguments, "call_hash": digest, "reason": reason,
         "human_only": needs_terminal(call, root),
         "summary": tool_call_text(call.name, arguments, reason=reason, digest=digest)}
-    if call.name == "bash":
+    if call.name in ("bash", "exec"):
         detail["command"] = str(arguments.get("command", ""))
     elif call.name in ("edit", "write"):
         detail["path"] = str(arguments.get("path", ""))
@@ -656,10 +662,10 @@ def describe_approval(approval: dict[str, Any], *, title_fallback: bool = True, 
 
 
 def unreviewable(approval: dict[str, Any]) -> str:
-    """Why a stored bash approval cannot be approved at all ("" when it can): a command the policy would deny for
+    """Why a stored shell approval cannot be approved at all ("" when it can): a command the policy would deny for
     its size or for hidden characters is never asked about, so a row holding one was not made by the policy."""
     detail = approval.get("detail") or {}
-    if not structured_tool_approval(approval) or detail.get("tool") != "bash":
+    if not structured_tool_approval(approval) or detail.get("tool") not in ("bash", "exec"):
         return ""
     command = str((detail.get("arguments") or {}).get("command", ""))
     if unusual_characters(command):
@@ -680,7 +686,7 @@ def approval_footer(approval: dict[str, Any]) -> str:
 def tool_footer(tool: str, arguments: dict[str, Any], digest: str = "") -> str:
     """The ``approval_footer`` lines for a tool call given as its tool, arguments and digest (``ah chat`` prints them
     before asking, like ``ah approve``)."""
-    text = arguments.get({"bash": "command", "write": "content", "edit": "new_string"}.get(tool, ""))
+    text = arguments.get({"bash": "command", "exec": "command", "write": "content", "edit": "new_string"}.get(tool, ""))
     if text is None:
         text = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
     path = str(arguments.get("path", "")) if tool in ("edit", "write") else None
@@ -719,7 +725,7 @@ def _footer(tool: str, text: str, path: str | None, digest: str) -> str:
             rows.append(f"  {fact}")
     if path is not None:
         own_lines += labelled_lines("  path: ", path)
-    tokens = command_tokens(head) if tool in ("bash", ACTION) else None
+    tokens = command_tokens(head) if tool in ("bash", "exec", ACTION) else None
     return "\n".join([*rows, *own_lines, *labelled_lines("  first line: ", head, tail, tokens=tokens)])
 
 

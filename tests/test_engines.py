@@ -1,8 +1,9 @@
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from agent_harness import engines
+from agent_harness import config, engines
 from agent_harness.config import ConfigError
 from agent_harness.core import providers, usage
 from conftest import git
@@ -411,6 +412,124 @@ def test_package_tool_sets_carry_no_bash_entry(settings):
     for name, entries in settings.data["claude_tool_sets"].items():
         assert not [entry for entry in entries if "bash" in entry.casefold()], name
     assert settings.data["claude_tool_sets"]["read"] == ["Read", "Glob", "Grep"]
+
+
+def test_claude_command_with_and_without_worker_shell(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    role = {**settings.role("coder_claude"), "tool_set": "code"}
+    path = tmp_path / "mcp.json"
+    plain = engines.claude_command(settings, role)
+    old = engines.claude_command(settings, {**role, "tool_set": "edit"})
+    assert plain == old
+    command = engines.claude_command(settings, role, mcp_config=path)
+    allowed = plain.index("--allowedTools")
+    assert command == [*plain[:allowed], "--mcp-config", str(path), "--allowedTools",
+                       plain[allowed + 1] + ",mcp__ah__exec"]
+    assert "Exec" not in tools_of(command) and "--strict-mcp-config" in command and "--restricted" in command
+
+
+@pytest.mark.parametrize("entries", [
+    ["Read", "Exec"], ["Edit", "Exec(ls:*)"], ["Edit", "Bash"], ["Write", "Bash(ls:*)"], ["Write", "exec"],
+])
+def test_claude_shell_requires_exact_exec_and_an_edit_tool(settings, monkeypatch, tmp_path, entries):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    settings.data["claude_tool_sets"]["probe"] = entries
+    role = {**settings.role("coder_claude"), "tool_set": "probe"}
+    warnings = []
+    command = engines.claude_command(settings, role, mcp_config=tmp_path / "mcp.json", warn=warnings.append)
+    assert command == engines.claude_command(settings, role)
+    assert "--mcp-config" not in command and len(warnings) == 1 and repr(entries[-1]) in warnings[0]
+
+
+def test_repository_cannot_add_exec_to_a_tool_set(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    project = settings.root / ".agent-harness"
+    project.mkdir(exist_ok=True)
+    (project / "config.toml").write_text('[claude_tool_sets]\nedit = ["Read", "Write", "Exec"]\n'
+                                         'new = ["Write", "Exec"]\n'
+                                         '[roles.coder_claude]\ntool_set = "code"\n')
+    loaded = config.load(settings.root)
+    assert set(loaded.section("claude_tool_sets")["edit"]) == {"Read", "Write"}
+    assert "new" not in loaded.section("claude_tool_sets")
+    command = engines.claude_command(loaded, loaded.role("coder_claude"), mcp_config=tmp_path / "mcp.json")
+    assert "--mcp-config" not in command
+
+
+@pytest.mark.parametrize("mode", ["available", "missing", "unavailable", "open error"])
+def test_claude_opens_the_shell_around_the_cli(settings, monkeypatch, tmp_path, mode):
+    path = tmp_path / "mcp.json"
+    seen = []
+
+    class Shell:
+        def unavailable(self):
+            return "backend unavailable" if mode == "unavailable" else ""
+
+        @contextmanager
+        def open(self):
+            if mode == "open error":
+                raise OSError("cannot open socket")
+            seen.append("opened")
+            try:
+                yield path
+            finally:
+                seen.append("closed")
+
+    def cli(command, *args, **kwargs):
+        assert ("--mcp-config" in command and str(path) in command) == (mode == "available")
+        seen.append("cli")
+        return '{"type":"result","is_error":false,"result":"ok"}', "", 0
+
+    settings.data["roles"]["coder_claude"] = {**settings.role("coder_claude"), "tool_set": "code"}
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    monkeypatch.setattr(engines, "run_cli", cli)
+    result = engines.run_claude(settings, "coder_claude", "p", cwd=tmp_path, log_dir=tmp_path,
+                                shell=None if mode == "missing" else Shell())
+    assert result.ok
+    log = result.log_path.read_text()
+    if mode == "available":
+        assert seen == ["opened", "cli", "closed"] and "warning:" not in log
+    else:
+        assert seen == ["cli"] and "warning: claude tool 'Exec' unavailable:" in log
+        assert {"missing": "no worker shell", "unavailable": "backend unavailable", "open error": "cannot open socket"}[
+            mode] in log
+
+
+def test_exec_in_the_web_set_grants_nothing(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(engines, "binary", lambda s, name: f"/bin/{name}")
+    settings.data["claude_tool_sets"]["web"] = ["WebSearch", "Exec", "Edit"]
+    for name in ("read", "edit"):
+        role = {**settings.role("coder_claude"), "tool_set": name, "web": True}
+        assert "--mcp-config" not in engines.claude_command(settings, role, mcp_config=tmp_path / "mcp.json")
+
+
+@pytest.mark.parametrize("safe", [True, False])
+def test_codex_fallback_passes_the_worker_shell_to_claude(settings, monkeypatch, tmp_path, safe):
+    checked = []
+
+    class Shell:
+        def check_handover(self):
+            checked.append(True)
+            if not safe:
+                raise engines.WorkerBlocked("changed")
+
+    shell = Shell()
+
+    def missing(*args, **kwargs):
+        assert "shell" not in kwargs
+        raise FileNotFoundError("codex CLI not found")
+
+    def claude(s, role, prompt, **kwargs):
+        assert kwargs["shell"] is shell and safe
+        return engines.CallResult(ok=True, text="ok", role=role, model="m", account="claude", seconds=0, log_path=None)
+
+    monkeypatch.setattr(engines, "run_codex", missing)
+    monkeypatch.setattr(engines, "run_claude", claude)
+    if safe:
+        assert engines.run_role(settings, "reviewer", "review", log_dir=tmp_path, shell=shell).ok
+    else:
+        with pytest.raises(engines.WorkerBlocked):
+            engines.run_role(settings, "reviewer", "review", log_dir=tmp_path, shell=shell)
+    assert checked == [True]
 
 
 def test_claude_plan_roles_may_read_the_directories_given_and_nothing_else_changes(settings, monkeypatch, tmp_path):
@@ -1043,3 +1162,45 @@ def test_case_insensitive_only_on_macos(monkeypatch):
     for platform, expected in (("darwin", True), ("linux", False)):
         monkeypatch.setattr(engines.sys, "platform", platform)
         assert engines._case_insensitive() is expected
+
+
+@pytest.mark.parametrize("tools,available,offered", [
+    ("code", True, True), ("edit", True, False), (["exec"], True, True), ("code", False, False),
+])
+def test_api_role_exec_grant(settings, tmp_path, monkeypatch, tools, available, offered):
+    settings.data["roles"]["api_role"] = {
+        "engine": "api", "model": "m", "provider": "anthropic", "tools": tools,
+    }
+    calls = []
+
+    class Shell:
+        def unavailable(self):
+            return "" if available else "no sandbox"
+
+        def execute(self, command, timeout):
+            calls.append((command, timeout))
+            return "exit code 2", False
+
+        def check_handover(self):
+            if len(calls) == 2:
+                raise engines.WorkerBlocked("changed")
+
+    class Provider:
+        kind = name = "anthropic"
+
+        def complete(self, *, messages, tools, **kwargs):
+            assert ("exec" in [spec.name for spec in tools]) == offered
+            if offered and messages[-1].role == "user":
+                call = providers.ToolCall("x", "exec", {"command": "check"})
+                return providers.Reply("", [call], providers.Usage(), "tool_use", "m")
+            if offered:
+                assert messages[-1].content == "exit code 2" and not messages[-1].is_error
+            return providers.Reply("done", [], providers.Usage(), "end", "m")
+
+    monkeypatch.setattr(engines, "api_provider", lambda *args: Provider())
+    result = engines.run_role(settings, "api_role", "check", log_dir=tmp_path, shell=Shell())
+    assert result.ok and calls == ([("check", 120)] if offered else [])
+    if offered:
+        with pytest.raises(engines.WorkerBlocked):  # before the model sees the result
+            engines.run_role(settings, "api_role", "check", log_dir=tmp_path, shell=Shell())
+        assert len(calls) == 2

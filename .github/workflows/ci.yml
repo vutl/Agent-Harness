@@ -69,8 +69,7 @@ jobs:
                       session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
           raise SystemExit(pytest.main(
-              ["-vv", "-rf", "-m", "seatbelt", "tests/test_seatbelt.py", "tests/test_testbox.py",
-               "tests/test_do_seatbelt.py", "tests/test_orchestrate_seatbelt.py"],
+              ["-vv", "-rf", "-m", "seatbelt", "tests"],
               plugins=[RequireProbes()],
           ))
           PY
