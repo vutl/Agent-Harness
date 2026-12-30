@@ -1563,10 +1563,10 @@ def test_resume_uses_the_budget_the_goal_was_approved_with(repo, isolated_home, 
 def test_usage_carried_by_an_exhaustion_exception_is_added_to_the_goal(repo, isolated_home, monkeypatch, exc,
                                                                       goal_status):
     """m2: tokens spent by the call that ran into quota or budget count against the goal."""
-    def stop(settings, **kwargs):
+    def stop(*args, **kwargs):
         raise exc
 
-    monkeypatch.setattr(pipeline, "execute", stop)
+    monkeypatch.setattr(pipeline, "run_role", stop)
     supervisor, goal, row = run_goal(no_waiting(repo), graph_of(node("a", ["a"])))
     assert row["usage"]["tokens_used"] == 10 + 5 + 2 and row["usage"]["unmeasured_calls"] == 0
     assert row["phase"] == "parked" and row["status"] == goal_status
@@ -1985,13 +1985,42 @@ def test_a_checkpoint_the_test_policy_refuses_is_not_committed(repo, isolated_ho
 
 def test_a_checkpoint_that_fails_still_counts_the_tokens(sup_settings, monkeypatch):
     def refuse(*args):
-        raise gitops.GitTamperError("not the .git that git wrote")
+        try:
+            raise FileNotFoundError(".git")
+        except FileNotFoundError:
+            raise gitops.GitTamperError("not the .git that git wrote") from None
 
     Stops(monkeypatch, {0: quota(usage=USAGE)})
     monkeypatch.setattr(pipeline, "stage_and_commit", refuse)
     supervisor, goal, row = run_goal(sup_settings, ONE)
     assert row["status"] == "blocked:worktree_tampered:a" and row["usage"]["tokens_used"] == 17
     assert supervisor.store.node(goal, "a")["status"] == "env_blocked"
+
+
+def test_a_cancel_while_the_work_is_saved_counts_the_tokens(sup_settings, monkeypatch, repo):
+    checkpoint = pipeline.checkpoint
+
+    def cancelled(*args):
+        head = checkpoint(*args)
+        supervisor.store.request_cancel(supervisor.last_goal)
+        return head
+
+    Stops(monkeypatch, {0: quota(usage=USAGE)})
+    monkeypatch.setattr(pipeline, "checkpoint", cancelled)
+    supervisor = Supervisor(sup_settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, sup_settings))
+    row = supervisor.store.goal(goal)
+    assert row["phase"] == "cancelled" and row["usage"]["tokens_used"] == 17
+
+
+def test_the_goal_wakes_when_the_account_can_be_called_not_at_the_reset(sup_settings, monkeypatch):
+    stop = engines.QuotaExhausted("limit", reset_at=1600.0, retry_at=1630.0)
+    roles = Stops(monkeypatch, {0: stop})
+    supervisor, now = patient(sup_settings)
+    goal = supervisor.start(ONE, approve=approve_hash(ONE, sup_settings))
+    assert 1630 <= now[0] < 1632 and roles.order == ["executor a1", "executor a1", "reviewer a1"]
+    assert supervisor.store.goal(goal)["phase"] == "ready"
+    assert not supervisor.status(goal)["nodes"][0]["reason"]  # no longer "quota exhausted"
 
 
 def test_cancel_of_a_parked_goal(repo, isolated_home, monkeypatch):

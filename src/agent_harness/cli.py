@@ -655,7 +655,7 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
                 print(f"goal {args.id}: cancel request recorded and will be applied")
             return _print_goal(settings, args.id, success="cancelled")
         goal = supervisor.resume(args.id, announce=lambda: print(
-            "resuming: finished attempts are merged again; a parked one goes on; attempts still running are discarded "
+            "resuming: finished attempts are merged; a parked one goes on; attempts that did not finish are discarded "
             "and re-run as N+1"))
     except gitops.SandboxQuarantineError as exc:
         print(f"ah goal: {exc}", file=sys.stderr)

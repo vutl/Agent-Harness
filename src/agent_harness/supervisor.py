@@ -37,7 +37,7 @@ from .core import graph as g
 from .core import quarantine
 from .core.tools import _defer_sigterm
 from .decompose import ValidatedGraph, validate_graph
-from .engines import BudgetExhausted, QuotaExhausted, quota_tokens
+from .engines import BudgetExhausted, QuotaExhausted
 
 
 def _sources(edges: list[dict[str, Any]], node_id: str) -> list[str]:
@@ -46,7 +46,8 @@ def _sources(edges: list[dict[str, Any]], node_id: str) -> list[str]:
 
 
 def _recorded_calls(run_dir: Path) -> dict[str, int]:
-    """Calls and tokens that ``pipeline.execute`` wrote to the run meta before it stopped (zeros when none)."""
+    """Calls and tokens that ``pipeline.execute`` wrote to the run meta before it stopped (zeros when none), those of
+    a call that raised included."""
     try:
         meta = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -56,19 +57,6 @@ def _recorded_calls(run_dir: Path) -> dict[str, int]:
         value = meta.get(key) if isinstance(meta, dict) else None
         result[key] = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
     return result
-
-
-def _spent(run_dir: Path, exc: BaseException) -> dict[str, int]:
-    """What an attempt spent that ended with ``exc``: the recorded calls, plus the tokens of the call that raised.
-
-    When saving the work after an empty quota fails too, the quota error is the ``__context__`` of that failure.
-    """
-    spent = _recorded_calls(run_dir)
-    if usage := getattr(exc, "usage", None) or getattr(exc.__context__, "usage", None):
-        measured = quota_tokens(usage)
-        spent["tokens_used"] += measured or 0
-        spent["unmeasured_calls"] += int(measured is None)
-    return spent
 
 
 class StartRefused(RuntimeError):
@@ -651,11 +639,10 @@ class Supervisor:
         name = g.attempt_name(fence.goal, node_id, n)
         prefix = str(settings.section("git").get("branch_prefix", "harness/"))
         run = pipeline.Run.new(settings, name)
-        if parked:
-            run.reopen()  # before the attempt is open again: whoever closes it counts what the run says
         with store.transaction(fence) as tx:
-            tx.set_node(node_id, g.RUNNING, expect=node["status"], pid=None, pgid=None, pid_start=None)
+            tx.set_node(node_id, g.RUNNING, expect=node["status"], pid=None, pgid=None, pid_start=None, result={})
             if parked:
+                run.reopen()  # with the attempt, and only as the owner: who closes it counts what the run says
                 tx.resume_attempt(node_id, n)
             else:
                 tx.begin_attempt(node_id, n, base_sha=base_sha, branch=f"{prefix}{name}")
@@ -727,15 +714,14 @@ class Supervisor:
         """The quota is empty and the work is saved at ``head``: the goal sleeps until the quota can be back."""
         quota = isinstance(exc, QuotaExhausted)
         reason = f"quota exhausted: {exc}" if quota else f"role budget: {exc}"
-        known = exc.reset_at if quota else exc.period_end
         self._alive(fence)
         with self.store.transaction(fence) as tx:
             attempt = tx.attempt(node_id, n)
             parks = attempt["outcome"].get("parks", 0) + 1
-            wake_at = max(tx.now + 60, known or tx.now + min(60 * 2 ** (parks - 1), 1800))
+            wake_at = max(tx.now + 60, exc.retry_at or tx.now + min(60 * 2 ** (parks - 1), 1800))
             if head:
                 tx.record_effect(f"checkpoint:{run.id}.{head[:12]}", "done", node=node_id, kind="checkpoint", sha=head)
-            self._close_attempt(tx, attempt, _spent(run.dir, exc), status=g.QUOTA_PARKED, head_sha=head or None,
+            self._close_attempt(tx, attempt, _recorded_calls(run.dir), status=g.QUOTA_PARKED, head_sha=head or None,
                                 outcome={"parks": parks, "error": f"{type(exc).__name__}: {exc}"[:300]})
             tx.set_node(node_id, g.QUOTA_PARKED, expect=g.RUNNING, result={"reason": reason[:500]})
             tx.set_goal(wake_at=wake_at)
@@ -765,7 +751,7 @@ class Supervisor:
         """
         self._alive(fence)
         with self.store.transaction(fence) as tx:
-            self._close_attempt(tx, tx.attempt(node_id, n), _spent(run.dir, exc), status=attempt_status,
+            self._close_attempt(tx, tx.attempt(node_id, n), _recorded_calls(run.dir), status=attempt_status,
                                 outcome={"error": f"{type(exc).__name__}: {exc}"[:300]})
             ended = {} if node_status == g.PENDING else {"ended": tx.now}
             tx.set_node(node_id, node_status, expect=g.RUNNING, result={"reason": reason[:500]}, **ended)

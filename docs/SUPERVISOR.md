@@ -1058,11 +1058,11 @@ Deviations from the design above:
 - **Resume.** `ah goal resume` reclaims an expired lease. A node whose attempt finished (`ready`, head
   sha recorded) and that was `merging` resumes into integration: after `recover()` the merge runs
   again, idempotent by its key, with no new executor or reviewer call and no extra attempt. Only
-  attempts that were `running` or `verifying` are discarded (worktree removed, branch kept,
+  attempts that were `running` or `verifying` without a stored outcome (S1b, part B) are discarded (worktree removed, branch kept,
   `discard:` receipt) and re-run as attempt N+1; if no attempt is left the node ends `failed`.
 - **No dead ends.** An unexpected exception parks the goal in phase `halted` (not terminal, accepted
   by `resume`) after closing what it can: an exception from `backend.run` ends the attempt and the
-  node `failed` (the usage carried by quota and budget exceptions is added to the goal); a failed
+  node `failed` (an empty quota or role budget parks them instead: S1b, part B); a failed
   compare-and-swap `update-ref` or a database error after `update-ref` leaves the branch ahead of
   `verified_head`, which `recover()` moves back on resume. A fix base that no longer merges cleanly
   puts the fix node in `needs_human`. A start that fails before the nodes exist removes the goal row
@@ -1104,15 +1104,17 @@ Deviations from the design above:
   park the goal. What an interrupted executor call left is committed on the attempt branch as
   `harness <attempt>: checkpoint`, under the rules of a round commit. One transaction then records the
   usage, the receipt `checkpoint:<attempt>.<sha>`, attempt and node `quota_parked`, phase `parked` and
-  `wake_at`: the known reset or period end, at least 60 s away; without one 60 s, doubled for each park
-  of the attempt, at most 30 min.
+  `wake_at`: the earliest time at which the role or its fallback can be called again (end of the account's
+  cooldown, reset or period end), at least 60 s away; without one 60 s, doubled for each park of the attempt,
+  at most 30 min.
 - **Waiting.** The process releases the lease and waits, for at most `[supervisor] park_hold` seconds in
   all (default 1800); then it ends and the goal stays `parked`. Without the lease a cancel or an
   `ah goal resume` in another terminal takes the goal at once, and the wait is idle time for the
   wall-time budget. `ah goal resume` before `wake_at` tries at once.
 - **Going on.** A parked attempt goes on before new work starts, with the same number, when its worktree
   passes the resume checks and its branch is at the checkpoint. Otherwise it is discarded and N+1
-  starts. Its rounds were admitted when it started, so only tokens and time are checked again. What it
+  starts. A changed `.git` or a planted repository ends the goal `needs_human` instead, and a quarantined
+  worktree halts it. Its rounds were admitted when it started, so only tokens and time are checked again. What it
   spent is counted when it parks, and only the rest when it ends.
 - **After a crash** an attempt that is still `running` is settled from the stored outcome when branch,
   base and head are the ones recorded: no second model call. Without an outcome it is discarded, also

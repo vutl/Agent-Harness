@@ -76,9 +76,10 @@ class QuotaExhausted(RuntimeError):
     """Every account for an engine is cooling down, or a gateway failed."""
 
     def __init__(self, message: str, *, cause: str = "rate_limit", reset_at: float | None = None,
-                 usage: dict[str, int | None] | None = None):
+                 retry_at: float | None = None, usage: dict[str, int | None] | None = None):
         super().__init__(message)
         self.cause, self.reset_at, self.usage = cause, reset_at, usage
+        self.retry_at = retry_at or reset_at  # when a call can be made again: a cooldown ends later than the reset
 
 
 class BudgetExhausted(RuntimeError):
@@ -86,6 +87,7 @@ class BudgetExhausted(RuntimeError):
                  usage: dict[str, int | None] | None = None):
         super().__init__(f"budget reached: {detail or scope}")
         self.scope, self.period_end, self.fallback, self.usage = scope, period_end, fallback, usage
+        self.retry_at: float | None = period_end
 
 
 class WorkerBlocked(RuntimeError):
@@ -515,7 +517,7 @@ def pick_account(settings: Settings, identity: dict[str, Any] | None = None) -> 
             resets = [reset for slot in slots if type(reset := slot.get("reset_at")) in (int, float)
                       and math.isfinite(reset)]
             raise QuotaExhausted(f"all Codex accounts cooling down until {time.ctime(wake)}",
-                                 reset_at=min(resets, default=None))
+                                 reset_at=min(resets, default=None), retry_at=wake)
         chosen.update(min(usable, key=lambda a: state.get(a["name"], {}).get("last_used", 0)))
         slot = state.setdefault(chosen["name"], {})
         changed = slot.get("last_used") != now
@@ -1341,9 +1343,16 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
                                   account=None, seconds=0.0, log_path=None,
                                   usage=hop_usage if hop_usage is not None else empty_usage(), capped=True)
             hop_kwargs["max_tokens"] = left
-        next_result = run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
-                               wait_for_quota=wait_for_quota, add_dirs=add_dirs, on_child=on_child,
-                               _seen=(*_seen, role), **hop_kwargs, **cancel_kwargs)
+        try:
+            next_result = run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema,
+                                   timeout=timeout, wait_for_quota=wait_for_quota, add_dirs=add_dirs,
+                                   on_child=on_child, _seen=(*_seen, role), **hop_kwargs, **cancel_kwargs)
+        except Exception as last:  # the caller sees only this one: with what both spent, and when the first is back
+            if hop_usage is not None:
+                last.usage = combine_usage([hop_usage, getattr(last, "usage", None)], keep_last=False)
+            times = [getattr(error, "retry_at", None) for error in (exc, last)]
+            last.retry_at = min((at for at in times if at), default=None)
+            raise
         if hop_usage is not None:
             next_result.usage = combine_usage([hop_usage, next_result.usage], keep_last=True)
         return next_result

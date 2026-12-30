@@ -98,7 +98,8 @@ def test_a_goal_survives_a_crash_and_pays_only_for_what_was_lost(sup_settings, r
     if child == 0:  # nothing of the test session may go on in here, whatever happens
         try:
             prepare()
-            Supervisor(sup_settings, clock=lambda: 1000.0, owner="dead").start(
+            # Its clock stands still: a goal that waits here would never end.
+            Supervisor(sup_settings, clock=lambda: 1000.0, sleep=lambda _: os._exit(8), owner="dead").start(
                 GRAPH, approve=approve_hash(GRAPH, sup_settings))
         except BaseException:
             traceback.print_exc()

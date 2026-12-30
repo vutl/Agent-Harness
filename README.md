@@ -130,8 +130,8 @@ ah goal cancel <goal>                            # record a request and wait up 
   for the quota, up to `[supervisor] park_hold` seconds (default 1800), then goes on with the same attempt.
   A goal that is still `parked` when the process ends goes on with `resume`; `status` says until when it
   waits. A role with a `fallback` goes there first, unless `[supervisor.fallback] code = "park"`.
-- `resume` merges a finished attempt again without new model calls, discards attempts that were still
-  running and re-runs them as attempt N+1 (merged nodes stay). An unexpected error closes the attempt
+- `resume` merges a finished attempt without new model calls, also one that ended just before a crash. It
+  discards an attempt that did not finish and re-runs it as attempt N+1 (merged nodes stay). An unexpected error closes the attempt
   as failed, returns the node to `pending` while attempts remain and parks the goal in phase
   `halted`, which `resume` accepts as soon as the runner releases its lease.
 - `cancel` stops work and drops an unfinished merge. Worktrees, branches and verified merges stay.
