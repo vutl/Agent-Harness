@@ -32,8 +32,8 @@ from . import gitops
 from .config import KNOWN_EFFORTS, ConfigError, Settings
 from .core import providers, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
+from .core.cancel import Cancellation
 from .core.graph import CallCancelled
-from .core.sandbox import Cancellation
 from .core.tools import DEFAULT_POLICY, Context, kill_and_reap, tool_set, worker_process
 
 DEFAULT_COOLDOWN_SECONDS = 20 * 60

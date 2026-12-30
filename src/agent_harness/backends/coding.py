@@ -8,8 +8,8 @@ from typing import Any
 
 from .. import gitops, integrate, pipeline
 from ..config import PACKAGE_DIR, Settings
+from ..core.cancel import Cancellation
 from ..core.graph import attempt_name
-from ..core.sandbox import Cancellation
 from ..core.wrap import wrap_untrusted
 
 PARAMS_SCHEMA = PACKAGE_DIR / "backends" / "coding.params.json"

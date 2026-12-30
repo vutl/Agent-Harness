@@ -40,7 +40,7 @@ from typing import Any
 from . import budget, failed_tests, gitops
 from .config import Settings
 from .core import graph as g
-from .core.sandbox import Cancellation
+from .core.cancel import Cancellation
 from .pipeline import Run, TestOutcome, judge_outcome, run_tests_outcome
 
 

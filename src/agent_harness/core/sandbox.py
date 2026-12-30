@@ -14,6 +14,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol
 
+from .cancel import Cancellation
+
 Status = Literal["completed", "timeout", "cancelled", "blocked"]
 EXECUTION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
@@ -86,10 +88,6 @@ class ExecResult:
     admitted: bool = False
     execution_id: str = ""
     cut: int | None = None  # where the output lacks its middle, in bytes
-
-
-class Cancellation(Protocol):
-    def is_set(self) -> bool: ...
 
 
 class Backend(Protocol):
