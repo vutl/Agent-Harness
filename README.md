@@ -54,8 +54,9 @@ The server uses your installed `ah`. Without one, it runs from GitHub with `uvx`
 
 **Any MCP client:** run `ah mcp` (stdio). Its tools:
 - `harness_do`, `harness_review` and `harness_research` start background runs and return a run id;
+- `harness_goal` plans a larger goal as a graph of tasks and asks you to approve it; `harness_goal_status` shows it;
 - `harness_run`, `harness_runs`, `harness_status` and `harness_usage` report on them;
-- `harness_cancel` stops a run;
+- `harness_cancel` stops a run or a goal;
 - `harness_notifications` and `harness_send` talk to the always-on service (approvals stay with you, from a
   terminal with `ah approve`).
 
@@ -93,15 +94,17 @@ the pull request. `[tests] integrity = false` in your user config turns this off
 
 ## Orchestrate a task graph
 
-`ah orchestrate` proposes a task graph for a goal, and runs a graph you approved, one node at a time, on its own branch
-`<branch_prefix><goal>`. Your base branch is never written. Governance (the model allowlist
+`ah orchestrate` plans a goal as a graph of tasks and, once you approved it, runs it one node at a time on its own
+branch `<branch_prefix><goal>`. Your base branch is never written. Governance (the model allowlist
 `[models] allowed`, `[supervisor]` and its `budget`) lives in your user config.
 
 ```bash
-ah orchestrate "add rate limiting to the API"    # plan, validate and review a graph; print it; start nothing
-ah orchestrate --graph g.json --dry-run          # validate; print nodes, added edges, budget, estimate and graph_hash
+ah orchestrate "add rate limiting to the API"    # plan, validate, review, ask you, run (--dry-run: only plan)
+ah orchestrate --detach --task goal.md           # the same in the background; asks through `ah notifications`
+ah approve <id>                                  # start a goal that waits, in the background (ah deny <id>: drop it)
+ah orchestrate --graph g.json --dry-run          # your own graph: print nodes, added edges, budget and graph_hash
 ah orchestrate --graph g.json --approve <hash>   # run it (without the right hash: exit 2, nothing runs)
-ah goal status <goal> [--json]
+ah goal status [<goal>] [--json]                 # one goal, or every unfinished one
 ah goal resume <goal>                            # continue after a halt, a crash or an empty quota
 ah goal cancel <goal>                            # record a request and wait up to 30 seconds for the runner
 ah ship <goal>                                   # pull request, CI and review for a ready or partial goal
@@ -110,10 +113,23 @@ ah clean <goal>                                  # remove its worktree
 ```
 
 With a goal, the planner splits it into as few tasks as do the job, the harness validates the answer, and another
-model reviews it. Read the printed graph, then run the command in the last line. Without a valid graph that the
-reviewer approved, the command says why and exits 2. The estimate gives executor and reviewer calls, and quota tokens
-from your own measured calls of the last 60 days ("unknown" with fewer than 3 per role). You can also write the graph
-yourself:
+model reviews it. Without a valid graph that the reviewer approved, the command says why and exits 2. The estimate
+gives executor and reviewer calls, and quota tokens from your own measured calls of the last 60 days ("unknown" with
+fewer than 3 per role).
+
+At a terminal the command then asks whether to start. Elsewhere the goal waits for `ah approve <id>`. To let goals
+start without asking, name the directories they may write in your user config; anything outside still asks:
+
+```toml
+[supervisor]
+approve_plan = "risk_based"
+auto_approve = { write = ["src", "tests"], max_nodes = 3 }   # write = ["."]: the whole repository
+```
+
+`ah serve` goes on by itself with goals that were approved on the web page, whose quota is back, or whose process
+died. The end of a goal, and a stop that needs you, is in `ah notifications`.
+
+You can also write the graph yourself:
 
 ```json
 {"goal_summary": "add rate limiting", "contract": "no new dependencies",
@@ -635,7 +651,7 @@ An empty or absent user list leaves dispatch unrestricted. When the user list is
 repository list narrows it by intersection. An empty intersection blocks all models.
 `ah doctor` warns about ignored repository governance settings.
 
-The user config owns `[supervisor]`, including `approve_plan = "always"`,
+The user config owns `[supervisor]`, including `approve_plan` (`"always"`, or `"risk_based"` with `auto_approve`),
 `interactive_reserve = 0.3`, `[supervisor.fallback] read = "route", code = "route"`
 (`"park"` waits for the quota of the role's own engine), and future goal caps.
 It also owns the `unsandboxed` and `network` options under `[projects."<id>".tests]`, where `<id>`

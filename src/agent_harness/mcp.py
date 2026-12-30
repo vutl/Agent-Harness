@@ -4,8 +4,8 @@ Any MCP client can use it, for example Claude Code (through the plugin in this r
 Codex (``codex mcp add agent-harness -- ah mcp``).
 
 - Quick tools answer directly: status, usage, runs, run.
-- Long work starts as a background job and returns a run id: do, review, research. The client
-  checks it later with ``harness_run``.
+- Long work starts as a background job and returns a run id: do, goal, review, research. The client
+  checks it later with ``harness_run``, a goal with ``harness_goal_status``.
 - One job per project runs at a time (``[mcp] max_jobs``), because runs spend shared model quota.
 - Shipping and merging are left to the CLI, because they push or change the main branch.
 """
@@ -30,8 +30,9 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 INSTRUCTIONS = """agent-harness runs coding work through several models: plan → plan review → execute in an
 isolated git worktree → tests → review. Long runs return a run id at once; poll harness_run (every few
 minutes, not seconds). Read the report and the diff before shipping; shipping and merging are done with
-the `ah` CLI after the user agrees. Runs spend the user's model quota: start one only when the task
-needs it, and say so."""
+the `ah` CLI after the user agrees. For work too large for one change, harness_goal plans a graph of
+tasks; the user approves it with `ah approve <id>`, never you. Runs spend the user's model quota: start
+one only when the task needs it, and say so."""
 
 _REPO = {"type": "string", "description": "repository path (default: the project the client opened)"}
 TOOLS: list[dict[str, Any]] = [
@@ -60,6 +61,20 @@ TOOLS: list[dict[str, Any]] = [
          "executor": {"type": "string", "description": "role that writes the code (default executor)"},
          "research": {"type": "boolean", "description": "research the web before planning"}},
          "required": ["task"], "additionalProperties": False}},
+    {"name": "harness_goal",
+     "description": "Plan a larger goal in the background as a graph of tasks, reviewed by another model. Each task "
+                    "is then coded, tested and reviewed on the goal's own branch. The goal starts after the user "
+                    "approved its graph with `ah approve <id>`, or at once where their configuration allows it. "
+                    "Returns the run id of the planning; harness_run shows the graph and the goal's id.",
+     "inputSchema": {"type": "object", "properties": {
+         "repo": _REPO,
+         "goal": {"type": "string", "description": "what should be true at the end, with constraints and how to test"},
+         "dry_run": {"type": "boolean", "description": "plan and review only; start nothing and ask nothing"}},
+         "required": ["goal"], "additionalProperties": False}},
+    {"name": "harness_goal_status",
+     "description": "State of a goal: phase, tasks, budget, and the approval or quota it waits for. Without a goal "
+                    "id, every unfinished goal.",
+     "inputSchema": {"type": "object", "properties": {"repo": _REPO, "goal": {"type": "string"}}}},
     {"name": "harness_review", "description": "Start a code review of a PR, or of the branch checked out in repo "
                                               "(also a linked worktree) against its base, in the background. "
                                               "Returns a run id.",
@@ -78,7 +93,7 @@ TOOLS: list[dict[str, Any]] = [
                     "harness_notifications. Approvals are answered by the user with `ah approve`, never by you.",
      "inputSchema": {"type": "object", "properties": {"repo": _REPO, "text": {"type": "string"},
                                                       "session": {"type": "string"}}, "required": ["text"]}},
-    {"name": "harness_cancel", "description": "Stop a running background job.",
+    {"name": "harness_cancel", "description": "Stop a running background job, or a goal.",
      "inputSchema": {"type": "object", "properties": {"repo": _REPO, "run_id": {"type": "string"}},
                      "required": ["run_id"]}},
 ]
@@ -184,8 +199,8 @@ def _run_report(settings: Settings, run_id: str) -> str:
     meta_path = run_dir / "run.json"
     if meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        parts.append("run: " + json.dumps({k: meta.get(k) for k in ("status", "branch", "worktree", "base", "pr")
-                                           if meta.get(k)}))
+        shown = ("status", "branch", "worktree", "base", "pr", "goal")
+        parts.append("run: " + json.dumps({key: meta[key] for key in shown if meta.get(key)}))
     for name in ("report.md", "research.md"):
         if (run_dir / name).exists():
             parts.append(f"--- {name}\n" + (run_dir / name).read_text(encoding="utf-8")[-6000:])
@@ -224,15 +239,25 @@ def call_tool(name: str, arguments: dict[str, Any]) -> str:
         session, event = serve.send(settings, str(arguments["text"]), arguments.get("session"))
         return f"queued in session {session}" + ("" if event else " (duplicate)") + "; ah serve must be running"
     if name == "harness_cancel":
+        from . import cli
+
         run_id = str(arguments["run_id"])
+        if cli._goals(settings, run_id):
+            return _cli(settings, "goal", "cancel", run_id)
         if not jobs.cancel(settings, run_id):
             return "not running"
         job = jobs.status(settings, run_id)
         return "cancelling" if job and job["state"] == "cancelling" else "cancelled"
-    if name == "harness_do":
+    if name == "harness_goal_status":
+        return _cli(settings, "goal", "status", *([str(arguments["goal"])] if arguments.get("goal") else []))
+    if name in ("harness_do", "harness_goal"):
         schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)
         if arguments.keys() - schema["properties"].keys():
-            raise ToolFailure("unsupported harness_do argument")
+            raise ToolFailure(f"unsupported {name} argument")
+    if name == "harness_goal":
+        return _start(settings, "plan", ["orchestrate", "--dry-run" if arguments.get("dry_run") else "--detach"],
+                      task=str(arguments["goal"]))
+    if name == "harness_do":
         argv = ["do"]
         if arguments.get("executor"):
             argv += ["--executor", str(arguments["executor"])]

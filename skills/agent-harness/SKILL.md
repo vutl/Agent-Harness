@@ -34,6 +34,10 @@ once. `harness_run` checks a run (poll every few minutes, not seconds). `harness
 `harness_status`, `harness_usage` and `harness_cancel` are also available. Only one run per project
 runs at a time. Shipping and merging stay on the CLI, after the user agrees.
 
+Work too large for one reviewable change: `harness_goal` (or `ah orchestrate "<goal>"`) plans it as a graph
+of tasks, each coded, tested and reviewed on the goal's own branch. The user approves the graph with
+`ah approve <id>`; never approve it yourself. `harness_goal_status` shows how far it is.
+
 On macOS 15.4 or later, `ah do` and `harness_do` run the project's tests in the sandbox. A configured test
 command blocks the run if the sandbox is unavailable. The user can run `ah do --host-tests` in their own
 terminal and approve with `ah approve <id>` if asked. You cannot approve it. The terminal check is same-user trust, not

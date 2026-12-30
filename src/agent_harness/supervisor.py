@@ -75,18 +75,28 @@ class ApprovalRefused(StartRefused):
         super().__init__(f"approval required: rerun with --approve {graph_hash}")
 
 
-def wake(settings: Settings, goal: str) -> str | None:
-    """Go on with ``goal`` in a background job; the job's id, or ``None`` when one is on it or three were killed.
+WAKES, WAKE_AGAIN = 3, 600  # background jobs for one goal, and the seconds between two of them
 
-    The goal's lease decides who runs it. This only saves a process that would find it taken, and stops a goal that
-    takes its process (or the machine) down each time.
+
+def wake(settings: Settings, goal: str) -> str | None:
+    """Go on with ``goal`` in a background job; the job's id, or ``None`` when there is nothing to start.
+
+    The goal's lease decides who runs it, this only saves a process that would find it taken. A job ends when its goal
+    has ended or stopped, so a goal that still can go on after ``WAKES`` of them takes its process (or the machine)
+    down, or is refused each time: that is for a person.
     """
     ended = []
     while (job := jobs.status(settings, f"{goal}.r{len(ended) + 1}")) is not None:
         if job["state"] in jobs.ACTIVE_STATES:
             return None
-        ended.append(job["state"])
-    if ended.count("lost") >= 3:
+        ended.append(job)
+    if ended and time.time() - ended[-1]["started"] < WAKE_AGAIN:
+        return None
+    if len(ended) >= WAKES:
+        EventStore(settings.state_dir / "serve.db").notify(
+            "outcome", f"goal {goal} does not go on by itself",
+            f"{len(ended)} background runs ended early; output of the last one: {ended[-1]['log']}\n"
+            f"Next: ah goal resume {goal}", session=f"goal:{goal}", ref=f"stuck:{goal}", once=True)
         return None
     name = f"{goal}.r{len(ended) + 1}"
     # -P -E: see jobs.start
@@ -247,6 +257,8 @@ class Supervisor:
                 tx.set_phase(g.HALTED, halted)
             else:
                 tx.discard_goal()
+        if halted:
+            self._tell(fence.goal)
         root = gitops._root(self.settings)
         if worktree is not None and gitops.path_occupied(worktree):
             with contextlib.suppress(Exception):
@@ -286,19 +298,15 @@ class Supervisor:
             held = row["lease_owner"] is not None and row["lease_until"] is not None
             if held and row["lease_until"] > now or row["cancel_requested"] is not None:
                 continue
-            if row["phase"] in (g.APPROVE, g.PARKED):
-                ready = self._over(row)
+            if row["phase"] == g.APPROVE:
+                ready = self.answer(row) != "pending"
+            elif row["phase"] == g.PARKED:
+                ready = row["wake_at"] <= now
             else:
                 ready = held and row["phase"] != g.HALTED
             if ready:
                 found.append(row["id"])
         return found
-
-    def _over(self, row: dict[str, Any]) -> bool:
-        """The wait of a goal for a person or for quota is over."""
-        if row["phase"] == g.APPROVE:
-            return self.answer(row) != "pending"
-        return row["wake_at"] <= self.clock()
 
     def resume(self, goal: str, announce: Callable[[], None] | None = None, *, wait: bool = False) -> str:
         """Claim a released or expired lease and continue.
@@ -343,23 +351,22 @@ class Supervisor:
             raise StartRefused(str(exc)) from exc
 
     def follow(self, goal: str, *, wait: bool = False) -> None:
-        """Wait for the approval or the quota that ``goal`` needs and go on, for at most ``park_hold`` seconds in this
-        process (``wait``: without a limit).
+        """Wait for the quota of a parked goal and go on, for at most ``park_hold`` seconds in this process (``wait``:
+        without a limit).
 
         The lease is free meanwhile: a cancel or another ``ah goal resume`` takes the goal at once, and the wait does
         not count as run time.
         """
         hold = float("inf") if wait else float(budget.option(self.settings, "park_hold"))
-        while (row := self.store.goal(goal)) is not None and row["phase"] in (g.APPROVE, g.PARKED):
-            since, state = self.clock(), (row["phase"], row["wake_at"])
-            if row["phase"] == g.PARKED and row["wake_at"] - since > hold:
+        while (row := self.store.goal(goal)) is not None and row["phase"] == g.PARKED:
+            since, wake_at = self.clock(), row["wake_at"]
+            if wake_at - since > hold:
                 return
-            while not self._over(row) and row["cancel_requested"] is None:
-                if self.clock() - since >= hold:
-                    return
-                self.sleep(min(1.0, row["wake_at"] - self.clock()) if row["phase"] == g.PARKED else 1.0)
+            while (left := wake_at - self.clock()) > 0 and row["cancel_requested"] is None:
+                self.sleep(min(1.0, left))
                 row = self.store.goal(goal)
-                if row is None or row["lease_owner"] is not None or (row["phase"], row["wake_at"]) != state:
+                if (row is None or row["phase"] != g.PARKED or row["lease_owner"] is not None
+                        or row["wake_at"] != wake_at):
                     return  # another process has it
             hold -= self.clock() - since
             try:
@@ -640,12 +647,22 @@ class Supervisor:
         self._alive(fence)
         with self.store.transaction(fence) as tx:
             tx.set_phase(phase, status)
+        self._tell(fence.goal)
+
+    def _tell(self, goal: str) -> None:
+        """Put the end of a goal, or a stop that needs a person, where ``ah notifications`` and ``ah serve`` find it."""
+        row = self.store.goal(goal)
+        then = {g.READY: "ship", g.PARTIAL: "ship", g.HALTED: "goal resume"}.get(row["phase"], "goal status")
+        self.events.notify("outcome", f"goal {goal}: {row['phase']}",
+                           f"{redact.clip(row['spec'], 200).strip()}\n{row['status']}\nNext: ah {then} {goal}",
+                           session=f"goal:{goal}", ref=goal)
 
     def _park_quarantine(self, fence: g.Fence, exc: gitops.SandboxQuarantineError) -> None:
         if self._cancel.lease_lost:
             raise g.LeaseLost(f"goal {fence.goal}: lease lost")
         with self.store.transaction(fence, after_cancel=True) as tx:
             tx.set_phase(g.HALTED, f"blocked:sandbox_quarantine: {exc}")
+        self._tell(fence.goal)
 
     def _ready(self, nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> dict[str, Any] | None:
         by_id = {node["id"]: node for node in nodes}
@@ -923,6 +940,7 @@ class Supervisor:
     def _end(self, fence: g.Fence, phase: str, status: str) -> None:
         with self.store.transaction(fence) as tx:
             tx.set_phase(phase, status)
+        self._tell(fence.goal)
 
     def _changed_tests(self, goal: str, worktree: Path) -> list[dict[str, Any]]:
         """The existing tests that the merged nodes changed, with the reasons their reviewers accepted.

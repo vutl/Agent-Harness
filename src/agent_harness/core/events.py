@@ -289,8 +289,11 @@ class EventStore:
     # --- outbox --------------------------------------------------------------------
 
     def notify(self, kind: str, title: str, body: str = "", *, session: str | None = None,
-               ref: str | None = None) -> int:
+               ref: str | None = None, once: bool = False) -> int | None:
+        """``once``: nothing when there is an entry with this ``ref`` already."""
         with self._db() as db:
+            if once and db.execute("SELECT 1 FROM outbox WHERE ref=?", (ref,)).fetchone():
+                return None
             return db.execute("INSERT INTO outbox (kind, title, body, session, ref, created) VALUES (?,?,?,?,?,?)",
                               (kind, title, body, session, ref, self.clock())).lastrowid
 

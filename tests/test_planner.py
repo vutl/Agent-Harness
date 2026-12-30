@@ -245,7 +245,7 @@ def test_a_ready_proposal_prints_the_command_that_starts_it(settings, monkeypatc
             book.record(role=role, billing="subscription", outcome="ok", input_tokens=tokens, output_tokens=5,
                         cache_read_tokens=20, ts=ts)
     roles = Script(monkeypatch, planner=[answer()], plan_review=[APPROVE])
-    assert cli.main(["orchestrate", "add x"]) == 0
+    assert cli.main(["orchestrate", "add x", "--dry-run"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert ("estimate: 1-2 executor and 1-2 reviewer calls, 34-68 quota tokens "
             "(measured calls in 60 days: 3 executor, 3 reviewer)") in lines
@@ -290,7 +290,7 @@ def test_without_a_goal_or_with_a_hash_for_no_graph_nothing_is_asked(settings, m
 
 def test_the_other_commands_know_a_run_without_a_worktree(settings, monkeypatch, capsys):
     Script(monkeypatch, planner=[answer()], plan_review=[APPROVE])
-    assert cli.main(["orchestrate", "add x"]) == 0
+    assert cli.main(["orchestrate", "add x", "--dry-run"]) == 0
     _meta, directory = proposed(settings)
     capsys.readouterr()
     assert cli.main(["runs"]) == 0
