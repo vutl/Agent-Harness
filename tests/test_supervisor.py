@@ -1,8 +1,11 @@
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -711,7 +714,7 @@ def test_lost_heartbeat_stops_runner_without_writes(sup_settings, monkeypatch, r
     roles = Roles(monkeypatch, write_node_file)
     now[0] += 10_000
     assert not supervisor._beat(fence)  # the renewal fails once the lease expired
-    assert supervisor._lost.is_set()
+    assert supervisor._cancel.lease_lost
     before = (store.nodes(goal), store.events(goal))
     with pytest.raises(g.LeaseLost):
         supervisor._drive(fence)
@@ -729,6 +732,259 @@ def test_stale_owner_cannot_write_after_reclaim(sup_settings, monkeypatch, repo)
     with pytest.raises(g.FenceLost):
         supervisor._drive(fence)
     assert (store.nodes(goal), store.events(goal)) == before
+
+
+def assert_cancelled(supervisor, goal, repo, main, states):
+    store = supervisor.store
+    row = store.goal(goal)
+    assert row["phase"] == g.GOAL_CANCELLED and row["status"] == "cancelled by request"
+    assert row["cancel_requested"] is not None and row["lease_owner"] is None and row["lease_until"] is None
+    assert {node["id"]: node["status"] for node in store.nodes(goal)} == states
+    assert git(repo, "rev-parse", "main") == main == row["verified_head"]
+    worktree, branch = integrate.integration_names(supervisor.settings, goal)
+    assert worktree.is_dir() and git(repo, "rev-parse", branch) == main
+
+
+@pytest.mark.parametrize("lease_lost", [False, True])
+def test_model_process_stops_on_cancel_or_lease_loss(sup_settings, monkeypatch, repo, lease_lost):
+    now = [1000.0]
+    supervisor = Supervisor(sup_settings, clock=lambda: now[0])
+    store = supervisor.store
+    model_started = threading.Event()
+    children = []
+    main = git(repo, "rev-parse", "main")
+    calls = []
+
+    def model(settings, role, prompt, *, cwd, on_child, cancel=None, **kwargs):
+        calls.append(role)
+        if role == "executor" and not lease_lost:
+            write_node_file(cwd)
+            return engines.CallResult(True, "done", role, "fake", None, 0, None,
+                                      usage={"input": 7, "output": 3, "cached": 0, "total": None})
+
+        def record_child(pid):
+            children.append(pid)
+            on_child(pid)
+            model_started.set()
+
+        engines.run_cli(["python3", "-c", "import time; time.sleep(30)"], "", timeout=8,
+                        on_child=record_child, cancel=cancel)
+        pytest.fail("the model process was not cancelled")
+
+    monkeypatch.setattr(pipeline, "run_role", model)
+    with ThreadPoolExecutor(1) as worker:
+        result = worker.submit(supervisor.start, TWO, approve=approve_hash(TWO, sup_settings))
+        assert model_started.wait(10)
+        goal = supervisor.last_goal
+        other = Supervisor(sup_settings, store=store, clock=lambda: now[0])
+        if lease_lost:
+            now[0] += 181
+            new_fence = store.claim(goal, other.owner, 180)
+            before = (store.goal(goal), store.nodes(goal), store.attempts(goal), store.events(goal))
+            with pytest.raises(g.LeaseLost):
+                result.result(timeout=5)
+            assert (store.goal(goal), store.nodes(goal), store.attempts(goal), store.events(goal)) == before
+            assert store.goal(goal)["lease_token"] == new_fence.token and calls == ["executor"]
+        else:
+            assert other.cancel(goal)
+            assert result.result(timeout=5) == goal
+            assert_cancelled(supervisor, goal, repo, main, {"a": "cancelled", "b": "cancelled"})
+            attempt, = store.attempts(goal)
+            assert attempt["status"] == g.CANCELLED and attempt["ended"] is not None
+            assert attempt["usage"] == {"executor_calls": 1, "reviewer_calls": 0,
+                                        "tokens_used": 10, "unmeasured_calls": 0}
+            assert store.goal(goal)["usage"] == attempt["usage"]
+            assert calls == ["executor", "reviewer"] and not merge_effects(supervisor, goal)
+            assert git(repo, "rev-parse", attempt["branch"])
+            assert (sup_settings.state_dir / "wt" / g.attempt_name(goal, "a", 1)).is_dir()
+    with pytest.raises(ProcessLookupError):
+        os.killpg(children[0], 0)
+
+
+@pytest.mark.parametrize("phase", ["goal_baseline", "integrate"])
+def test_cancel_during_goal_baseline_or_integration(sup_settings, monkeypatch, repo, phase):
+    settings = reload(repo, baseline=phase == "goal_baseline")
+    supervisor = Supervisor(settings)
+    store = supervisor.store
+    roles = Roles(monkeypatch, write_node_file)
+    real_run = integrate.run_tests_outcome
+    main = git(repo, "rev-parse", "main")
+
+    def cancel_test(settings, cwd, log, **kwargs):
+        if kwargs["phase"] != phase:
+            return real_run(settings, cwd, log, **kwargs)
+        if phase == "integrate":
+            assert gitops.git_process("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=cwd).returncode == 0
+        assert store.request_cancel(supervisor.last_goal)
+        deadline = time.monotonic() + 5
+        until_cancelled = threading.Event()
+        while not kwargs["cancel"].is_set():
+            assert time.monotonic() < deadline
+            until_cancelled.wait(0.02)
+        return pipeline.TestOutcome("passed", "would pass")
+
+    monkeypatch.setattr(integrate, "run_tests_outcome", cancel_test)
+    goal = supervisor.start(TWO, approve=approve_hash(TWO, settings))
+    assert_cancelled(supervisor, goal, repo, main, {"a": "cancelled", "b": "cancelled"})
+    worktree, _branch = integrate.integration_names(settings, goal)
+    assert git(worktree, "status", "--porcelain") == ""
+    assert gitops.git_process("rev-parse", "-q", "--verify", "MERGE_HEAD", cwd=worktree).returncode != 0
+    if phase == "integrate":
+        attempt, = store.attempts(goal)
+        assert attempt["status"] == "ready"
+        assert store.effect(f"merge:{goal}.a")["state"] == "started"
+        assert len(roles.executors) == 1
+    else:
+        assert not store.attempts(goal) and not roles.calls
+
+
+def test_cancel_parked_goal_refuses_unknown_and_finished(sup_settings, repo):
+    supervisor = Supervisor(sup_settings)
+    goal, fence, _worktree, _branch = make_goal(supervisor, sup_settings, repo, TWO)
+    store = supervisor.store
+    with store.transaction(fence) as tx:
+        tx.set_phase(g.HALTED, "parked")
+    store.release(fence)
+    assert supervisor.cancel(goal)
+    assert_cancelled(supervisor, goal, repo, git(repo, "rev-parse", "main"), {"a": "cancelled", "b": "cancelled"})
+    with pytest.raises(StartRefused, match="cancelled"):
+        supervisor.cancel(goal)
+    with pytest.raises(StartRefused, match="no goal"):
+        supervisor.cancel("missing")
+    finished, fence, _worktree, _branch = make_goal(supervisor, sup_settings, repo, TWO)
+    with store.transaction(fence) as tx:
+        tx.set_phase(g.READY)
+    store.release(fence)
+    with pytest.raises(StartRefused, match="ready"):
+        supervisor.cancel(finished)
+    assert store.goal(finished)["cancel_requested"] is None
+
+
+def test_request_before_ref_update_blocks_merge(sup_settings, monkeypatch, repo):
+    supervisor = Supervisor(sup_settings)
+    main = git(repo, "rev-parse", "main")
+    Roles(monkeypatch, write_node_file)
+    commit_tree = gitops.commit_tree
+
+    def request_after_commit_tree(*args, **kwargs):
+        new = commit_tree(*args, **kwargs)
+        assert supervisor.store.request_cancel(supervisor.last_goal)
+        return new
+
+    monkeypatch.setattr(gitops, "commit_tree", request_after_commit_tree)
+    goal = supervisor.start(TWO, approve=approve_hash(TWO, sup_settings))
+    assert_cancelled(supervisor, goal, repo, main, {"a": "cancelled", "b": "cancelled"})
+    assert supervisor.store.effect(f"merge:{goal}.a")["state"] == "started"
+
+
+def test_quarantine_during_cancel_parks_until_resume(sup_settings, monkeypatch, repo):
+    supervisor = Supervisor(sup_settings)
+    store = supervisor.store
+    main = git(repo, "rev-parse", "main")
+    roles = Roles(monkeypatch, write_node_file)
+
+    def quarantined(*args, **kwargs):
+        assert store.request_cancel(supervisor.last_goal)
+        raise gitops.SandboxQuarantineError("cleanup not verified")
+
+    monkeypatch.setattr(integrate, "run_tests_outcome", quarantined)
+    goal = supervisor.start(TWO, approve=approve_hash(TWO, sup_settings))
+    parked = store.goal(goal)
+    assert parked["phase"] == g.HALTED and parked["lease_owner"] is None
+    assert parked["cancel_requested"] is not None and "sandbox_quarantine" in parked["status"]
+    assert store.node(goal, "a")["status"] == g.MERGING and len(roles.calls) == 2
+    monkeypatch.setattr(integrate, "run_tests_outcome", lambda *a, **k: pytest.fail("tests ran after cancel"))
+    supervisor.resume(goal)
+    assert_cancelled(supervisor, goal, repo, main, {"a": "cancelled", "b": "cancelled"})
+    assert len(roles.calls) == 2
+
+
+def test_sigterm_during_start_baseline_releases_a_resumable_goal(repo, monkeypatch):
+    settings = reload(repo, baseline=True)
+    supervisor = Supervisor(settings)
+    roles = Roles(monkeypatch, write_node_file)
+    real_run = integrate.run_tests_outcome
+
+    def terminate(*args, **kwargs):
+        assert kwargs["phase"] == "goal_baseline"
+        signal.raise_signal(signal.SIGTERM)
+
+    monkeypatch.setattr(integrate, "run_tests_outcome", terminate)
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with pytest.raises(SystemExit) as stopped, pipeline.pipeline_sigterm(pipeline.stop_goal):
+            supervisor.start(TWO, approve=approve_hash(TWO, settings))
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert stopped.value.code == 128 + signal.SIGTERM
+    goal = supervisor.last_goal
+    row = supervisor.store.goal(goal)
+    assert row["phase"] == g.RUN and row["cancel_requested"] is None and row["lease_owner"] is None
+    assert not roles.calls
+    monkeypatch.setattr(integrate, "run_tests_outcome", real_run)
+    supervisor.resume(goal)
+    assert supervisor.store.goal(goal)["phase"] == g.READY
+
+
+@pytest.mark.parametrize("operation", ["resume", "cancel"])
+@pytest.mark.parametrize("matching_start", [True, False])
+def test_reclaim_only_stops_a_matching_model_process(sup_settings, monkeypatch, repo, operation, matching_start):
+    now = [1000.0]
+    supervisor = Supervisor(sup_settings, clock=lambda: now[0])
+    goal, fence, _worktree, _branch = make_goal(supervisor, sup_settings, repo, TWO)
+    store = supervisor.store
+    open_attempt = store.goal(goal)["verified_head"]
+    with store.transaction(fence) as tx:
+        tx.set_node("a", g.RUNNING)
+        tx.begin_attempt("a", 1, base_sha=open_attempt, branch=f"harness/{goal}.a.a1")
+    Roles(monkeypatch, write_node_file)
+    with subprocess.Popen(["sleep", "30"], start_new_session=True) as process:
+        with ThreadPoolExecutor(1) as reaper:
+            exited = reaper.submit(process.wait)
+            try:
+                supervisor._record_pid(fence, "a", process.pid)
+                assert store.node(goal, "a")["pid_start"]
+                if not matching_start:
+                    with store.transaction(fence) as tx:
+                        tx.set_node("a", pid_start="different")
+                now[0] += 181
+                other = Supervisor(sup_settings, store=store, clock=lambda: now[0])
+                assert getattr(other, operation)(goal)
+                if matching_start:
+                    assert exited.result(timeout=2) == -signal.SIGTERM
+                else:
+                    assert not exited.done() and process.poll() is None
+                assert store.goal(goal)["phase"] == ("ready" if operation == "resume" else "cancelled")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+def test_resume_wall_budget_excludes_idle_time(repo, monkeypatch):
+    settings = reload(repo, supervisor="[supervisor.budget]\nmax_wall_time = 10\n")
+    now = [1000.0]
+    supervisor = Supervisor(settings, clock=lambda: now[0])
+    goal, fence, _worktree, _branch = make_goal(supervisor, settings, repo, TWO)
+    now[0] += 2
+    supervisor.store.release(fence)
+    now[0] += 100
+    Roles(monkeypatch, write_node_file)
+    supervisor.resume(goal)
+    assert supervisor.store.goal(goal)["phase"] == g.READY
+
+
+def test_integration_fix_wall_budget_excludes_idle_time(repo, monkeypatch):
+    settings = reload(repo, supervisor="[supervisor.budget]\nmax_wall_time = 10\n")
+    now = [1000.0]
+    supervisor = Supervisor(settings, clock=lambda: now[0])
+    goal, old_fence, _worktree, _branch = make_goal(supervisor, settings, repo, TWO)
+    node_row, attempt = stage_attempt(supervisor, settings, repo, goal, old_fence, "a", put("a/mod.py"))
+    supervisor.store.release(old_fence)
+    now[0] += 100
+    fence = supervisor.store.claim(goal, supervisor.owner, 180)
+    monkeypatch.setattr(integrate, "run_tests_outcome", lambda *a, **k: pipeline.TestOutcome("failed", "failed"))
+    result = integrate.merge_node(supervisor._context(fence), node_row, attempt)
+    assert result.status == "fix_created" and result.fix_node == "a-fix"
 
 
 def test_status_has_no_paths_or_accounts(sup_settings, monkeypatch, repo):
@@ -1131,14 +1387,13 @@ def test_error_in_a_backend_run_closes_the_attempt_and_halts_resumably(sup_setti
             TWO, approve=approve_hash(TWO, sup_settings))
     goal = only_goal(store)
     row = store.goal(goal)
-    assert row["phase"] == g.HALTED and "worktree vanished" in row["status"]
+    assert row["phase"] == g.HALTED and "worktree vanished" in row["status"] and row["lease_owner"] is None
     attempt = store.attempt(goal, "a", 1)
     assert attempt["status"] == "failed" and "worktree vanished" in attempt["outcome"]["error"]
     assert set(attempt["usage"]) >= {"tokens_used", "unmeasured_calls"}  # usage is recorded, even if empty
     assert store.node(goal, "a")["status"] == "pending" and store.node(goal, "a")["attempt"] == 1  # attempts remain
     assert "RuntimeError" in store.node(goal, "a")["result"]["reason"]
     state["explode"] = False
-    now[0] += 10_000
     Supervisor(sup_settings, store=store, clock=lambda: now[0], owner="o2").resume(goal)
     states = {item["id"]: item["status"] for item in store.nodes(goal)}
     assert states == {"a": "done", "b": "done"} and store.goal(goal)["phase"] == "ready"
@@ -1182,14 +1437,14 @@ def test_heartbeat_stops_the_runner_on_any_error_not_only_a_lost_fence(sup_setti
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(supervisor.store, "renew", broken)
-    assert supervisor._beat(fence) is False and supervisor._lost.is_set()
+    assert supervisor._beat(fence) is False and supervisor._cancel.lease_lost
     with pytest.raises(g.LeaseLost):
         supervisor._drive(fence)
     assert roles.calls == []
-    supervisor._lost.clear()
+    supervisor._cancel = g.GoalCancellation()
     monkeypatch.setattr(budget, "option", lambda settings, key: "not a number")  # the thread itself fails
     supervisor._heartbeat(fence, threading.Event())
-    assert supervisor._lost.is_set()
+    assert supervisor._cancel.lease_lost
 
 
 @pytest.mark.parametrize("lease,beat", [(60, 60), (60, 120), (180, 0), (180, -1)])

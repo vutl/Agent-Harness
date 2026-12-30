@@ -87,6 +87,10 @@ def add_usage(usage: dict[str, int], executor_calls: int, reviewer_calls: int, t
     }
 
 
+def elapsed(goal: dict[str, Any], now: float) -> float:
+    return now - goal["created"] - goal["idle"]
+
+
 def remaining(limit: dict[str, Any], usage: dict[str, int]) -> dict[str, int | None]:
     """What is left of each limit (``None``: unlimited)."""
     calls = limit["max_model_calls"]

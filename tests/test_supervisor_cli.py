@@ -1,10 +1,11 @@
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
-from test_supervisor import Roles, graph_of, node, reload, write_node_file
+from test_supervisor import Roles, graph_of, make_goal, node, reload, write_node_file
 
-from agent_harness import cli, config
+from agent_harness import cli, config, supervisor
 from conftest import git
 
 pytestmark = pytest.mark.usefixtures("stand_in_sandbox")
@@ -86,6 +87,8 @@ def test_orchestrate_run_status_json_and_exit_codes(cli_repo, tmp_path, monkeypa
     assert f"goal {goal}: ready" in capsys.readouterr().out
     # a finished goal cannot be resumed
     assert ah("goal", "resume", goal) == 2
+    assert ah("goal", "cancel", goal) == 1
+    assert f"goal {goal} is ready" in capsys.readouterr().err
 
 
 def test_partial_goal_exits_1(repo, isolated_home, tmp_path, monkeypatch, capsys):
@@ -116,8 +119,6 @@ def test_resume_of_a_missing_goal_refuses_before_announcing_anything(cli_repo, c
 
 
 def test_resume_announces_only_once_the_lease_is_held(cli_repo, capsys):
-    from test_supervisor import make_goal
-
     from agent_harness.supervisor import Supervisor
 
     settings = config.load(cli_repo)
@@ -217,12 +218,39 @@ def test_graph_file_with_a_duplicate_key_is_rejected(cli_repo, tmp_path, capsys)
     assert "duplicate JSON key 'task'" in capsys.readouterr().err
 
 
-def test_goal_has_only_status_and_resume(cli_repo, capsys):
+def test_goal_verbs(cli_repo):
     goal_parser = next(action for action in cli.build_parser()._subparsers._group_actions[0].choices.values()
                        if action.prog.endswith(" goal"))
     verbs = set(next(a for a in goal_parser._actions if a.dest == "goal_command").choices)
-    assert verbs == {"status", "resume"}
-    for verb in ("cancel", "extend", "retry", "skip"):
+    assert verbs == {"status", "resume", "cancel"}
+    for verb in ("extend", "retry", "skip"):
         with pytest.raises(SystemExit):
             ah("goal", verb, "g1")
     assert ah("goal", "status", "gnope") == 2
+
+
+def test_cli_cancel_released_goal(cli_repo, capsys):
+    settings = config.load(cli_repo)
+    runner = supervisor.Supervisor(settings)
+    goal, fence, _worktree, _branch = make_goal(runner, settings, cli_repo, TWO)
+    runner.store.release(fence)
+    assert ah("goal", "cancel", goal) == 0
+    assert f"goal {goal}: cancelled (cancelled by request)" in capsys.readouterr().out
+    assert ah("goal", "cancel", "gnope") == 1
+    assert "no goal 'gnope'" in capsys.readouterr().err
+
+
+def test_cli_cancel_times_out_with_request_kept(cli_repo, monkeypatch, capsys):
+    settings = config.load(cli_repo)
+    runner = supervisor.Supervisor(settings)
+    goal, fence, _worktree, _branch = make_goal(runner, settings, cli_repo, TWO)
+    now = [0.0]
+
+    def wait(_seconds):
+        now[0] = 31.0
+
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=wait))
+    assert ah("goal", "cancel", goal) == 1
+    assert "cancel request recorded and will be applied" in capsys.readouterr().out
+    row = runner.store.goal(goal)
+    assert row["cancel_requested"] is not None and row["lease_owner"] == fence.owner and row["phase"] == "run"

@@ -18,6 +18,7 @@ import re
 import secrets
 import selectors
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -31,6 +32,8 @@ from . import gitops
 from .config import KNOWN_EFFORTS, ConfigError, Settings
 from .core import providers, usage
 from .core.agent import CODING_SYSTEM, Agent, Budget
+from .core.graph import CallCancelled
+from .core.sandbox import Cancellation
 from .core.tools import DEFAULT_POLICY, Context, kill_and_reap, tool_set, worker_process
 
 DEFAULT_COOLDOWN_SECONDS = 20 * 60
@@ -205,26 +208,32 @@ def accounts(settings: Settings) -> list[dict[str, str]]:
     return result
 
 
+def _check_cancel(cancel: Cancellation | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise CallCancelled()
+
+
 def run_cli(command: list[str], prompt: str, *, timeout: int, cwd: Path | None = None,
             env: dict[str, str] | None = None, on_child: Callable[[int], None] | None = None,
             max_output_chars: int | None = None,
-            stop_when: Callable[[str], bool] | None = None) -> tuple[str, str, int]:
+            stop_when: Callable[[str], bool] | None = None, cancel: Cancellation | None = None) -> tuple[str, str, int]:
     """Run a vendor CLI with a hard wall-clock limit: (stdout, stderr, exit code).
 
     The CLI runs in its own process group and the whole group is killed on
-    timeout, output cap, or ``stop_when`` trigger/error. ``subprocess.run(timeout=...)``
+    timeout, cancellation, output cap, or ``stop_when`` trigger/error. ``subprocess.run(timeout=...)``
     only kills the direct child, and a grandchild that keeps the pipes open makes
     it wait indefinitely.
     """
+    _check_cancel(cancel)
     with worker_process(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         cwd=cwd, env=env) as process:
         if on_child is not None:
             on_child(process.pid)
-        return _communicate_cli(process, prompt, timeout, max_output_chars, stop_when)
+        return _communicate_cli(process, prompt, timeout, max_output_chars, stop_when, cancel)
 
 
 def _communicate_cli(process: subprocess.Popen[bytes], prompt: str, timeout: int, max_output_chars: int | None,
-                     stop_when: Callable[[str], bool] | None) -> tuple[str, str, int]:
+                     stop_when: Callable[[str], bool] | None, cancel: Cancellation | None) -> tuple[str, str, int]:
     prompt_bytes = prompt.encode("utf-8")
     stdin_offset = 0
     selector = selectors.DefaultSelector()
@@ -236,6 +245,11 @@ def _communicate_cli(process: subprocess.Popen[bytes], prompt: str, timeout: int
     line_buf = ""
     cap_reason: str | None = None
     timed_out = False
+
+    def check_cancel() -> None:
+        if cancel is not None and cancel.is_set():
+            kill_and_reap(process)
+            raise CallCancelled(stdout="".join(out_chunks), stderr="".join(err_chunks))
 
     def append_text(target: list[str], text: str) -> bool:
         nonlocal total_chars, cap_reason
@@ -290,12 +304,13 @@ def _communicate_cli(process: subprocess.Popen[bytes], prompt: str, timeout: int
             selector.register(process.stderr, selectors.EVENT_READ, "stderr")
 
         while selector.get_map():
+            check_cancel()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
-            events = selector.select(timeout=remaining)
-            if not events:
+            events = selector.select(timeout=remaining if cancel is None else min(remaining, 0.5))
+            if not events and cancel is None:
                 timed_out = True
                 break
             for key, _mask in events:
@@ -349,6 +364,7 @@ def _communicate_cli(process: subprocess.Popen[bytes], prompt: str, timeout: int
     finally:
         selector.close()
 
+    check_cancel()
     if timed_out or cap_reason is not None:
         kill_and_reap(process)
         out = "".join(out_chunks)
@@ -361,14 +377,19 @@ def _communicate_cli(process: subprocess.Popen[bytes], prompt: str, timeout: int
         if pipe is not None:
             with contextlib.suppress(OSError):
                 pipe.close()
-    remaining = max(0.0, deadline - time.monotonic())
-    try:
-        code = process.wait(timeout=remaining)
-    except subprocess.TimeoutExpired:
-        kill_and_reap(process)
-        out = "".join(out_chunks)
-        err = "".join(err_chunks)
-        return out, f"TIMEOUT after {timeout}s\n{err}", -1
+    while True:
+        check_cancel()
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            code = process.wait(timeout=remaining if cancel is None else min(remaining, 0.5))
+        except subprocess.TimeoutExpired:
+            if cancel is not None and time.monotonic() < deadline:
+                continue
+            check_cancel()
+            kill_and_reap(process)
+            return "".join(out_chunks), f"TIMEOUT after {timeout}s\n{''.join(err_chunks)}", -1
+        break
+    check_cancel()
     return "".join(out_chunks), "".join(err_chunks), code
 
 
@@ -652,6 +673,22 @@ def parse_claude_json(raw: str) -> tuple[str, dict[str, Any], bool]:
         summary["cost_usd"] = data["total_cost_usd"]
     return str(data.get("result") or ""), summary, bool(data.get("is_error"))
 
+
+def _record_cancelled_cli(settings: Settings, identity: dict[str, Any], log_path: Path, started: float,
+                          stopped: CallCancelled) -> None:
+    with contextlib.suppress(OSError):
+        log_path.write_text(f"{stopped.stdout}\n{stopped.stderr}", encoding="utf-8")
+    reported = {}
+    with contextlib.suppress(AttributeError, ValueError, TypeError):
+        if identity["engine"] == "codex":
+            reported = codex_usage(stopped.stdout)
+        else:
+            _, reported, _ = parse_claude_json(stopped.stdout)
+    with contextlib.suppress(sqlite3.Error, OSError, TypeError):
+        record_call(settings, identity, session=log_path.parent.name, seconds=round(time.time() - started, 1),
+                    outcome="cancelled", reported_cost_usd=reported.pop("cost_usd", None), **reported)
+
+
 # --- codex -------------------------------------------------------------------
 
 def _project_mcp_servers(settings: Settings, cwd: Path | None = None) -> list[str]:
@@ -843,7 +880,8 @@ def _make_codex_token_stopper(limit: int, totals: list[int]) -> Callable[[str], 
 def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path,
               schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
               add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
-              max_tokens: int | None = None) -> CallResult:
+              max_tokens: int | None = None, cancel: Cancellation | None = None) -> CallResult:
+    _check_cancel(cancel)
     config = settings.role(role)
     if refusal := codex_config_refusal(settings, cwd) or codex_mcp_refusal(settings, cwd, config.get("mcp") or []):
         raise WorkerBlocked(refusal)
@@ -852,6 +890,7 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
     seen_tokens = [0]
     stopper = _make_codex_token_stopper(max_tokens, seen_tokens) if max_tokens is not None else None
     while True:
+        _check_cancel(cancel)
         try:
             account = pick_account(settings, identity)
         except QuotaExhausted as exc:
@@ -859,7 +898,13 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
                 if attempt_usages:
                     exc.usage = combine_usage(attempt_usages, keep_last=False)
                 raise
-            time.sleep(120)
+            if cancel is None:
+                time.sleep(120)
+            else:
+                deadline = time.monotonic() + 120
+                while (remaining := deadline - time.monotonic()) > 0:
+                    _check_cancel(cancel)
+                    time.sleep(min(remaining, 0.5))
             continue
         except BudgetExhausted as exc:
             if attempt_usages:
@@ -869,12 +914,17 @@ def run_codex(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir:
         command = codex_command(settings, config, cwd=cwd, out_file=out_file, schema=schema, add_dirs=add_dirs or [])
         started = time.time()
         env = {**os.environ, "CODEX_HOME": account["codex_home"]}
-        cli_kwargs: dict[str, Any] = {}
+        cli_kwargs: dict[str, Any] = {"cancel": cancel} if cancel is not None else {}
         if on_child is not None:
             cli_kwargs["on_child"] = on_child
         if stopper is not None:
             cli_kwargs["stop_when"] = stopper
-        out, err, code = run_cli(command, prompt, timeout=timeout, env=env, **cli_kwargs)
+        _check_cancel(cancel)
+        try:
+            out, err, code = run_cli(command, prompt, timeout=timeout, env=env, **cli_kwargs)
+        except CallCancelled as exc:
+            _record_cancelled_cli(settings, {**identity, "route": account["name"]}, log_path, started, exc)
+            raise
         finished = time.time()
         output = out + "\n" + err
         log_path.write_text(output, encoding="utf-8")
@@ -1057,11 +1107,13 @@ def claude_command(settings: Settings, config: dict[str, Any], *, read_dirs: lis
 
 def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path,
                timeout: int = 3600, on_child: Callable[[int], None] | None = None,
-               read_dirs: list[Path] | None = None, shell: Any = None) -> CallResult:
+               read_dirs: list[Path] | None = None, shell: Any = None,
+               cancel: Cancellation | None = None) -> CallResult:
     """Claude has one login: no account failover. A gateway role raises
     QuotaExhausted on any failure so its fallback runs."""
     from contextlib import ExitStack
 
+    _check_cancel(cancel)
     config = settings.role(role)
     gateway = config.get("gateway")
     account = f"gateway:{gateway}" if gateway else "claude"
@@ -1088,10 +1140,15 @@ def run_claude(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir
         env = gateway_env(settings, gateway) if gateway else None
         log_path, _ = _reserve_logs(log_dir, role, "claude")
         started = time.time()
-        cli_kwargs: dict[str, Any] = {}
+        cli_kwargs: dict[str, Any] = {"cancel": cancel} if cancel is not None else {}
         if on_child is not None:
             cli_kwargs["on_child"] = on_child
-        raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env, **cli_kwargs)
+        _check_cancel(cancel)
+        try:
+            raw, err, code = run_cli(command, prompt, timeout=timeout, cwd=cwd, env=env, **cli_kwargs)
+        except CallCancelled as exc:
+            _record_cancelled_cli(settings, identity, log_path, started, exc)
+            raise
     finished = time.time()
     log_path.write_text("".join(f"warning: {line}\n" for line in tool_warnings) + f"{err}\n---\n{raw}",
                         encoding="utf-8")
@@ -1137,9 +1194,11 @@ def policy(settings: Settings, config: dict[str, Any] | None = None) -> dict[str
     return {**DEFAULT_POLICY, **settings.section("permissions"), **((config or {}).get("permissions") or {})}
 
 
-def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path, shell: Any = None) -> CallResult:
+def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: Path, shell: Any = None,
+            cancel: Cancellation | None = None) -> CallResult:
     """A role on ``engine = "api"``: provider + model + tools ("read", "edit", "code", or a list), unattended
     (policy "ask" decisions are refused). Provider failures raise QuotaExhausted so the fallback runs."""
+    _check_cancel(cancel)
     config = settings.role(role)
     provider = api_provider(settings, config["provider"])
     identity = _call_identity(settings, role, provider.kind, config["model"], provider.name)
@@ -1150,6 +1209,7 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
     turn_usages: list[dict[str, int | None]] = []
 
     def on_event(kind: str, *args: Any) -> None:
+        _check_cancel(cancel)
         if kind == "tool_call":
             transcript.append(f"> {args[0].name} {json.dumps(args[0].arguments)[:500]}")
         elif kind == "tool_result":
@@ -1172,9 +1232,11 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
                   role=role, session=log_dir.name, budget=Budget(max_turns=int(config.get("max_turns", 60))),
                   on_event=on_event)
     started = time.time()
+    _check_cancel(cancel)
     try:
         result = agent.run([providers.Message("user", prompt)])
     except providers.ProviderError as error:
+        _check_cancel(cancel)
         failed_at = time.time()
         log_path.write_text("\n".join(transcript + [f"ERROR {error}"]), encoding="utf-8")
         partial_usage = combine_usage(turn_usages, keep_last=False) if turn_usages else None
@@ -1202,7 +1264,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
              schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
              add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
              max_tokens: int | None = None, read_dirs: list[Path] | None = None, shell: Any = None,
-             _seen: tuple[str, ...] = ()) -> CallResult:
+             cancel: Cancellation | None = None, _seen: tuple[str, ...] = ()) -> CallResult:
     """Run ``role``; when its engine is out of quota, its ``fallback`` takes over.
 
     ``max_tokens`` caps a Codex call (also on a fallback hop): the CLI is killed when the raw
@@ -1214,6 +1276,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
     ``--add-dir``; a Codex role reads the whole disk in its read-only sandbox and needs nothing; the api engine's
     tools stay inside ``cwd``.
     """
+    _check_cancel(cancel)
     config = settings.role(role)
     allowed = settings.section("models").get("allowed")
     if allowed is not None and config.get("model") not in allowed:
@@ -1224,6 +1287,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
     cwd = Path(cwd or settings.root or Path.cwd())
     gitops.guard_worktree(cwd)
     log_dir = Path(log_dir or settings.state_dir / "logs")
+    cancel_kwargs = {"cancel": cancel} if cancel is not None else {}
     try:
         engine = config.get("engine", "codex")
         if engine == "api":
@@ -1231,7 +1295,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
             if schema:
                 call_prompt += ("\n\nReturn only a JSON object matching this JSON Schema, no prose:\n"
                                 + Path(schema).read_text(encoding="utf-8"))
-            result = run_api(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, shell=shell)
+            result = run_api(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, shell=shell, **cancel_kwargs)
             if schema:
                 result.text = extract_json(result.text)
             return result
@@ -1247,7 +1311,8 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
                 claude_kwargs["read_dirs"] = read_dirs
             if shell is not None:
                 claude_kwargs["shell"] = shell
-            result = run_claude(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, timeout=timeout, **claude_kwargs)
+            result = run_claude(settings, role, call_prompt, cwd=cwd, log_dir=log_dir, timeout=timeout,
+                                **claude_kwargs, **cancel_kwargs)
             if schema:
                 result.text = extract_json(result.text)
             return result
@@ -1257,8 +1322,10 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
         if max_tokens is not None:
             codex_kwargs["max_tokens"] = max_tokens
         return run_codex(settings, role, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
-                         wait_for_quota=wait_for_quota and not fallback, add_dirs=add_dirs, **codex_kwargs)
+                         wait_for_quota=wait_for_quota and not fallback, add_dirs=add_dirs,
+                         **codex_kwargs, **cancel_kwargs)
     except (BudgetExhausted, QuotaExhausted, FileNotFoundError) as exc:
+        _check_cancel(cancel)
         if not fallback or (isinstance(exc, BudgetExhausted) and not exc.fallback):
             raise
         hop_usage = getattr(exc, "usage", None)
@@ -1276,7 +1343,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
             hop_kwargs["max_tokens"] = left
         next_result = run_role(settings, fallback, prompt, cwd=cwd, log_dir=log_dir, schema=schema, timeout=timeout,
                                wait_for_quota=wait_for_quota, add_dirs=add_dirs, on_child=on_child,
-                               _seen=(*_seen, role), **hop_kwargs)
+                               _seen=(*_seen, role), **hop_kwargs, **cancel_kwargs)
         if hop_usage is not None:
             next_result.usage = combine_usage([hop_usage, next_result.usage], keep_last=True)
         return next_result

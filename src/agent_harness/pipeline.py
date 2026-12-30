@@ -1025,6 +1025,8 @@ def execute(settings: Settings, *, run: Run, task: str, plan: str, executor: str
 
         executor_kwargs["shell"] = WorkerShell(settings, worktree, run, cancel=cancel, tests=command)
     role_kwargs: dict[str, Any] = {"on_child": on_child} if on_child is not None else {}
+    if cancel is not None:
+        role_kwargs["cancel"] = cancel
 
     def call_kwargs() -> dict[str, Any]:
         left = tokens_left()

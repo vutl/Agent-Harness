@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +40,7 @@ from typing import Any
 from . import budget, failed_tests, gitops
 from .config import Settings
 from .core import graph as g
+from .core.sandbox import Cancellation
 from .pipeline import Run, TestOutcome, judge_outcome, run_tests_outcome
 
 
@@ -62,7 +62,7 @@ class Context:
     worktree: Path
     branch: str       # the integration branch, e.g. harness/<goal>
     run: Run
-    cancel: threading.Event  # set when the lease is lost
+    cancel: Cancellation
 
     @property
     def log_dir(self) -> Path:
@@ -80,7 +80,7 @@ class Context:
 
     def check_lease(self) -> None:
         if self.cancel.is_set():
-            raise g.LeaseLost(f"goal {self.goal}: lease lost")
+            raise g.CallCancelled(f"goal {self.goal}: run stopped")
         self.store.check(self.fence)
 
 
@@ -245,7 +245,7 @@ def _integration_failed(ctx: Context, node: dict[str, Any], attempt: dict[str, A
         return _halt_node(ctx, node, g.NEEDS_HUMAN, f"integration_failed:{node['id']}", reason)
     goal = ctx.store.goal(ctx.goal)
     limit = budget.goal_limits(ctx.settings, goal)
-    exhausted = budget.exhausted(limit, goal["usage"], elapsed=ctx.store.clock() - goal["created"],
+    exhausted = budget.exhausted(limit, goal["usage"], elapsed=budget.elapsed(goal, ctx.store.clock()),
                                  nodes_total=len(ctx.store.nodes(ctx.goal)), adding_node=True)
     if exhausted:
         return _halt_node(ctx, node, g.FAILED, f"budget:{exhausted}", reason)
@@ -277,6 +277,7 @@ def merge_node(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> M
 
 def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -> MergeResult:
     settings, store, fence = ctx.settings, ctx.store, ctx.fence
+    ctx.check_lease()
     if attempt.get("branch"):
         gitops.check_branch_worktree(gitops._root(settings), attempt["branch"])
     goal = store.goal(ctx.goal)
@@ -290,6 +291,7 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
         if not gitops.is_ancestor(ctx.worktree, receipt["sha"], verified):
             raise NeedsHuman(f"{key} is verified but not part of the verified head")
         with store.transaction(fence) as tx:
+            tx.check_cancel()
             tx.set_node(node_id, g.DONE, expect=g.MERGING, ended=tx.now)
         return MergeResult("merged", sha=receipt["sha"])
     unverifiable = gitops.history_unverifiable(ctx.worktree)
@@ -299,7 +301,9 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
         raise NeedsHuman("integration worktree is not at the verified head; run recovery first")
     gitops.block_populated_gitlinks(ctx.worktree)  # a planted ``.git`` under a gitlink: removed, the node is blocked
 
-    store.record_effect(fence, key, "started", node=node_id, kind="merge")
+    with store.transaction(fence) as tx:
+        tx.check_cancel()
+        tx.record_effect(key, "started", node=node_id, kind="merge")
     merge = gitops.git_process("merge", "--no-ff", "--no-commit", "--no-verify", child, cwd=ctx.worktree)
     if merge.returncode != 0:
         detail = (merge.stdout.strip() or merge.stderr.strip()).splitlines()
@@ -311,6 +315,7 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
                           "merge conflict: " + (detail[0] if detail else "merge failed"))
     if not _merging(ctx):  # the child is already part of the verified head: nothing to merge
         with store.transaction(fence) as tx:
+            tx.check_cancel()
             tx.record_effect(key, "verified", node=node_id, sha=verified)
             tx.set_node(node_id, g.DONE, expect=g.MERGING, ended=tx.now)
         return MergeResult("merged", sha=verified, detail="already contained")
@@ -365,6 +370,7 @@ def _merge_locked(ctx: Context, node: dict[str, Any], attempt: dict[str, Any]) -
     new = gitops.commit_tree(ctx.worktree, tree, [verified, child],
                              f"Merge {attempt['branch']} into {ctx.branch}")
     with store.transaction(fence) as tx:
+        tx.check_cancel()
         gitops.update_ref(ctx.worktree, ctx.ref, new, verified)
         tx.set_goal(verified_head=new)
         tx.record_effect(key, "verified", node=node_id, sha=new)

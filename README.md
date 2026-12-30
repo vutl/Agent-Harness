@@ -94,7 +94,8 @@ limiting to the API"*; the installed skill tells the head agent how.
 ah orchestrate --graph g.json --dry-run          # validate; print nodes, added edges, budget and graph_hash
 ah orchestrate --graph g.json --approve <hash>   # run it (without the right hash: exit 2, nothing runs)
 ah goal status <goal> [--json]
-ah goal resume <goal>                            # after a crash: reclaims an expired lease and continues
+ah goal resume <goal>                            # continue after a halt or an expired lease
+ah goal cancel <goal>                            # record a request and wait up to 30 seconds for the runner
 ```
 
 ```json
@@ -119,7 +120,7 @@ ah goal resume <goal>                            # after a crash: reclaims an ex
 - **Budget** (`[supervisor.budget]`): nodes, executor and review rounds, model calls, wall time and
   `max_tokens`. Token use is counted as uncached input + output + 0.1 x cached input where the CLI
   reports it; calls without usage are listed as `unmeasured`, so the token total is then a lower
-  bound. A limit stops the goal in `needs_human` with status `budget:<limit>`.
+  bound. Wall time skips gaps between runners. A limit stops the goal in `needs_human` with status `budget:<limit>`.
 - **Approving** means reading what `--dry-run` prints: every node's `task` and `done_when`, the
   contract and the acceptance text. The hash covers the graph only, not the budget, the role-to-model
   mapping, the test command, `protect` or the base sha: those come from your config. A node's `role`
@@ -128,8 +129,12 @@ ah goal resume <goal>                            # after a crash: reclaims an ex
 - `resume` merges a finished attempt again without new model calls, discards attempts that were still
   running and re-runs them as attempt N+1 (merged nodes stay). An unexpected error closes the attempt
   as failed, returns the node to `pending` while attempts remain and parks the goal in phase
-  `halted`, which `resume` accepts (`ah orchestrate` then exits 1 and prints `ah goal resume <id>`). Decomposing a goal into a graph with a model arrives in a
-  later slice.
+  `halted`, which `resume` accepts as soon as the runner releases its lease.
+- `cancel` stops work and drops an unfinished merge. Worktrees, branches and verified merges stay.
+  If the runner takes longer than 30 seconds, the saved request is applied when it can stop.
+  SIGTERM stops the runner and leaves the goal resumable.
+
+Decomposing a goal into a graph with a model arrives in a later slice.
 
 ## Chat and API-key roles
 
