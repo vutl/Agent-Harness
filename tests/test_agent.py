@@ -383,6 +383,7 @@ def test_exec_approval_limits_and_host_policy(ctx):
 
 def test_grep_and_glob_skip_outside_links_and_pipes(ctx, tmp_path, monkeypatch):
     root = (tmp_path / "src").resolve()
+    ctx.root = root
     (root / "link").symlink_to(tmp_path / "README.md")
     os.mkfifo(root / "pipe")
     monkeypatch.setattr(t.shutil, "which", lambda name: None)
@@ -393,7 +394,32 @@ def test_grep_and_glob_skip_outside_links_and_pipes(ctx, tmp_path, monkeypatch):
         return read(path, *args, **kwargs)
 
     monkeypatch.setattr(t.Path, "read_text", regular_only)
-    assert t.tool_grep(ctx, "hello|add", path="src") == "src/app.py:1:def add(a, b):"
+    assert t.tool_grep(ctx, "hello|add") == "app.py:1:def add(a, b):"
     assert "link" not in t.tool_glob(ctx, "*") and "pipe" not in t.tool_glob(ctx, "*")
     with pytest.raises(t.ToolError):
-        t.tool_write(ctx, "src/pipe", "content")
+        t.tool_write(ctx, "pipe", "content")
+
+
+def test_a_file_with_another_name_is_not_written(ctx):
+    protected = ctx.root / ".mcp.json"
+    protected.write_text("{}")
+    os.link(protected, ctx.root / "notes.txt")
+    for step in (call("write", path="notes.txt", content="x"),
+                 call("edit", path="notes.txt", old_string="{}", new_string="x")):
+        output, failed = t.run_tool(ctx, step, t.tool_set("edit"))
+        assert failed and "other names" in output
+    assert protected.read_text() == "{}"
+
+
+def test_a_call_id_is_answered_once_and_before_a_later_message(ctx):
+    calls = []
+    ctx.shell = lambda command, timeout: (calls.append(command) or "exit code 0", False)
+    steps = [ToolCall(name, "exec", {"command": command}) for name, command in (("a", "1"), ("a", "2"), ("b", "3"))]
+    messages = [Message("user", "go"), Message("assistant", "", tool_calls=steps),
+                Message("tool", "blocked", tool_call_id="a", tool_name="exec", is_error=True), Message("user", "more")]
+    Agent(ScriptedProvider(), "m", "sys", t.tool_set("code"), ctx)._answer_open_calls(messages)
+    assert calls == ["3"] and [m.tool_call_id for m in messages[2:4]] == ["a", "b"]
+    assert messages[4].content == "more"
+    messages = [Message("assistant", "", tool_calls=steps)]
+    Agent(ScriptedProvider(), "m", "sys", t.tool_set("code"), ctx)._answer_open_calls(messages)
+    assert calls == ["3", "1", "3"] and len(messages) == 3

@@ -19,6 +19,20 @@ CODING_SYSTEM = """You are a careful coding agent working in {root}.
 {rules}"""
 
 
+def record_result(messages: list[Message], result: Message) -> bool:
+    """Put a tool result in its turn: over the placeholder of a call that started (then True), else after the turn's
+    other results, and so before a user message that came while the turn was open."""
+    turn = max(i for i, message in enumerate(messages) if message.role == "assistant")
+    place = turn + 1
+    while place < len(messages) and messages[place].role == "tool":
+        if messages[place].tool_call_id == result.tool_call_id:
+            messages[place] = result
+            return True
+        place += 1
+    messages.insert(place, result)
+    return False
+
+
 @dataclass
 class Budget:
     max_turns: int = 40
@@ -101,14 +115,11 @@ class Agent:
                 continue
             output, is_error = self._call(call)
             result = Message("tool", output, tool_call_id=call.id, tool_name=call.name, is_error=is_error)
+            answered.add(call.id)
             # An approved call or exec leaves a placeholder before it runs (``Context.on_start``). The real
             # result replaces it. A placeholder still there on reload counts as answered, so the call never runs twice.
-            placeholder = next((i for i in range(len(messages) - 1, last, -1)
-                                if messages[i].role == "tool" and messages[i].tool_call_id == call.id), None)
-            if placeholder is None:
-                messages.append(result)
-            else:
-                messages[placeholder] = result
+            if record_result(messages, result):
+                self._emit("started_call_answered", call)
 
     def _call(self, call: ToolCall) -> tuple[str, bool]:
         self._emit("tool_call", call)

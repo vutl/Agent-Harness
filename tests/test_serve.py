@@ -1204,7 +1204,8 @@ def test_a_provider_error_after_the_approved_command_ran_never_runs_it_again(set
     assert state["approved"] == [] and svc.store.approvals() == []          # no standing approval, no second question
     messages, _state = svc.sessions.load("chat-once-crash")
     [result] = bash_results(messages)
-    assert result.is_error and result.content.startswith("interrupted:") and "NOT run again" in result.content
+    assert not result.is_error and not result.content.startswith("interrupted:")  # the error came after the result
+    assert [m.content for m in messages if m.role == "user"] == ["go"]
     assert messages[-1].role == "assistant" and messages[-1].content == "finished"
     assert [e for e in svc.store.events("failed")] == []                    # the retry succeeded
 
@@ -1609,8 +1610,40 @@ def test_exec_retry_after_provider_error(settings, chat_commands):
     drain(svc)
     messages, state = svc.sessions.load("chat-retry")
     assert chat_commands == ["check"] and state["started"] == ["e"]
-    assert [m.content for m in messages if m.role == "tool"] == [serve.INTERRUPTED]
-    assert messages[-1].content == "done"
+    assert [m.role for m in messages] == ["user", "assistant", "tool", "assistant"]  # the request once
+    assert "exit code 1" in messages[2].content and messages[-1].content == "done"
+
+
+def test_the_start_of_exec_is_saved_before_it_runs(settings, chat_commands, monkeypatch):
+    svc = exec_chat(settings, tool_reply("", "e", "exec", command="check"), done_reply())
+    run, seen = testbox.run, []
+
+    def spy(*args, **kwargs):
+        messages, state = svc.sessions.load("chat-start")
+        seen.append(([m.content for m in messages if m.role == "tool"], state["started"], state["exec_config"]))
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(testbox, "run", spy)
+    serve.send(settings, "go", "chat-start")
+    drain(svc)
+    assert seen == [([serve.INTERRUPTED], ["e"], {})] and chat_commands == ["check"]
+
+
+def test_a_blocked_session_does_not_open_an_approved_pr(chat_service, monkeypatch):
+    svc = chat_service
+    serve.send(svc.settings, "feature", "chat-pr")
+    drain(svc)
+    serve.request_ship(svc.settings, "chat-pr")
+    drain(svc)
+    [approval] = svc.store.approvals()
+    messages, state = svc.sessions.load("chat-pr")
+    svc.sessions.save("chat-pr", messages, {**state, "exec_config": {}})
+    (Path(state["worktree"]) / ".mcp.json").write_text("{}")
+    monkeypatch.setattr(ship, "push", lambda *args, **kwargs: pytest.fail("pushed"))
+    assert svc.store.decide(approval["id"], True)
+    drain(svc)
+    assert not svc.created
+    assert "Blocked: agent or shell configuration changed" in [n["title"] for n in svc.store.notifications()]
 
 
 @pytest.mark.parametrize("workspace,available", [("checkout", True), ("worktree", False), ("worktree", True)])
@@ -1647,15 +1680,21 @@ def test_session_diff_skips_untracked_pipes_and_outside_links(settings, monkeypa
     os.mkfifo(worktree / "pipe")
     (worktree / "outside").symlink_to(settings.root / "app.py")
     (worktree / "new").write_text("new line\n")
+    outside = settings.root / "secret.txt"
+    outside.write_text("outside\n")
+    inside = worktree / f" {outside}"  # stripped, this name is the path of the other file
+    inside.parent.mkdir(parents=True)
+    inside.write_text("inside\n")
     process = gitops.git_process
 
     def checked(*args, **kwargs):
         if "--no-index" in args:
-            assert args[-1] == "new"
+            assert args[-1] in ("new", f" {outside}")
         return process(*args, **kwargs)
 
     monkeypatch.setattr(gitops, "git_process", checked)
-    assert "+new line" in svc.session_diff("chat-diff")
+    diff = svc.session_diff("chat-diff")
+    assert "+new line" in diff and "+inside" in diff and "+outside" not in diff
 
 
 def test_lost_exec_audit_stops_commands_across_turns(settings, chat_commands, monkeypatch):

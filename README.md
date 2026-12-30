@@ -231,7 +231,8 @@ ah memory list                  # what the agent keeps between sessions (.agent-
   commits a session's changes, runs the tests and asks once before it pushes and opens a PR.
   With a working macOS sandbox, the session can use `exec` for tests and builds in its worktree.
   The first command starts a session log in `runs/<id>/sandbox.jsonl`. Set `exec = "ask"` under
-  `[permissions]` for terminal approval or `"deny"` to block it. The default is `"allow"`.
+  `[permissions]` for terminal approval or `"deny"` to block it. The default is `"allow"`. (`[permissions]` is for
+  chat and API roles. A Claude role gets the tool from `Exec` in its tool set, and only from there.)
   If a command changes agent or shell settings, restore the paths in the notice before continuing.
   A quarantine also stops the session until release. Checkout sessions, `ah chat` and systems
   without a working sandbox have no `exec`. The service still denies runners in host `bash`.

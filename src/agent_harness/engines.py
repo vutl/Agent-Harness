@@ -1160,8 +1160,13 @@ def run_api(settings: Settings, role: str, prompt: str, *, cwd: Path, log_dir: P
             if reply.text:
                 transcript.append(reply.text)
 
-    execute = shell.execute if shell is not None and not shell.unavailable() else None
-    ctx = Context(root=cwd, policy=policy(settings, config), shell=execute)
+    def execute(command: str, seconds: int) -> tuple[str, bool]:
+        result = shell.execute(command, seconds)
+        shell.check_handover()  # nobody works on after a quarantine or a change of agent configuration
+        return result
+
+    ctx = Context(root=cwd, policy=policy(settings, config),
+                  shell=execute if shell is not None and not shell.unavailable() else None)
     agent = Agent(provider, config["model"], CODING_SYSTEM.format(root=cwd, rules=settings.rules_text()),
                   tool_set(config.get("tools", "read")), ctx,
                   role=role, session=log_dir.name, budget=Budget(max_turns=int(config.get("max_turns", 60))),

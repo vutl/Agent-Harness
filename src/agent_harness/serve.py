@@ -43,7 +43,7 @@ from typing import Any
 from . import gitops, ship
 from .config import Settings
 from .core import hostexec
-from .core.agent import CODING_SYSTEM, Agent, Budget
+from .core.agent import CODING_SYSTEM, Agent, Budget, record_result
 from .core.events import Event, EventStore
 from .core.memory import Memory
 from .core.providers import Message
@@ -462,13 +462,15 @@ class Service:
                 state["exec_run"] = shell.run.id
                 state["exec_config"] = gitops.agent_config_fingerprint(ctx.root)
             started.append(call.id)
-            messages.append(Message("tool", INTERRUPTED, tool_call_id=call.id, tool_name=call.name, is_error=True))
+            record_result(messages, Message("tool", INTERRUPTED, tool_call_id=call.id, tool_name=call.name,
+                                            is_error=True))
             self.sessions.save(session, messages, snapshot())
 
         ctx.on_start = on_start
-        # Saved before each tool call, so the web chat shows the work as it happens.
+        # Saved before each tool call, so the web chat shows the work as it happens, and when a result has replaced a
+        # placeholder, so that a later error does not lose it.
         agent.on_event = lambda kind, *_args: (self.sessions.save(session, messages, snapshot())
-                                               if kind == "tool_call" else None)
+                                               if kind in ("tool_call", "started_call_answered") else None)
         try:
             result = agent.run(messages)
         except Exception:
@@ -501,9 +503,13 @@ class Service:
             for event in events:
                 self.store.put("message", event.payload, session=session, at=time.time() + 60)
             return "deferred: session waits for an approval"
-        text = "\n\n".join(str(event.payload.get("text", "")) for event in events).strip()
-        messages.append(Message("user", text))
-        self.sessions.save(session, messages, state)       # the message shows at once, and survives a crash
+        received = [number for number in state.get("received") or [] if isinstance(number, int)]
+        if new := [event for event in events if event.id not in received]:  # a retried event is in the session already
+            messages.append(Message("user", "\n\n".join(str(e.payload.get("text", "")) for e in new).strip()))
+            state["received"] = [*received, *(event.id for event in new)][-KEPT_IDS:]
+            self.sessions.save(session, messages, state)   # the message shows at once, and survives a crash
+        elif messages[-1].role == "assistant" and not messages[-1].tool_calls:
+            return "already answered"
         return self._continue(session, messages, state)
 
     def _resume_chat(self, session: str, data: dict[str, Any]) -> str:
@@ -544,7 +550,8 @@ class Service:
         try:
             # Against the work tree: ``SUBMODULES_SKIP`` (git must not look inside a submodule the session's worker
             # wrote). A gitlink the session committed is listed below instead (commit against commit is safe).
-            diff = gitops.git("diff", gitops.SUBMODULES_SKIP, state["base"], cwd=worktree, check=False)
+            plain = ("--no-ext-diff", "--no-textconv")  # no program that the worktree's attributes name
+            diff = gitops.git("diff", gitops.SUBMODULES_SKIP, *plain, state["base"], cwd=worktree, check=False)
             try:
                 links = [entry.path for entry in gitops.branch_diff(worktree, state["base"], "HEAD")
                          if gitops.GITLINK_MODE in (entry.old_mode, entry.new_mode)]
@@ -556,11 +563,12 @@ class Service:
                 note = "(submodule/gitlink changes, not shown as text: " + ", ".join(links) + ")"
                 diff += ("\n" if diff else "") + note
             # New files the agent has not committed yet (the index is left alone).
-            for path in gitops.git("ls-files", "--others", "--exclude-standard", cwd=worktree,
-                                   check=False).splitlines():
+            others = gitops.git_process("ls-files", "-z", "--others", "--exclude-standard", cwd=worktree,
+                                        errors="surrogateescape").stdout  # each name exactly as it is
+            for path in filter(None, others.split("\0")):
                 if not regular_file(worktree / path, worktree.resolve()):
                     continue
-                added = gitops.git_process("diff", "--no-index", "--", "/dev/null", path, cwd=worktree)
+                added = gitops.git_process("diff", "--no-index", *plain, "--", "/dev/null", path, cwd=worktree)
                 diff += ("\n" if diff else "") + added.stdout.strip()
         except gitops.GitTamperError as exc:  # blocked: git is not run in a worktree whose .git was changed
             return f"(diff not shown: the session's worktree git directory was changed: {exc})"
@@ -618,6 +626,7 @@ class Service:
         if not worktree.exists() or self._git("rev-parse", "HEAD", cwd=worktree) != detail["commit"]:
             self.tell("outcome", f"{session}: changed since you approved; PR not opened", session=session)
             return "stale"
+        check_chat_worktree(worktree, self.sessions.load(session)[1])  # a later command may have blocked the session
         ship.push(self.settings, worktree, detail["branch"])
         body = Run.new(self.settings, detail["run"]).save("pr-body.md", detail["body"])
         url = ship.open_pr(self.settings, worktree, detail["branch"], detail["title"], body)

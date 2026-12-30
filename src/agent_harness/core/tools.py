@@ -294,6 +294,8 @@ def _write_target(ctx: Context, path: str) -> Path:
         gitops.guard_worktree(target)
     except gitops.GitError as exc:
         raise ToolError(str(exc)) from exc
+    if target.is_file() and target.stat().st_nlink > 1:  # the policy judged this name, not the others
+        raise ToolError(f"{path}: this file has other names (hard links); remove it first or write another file")
     return target
 
 

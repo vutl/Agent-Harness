@@ -1181,6 +1181,10 @@ def test_api_role_exec_grant(settings, tmp_path, monkeypatch, tools, available, 
             calls.append((command, timeout))
             return "exit code 2", False
 
+        def check_handover(self):
+            if len(calls) == 2:
+                raise engines.WorkerBlocked("changed")
+
     class Provider:
         kind = name = "anthropic"
 
@@ -1196,3 +1200,7 @@ def test_api_role_exec_grant(settings, tmp_path, monkeypatch, tools, available, 
     monkeypatch.setattr(engines, "api_provider", lambda *args: Provider())
     result = engines.run_role(settings, "api_role", "check", log_dir=tmp_path, shell=Shell())
     assert result.ok and calls == ([("check", 120)] if offered else [])
+    if offered:
+        with pytest.raises(engines.WorkerBlocked):  # before the model sees the result
+            engines.run_role(settings, "api_role", "check", log_dir=tmp_path, shell=Shell())
+        assert len(calls) == 2

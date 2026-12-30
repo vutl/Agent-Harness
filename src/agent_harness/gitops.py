@@ -383,7 +383,7 @@ def _host_path(path: str) -> str:
     """The entries of PATH that no worker can write: a program named ``git`` that it left in its worktree must never be
     the one the host starts. A relative entry (or an empty one) is looked up in the working directory."""
     return os.pathsep.join(entry for entry in path.split(os.pathsep)
-                           if os.path.isabs(entry) and harness_checkout(entry) is None)
+                           if os.path.isabs(entry) and harness_checkout(entry) is None) or os.defpath
 
 
 def _environment(cwd: Path, pin: WorktreePin | None) -> dict[str, str]:

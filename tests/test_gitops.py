@@ -45,6 +45,8 @@ def test_git_is_never_a_program_that_a_worker_left_on_path(repo, settings, tmp_p
     monkeypatch.setenv("PATH", os.pathsep.join((entry, os.environ["PATH"])))
     assert gitops.git("rev-parse", "HEAD", cwd=tree) and not ran.exists()
     assert entry not in gitops.git_environment(tree)["PATH"].split(os.pathsep)
+    monkeypatch.setenv("PATH", entry)  # nothing else to look in
+    assert gitops.git("rev-parse", "HEAD", cwd=tree) and not ran.exists()
     subprocess.run(["git"], cwd=tree, check=True)
     assert ran.exists()  # what a lookup on this PATH would have started
 

@@ -204,6 +204,25 @@ def test_ci_fixer_prompt_carries_log_and_diff_and_never_asks_for_commands(shippi
     assert "Run the tests" not in text and "git add" not in text
 
 
+def test_configuration_left_by_a_fixer_stops_every_later_ship(shipping, monkeypatch):
+    settings, meta, fake = shipping
+    fake.ci = "fail"
+
+    def role(settings, role, prompt, *, cwd=None, **kwargs):
+        (cwd / ".mcp.json").write_text("{}")
+        return engines.CallResult(True, "fixed", role, "f", "t", 0, None)
+
+    monkeypatch.setattr(ship, "run_role", role)
+    monkeypatch.setattr(ship, "failed_log", lambda worktree, branch: "FAILED")
+    with pytest.raises(ship.ShipError, match="not committing or pushing"):
+        ship.ship(settings, meta)
+    before = len(fake.calls)
+    monkeypatch.setattr(ship, "push", lambda *args, **kwargs: pytest.fail("pushed"))
+    with pytest.raises(ship.ShipError, match=r"\.mcp\.json.*nothing pushed"):
+        ship.ship(settings, pipeline.load_run(settings, "ship"))
+    assert not [call for call in fake.calls[before:] if call[:2] == ("pr", "create")]
+
+
 def test_fix_ci_template_does_not_assume_a_shell():
     template = (Path(ship.__file__).parent / "prompts" / "fix_ci.md").read_text(encoding="utf-8")
     assert "Run the tests" not in template and "{diff}" in template and "{log}" in template
