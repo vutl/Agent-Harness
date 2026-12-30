@@ -26,6 +26,7 @@ OPTIONS: dict[str, Any] = {
     "max_attempts": 3,
     "lease_seconds": 180,
     "heartbeat_seconds": 60,
+    "park_hold": 1800,          # seconds one process waits, in all, for the quota of a parked goal
 }
 
 
@@ -77,14 +78,8 @@ def empty_usage() -> dict[str, int]:
     return {"executor_calls": 0, "reviewer_calls": 0, "tokens_used": 0, "unmeasured_calls": 0}
 
 
-def add_usage(usage: dict[str, int], executor_calls: int, reviewer_calls: int, tokens: int, unmeasured: int
-              ) -> dict[str, int]:
-    return {
-        "executor_calls": usage.get("executor_calls", 0) + executor_calls,
-        "reviewer_calls": usage.get("reviewer_calls", 0) + reviewer_calls,
-        "tokens_used": usage.get("tokens_used", 0) + tokens,
-        "unmeasured_calls": usage.get("unmeasured_calls", 0) + unmeasured,
-    }
+def add_usage(usage: dict[str, int], spent: dict[str, int]) -> dict[str, int]:
+    return {key: usage.get(key, 0) + spent.get(key, 0) for key in empty_usage()}
 
 
 def elapsed(goal: dict[str, Any], now: float) -> float:

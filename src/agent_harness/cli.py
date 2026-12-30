@@ -611,11 +611,19 @@ def _quarantine_help(goal: str | None = None) -> None:
         print(f"Then run ah goal resume {goal}", file=sys.stderr)
 
 
+def _goal_state(status: dict[str, Any]) -> str:
+    lines = f"goal {status['goal']}: {status['phase']}" + (f" ({status['status']})" if status["status"] else "")
+    if status["wake_at"]:
+        until = time.strftime("%Y-%m-%d %H:%M", time.localtime(status["wake_at"]))
+        lines += f"\n  waiting for quota until {until}; to go on now or later: ah goal resume {status['goal']}"
+    return lines
+
+
 def _print_goal(settings: Settings, goal: str, success: str = "ready") -> int:
     from .supervisor import Supervisor
 
     status = Supervisor(settings).status(goal)
-    print(f"goal {goal}: {status['phase']}" + (f" ({status['status']})" if status["status"] else ""))
+    print(_goal_state(status))
     if status["status"].startswith("blocked:sandbox_quarantine:"):
         _quarantine_help(goal)
     return 0 if status["phase"] == success else 1
@@ -634,8 +642,7 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
             if args.json:
                 print(json.dumps(status, indent=1, sort_keys=True))
             else:
-                print(f"goal {status['goal']}: {status['phase']}"
-                      + (f" ({status['status']})" if status["status"] else ""))
+                print(_goal_state(status))
                 print(f"  branch {status['branch']}, verified head {str(status['verified_head'])[:10]}")
                 for node in status["nodes"]:
                     print(f"  {node['id']}: {node['status']} (attempt {node['attempt']}, tests {node['tests']})"
@@ -648,7 +655,8 @@ def cmd_goal(args: argparse.Namespace, settings: Settings) -> int:
                 print(f"goal {args.id}: cancel request recorded and will be applied")
             return _print_goal(settings, args.id, success="cancelled")
         goal = supervisor.resume(args.id, announce=lambda: print(
-            "resuming: finished attempts are merged again; attempts still running are discarded and re-run as N+1"))
+            "resuming: finished attempts are merged again; a parked one goes on; attempts still running are discarded "
+            "and re-run as N+1"))
     except gitops.SandboxQuarantineError as exc:
         print(f"ah goal: {exc}", file=sys.stderr)
         _quarantine_help(args.id)

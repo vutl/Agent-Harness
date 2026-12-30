@@ -568,7 +568,7 @@ class Service:
                          if gitops.GITLINK_MODE in (entry.old_mode, entry.new_mode)]
             except gitops.GitTamperError:
                 raise
-            except (gitops.GitError, subprocess.CalledProcessError):  # a base that does not resolve: no note
+            except gitops.GitError:  # a base that does not resolve: no note
                 links = []
             if links:
                 note = "(submodule/gitlink changes, not shown as text: " + ", ".join(links) + ")"

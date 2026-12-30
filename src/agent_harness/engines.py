@@ -1263,8 +1263,9 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
              schema: Path | None = None, timeout: int = 3600, wait_for_quota: bool = True,
              add_dirs: list[Path] | None = None, on_child: Callable[[int], None] | None = None,
              max_tokens: int | None = None, read_dirs: list[Path] | None = None, shell: Any = None,
-             cancel: Cancellation | None = None, _seen: tuple[str, ...] = ()) -> CallResult:
-    """Run ``role``; when its engine is out of quota, its ``fallback`` takes over.
+             cancel: Cancellation | None = None, allow_fallback: bool = True,
+             _seen: tuple[str, ...] = ()) -> CallResult:
+    """Run ``role``; when its engine is out of quota, its ``fallback`` takes over (unless ``allow_fallback`` is off).
 
     ``max_tokens`` caps a Codex call (also on a fallback hop): the CLI is killed when the raw
     ``input + output`` of the completed turns reaches it, and ``CallResult.capped`` is set. That
@@ -1281,7 +1282,7 @@ def run_role(settings: Settings, role: str, prompt: str, *, cwd: Path | None = N
     if allowed is not None and config.get("model") not in allowed:
         raise ConfigError(f"role {role!r}: model {config.get('model')!r} is outside models.allowed")
     fallback = config.get("fallback")
-    if fallback in _seen:
+    if fallback in _seen or not allow_fallback:
         fallback = None
     cwd = Path(cwd or settings.root or Path.cwd())
     gitops.guard_worktree(cwd)
