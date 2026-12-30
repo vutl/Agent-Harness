@@ -4,13 +4,14 @@ The base commit is the reference. A finding is a question to the reviewer, not a
 behaviour it checks, but not without a word.
 
 Compared are the functions of a test file that check something, helpers and fixtures included, the constants they read,
-and what keeps a test from running. Not seen: another input for the same assertion; an expected value that a call or
-another file gives; a mock that replaces the code under test; helpers outside the test directories; test files with
-unusual names; languages other than Python and JavaScript/TypeScript. JavaScript is compared as text, so a renamed
-variable is reported there, and an early ``return`` or an ``if`` around an assertion is not.
+and what keeps a test from running. Not seen: another input for the same assertion; a value that a call, a fixture or
+another file gives; a mock that replaces the code under test; helpers outside the test directories; languages other than
+Python and JavaScript/TypeScript. A renamed helper or constant is a finding in each test that uses it. JavaScript is
+compared as text, so a renamed variable is reported there, and an early ``return`` or an ``if`` around an assertion is
+not.
 
-The files are an agent's work and may be hostile: every step takes time in proportion to the size of a file, and a file
-that cannot be read is a finding of its own that hides nothing in the others.
+The files are an agent's work and may be hostile: no step takes the square of a file's size, and a file that cannot be
+read is a finding of its own that hides nothing in the others.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from .config import Settings
 MAX_BYTES, MAX_FILES, MAX_FINDINGS = 300_000, 300, 40
 _EXCERPT = 400  # characters of the old and of the new text in a finding
 _LONGEST = 500  # characters of one fact; what is cut is still compared, by its hash
+_MANY = 50  # lines of a module or a class that can skip, and characters of a class name; the rest counts as a hash
 _UNREADABLE = (SyntaxError, ValueError, RecursionError, MemoryError)  # what Python raises for code it cannot parse
 
 
@@ -55,6 +57,12 @@ def _hash(text: str) -> str:
 
 def _short(text: str, longest: int = _LONGEST) -> str:
     return text if len(text) <= longest else f"{text[:longest]}… {_hash(text)[:12]}"
+
+
+def _few(lines: Counter[str]) -> Counter[str]:
+    """``lines``, with one line in place of all after the first ``_MANY``: they are compared for every test inside."""
+    rest = list(lines.items())[_MANY:]
+    return Counter(dict([*list(lines.items())[:_MANY], (f"… {_hash(repr(rest))[:12]}", 1)])) if rest else lines
 
 
 # --- Python ---------------------------------------------------------------------------------------------
@@ -105,7 +113,8 @@ def _named(node: ast.AST) -> str:
 
 def _skipping(node: ast.AST) -> bool:
     """A decorator or a statement outside functions that can keep tests from running."""
-    return any(isinstance(each, ast.Name) and each.id in (_SKIPS if isinstance(each.ctx, ast.Load) else _SETTINGS)
+    return any(isinstance(each, ast.Name) and (each.id in _SETTINGS
+                                               or each.id in _SKIPS and isinstance(each.ctx, ast.Load))
                or isinstance(each, ast.Attribute) and (each.attr in _SKIPS or _last(each.value) == "mark"
                                                        and each.attr not in _HARMLESS_MARKS)
                for each in ast.walk(node))
@@ -145,11 +154,17 @@ class _Checks:
         values: dict[str, list[ast.expr]] = {}
         for name, value in self.values:
             values.setdefault(name, []).append(value)
-        pending = [*self.reads, *self.loops]
+        stored = Counter(each.id for statement in body for each in ast.walk(statement)
+                         if isinstance(each, ast.Name) and isinstance(each.ctx, ast.Store))
+        pending, seen = [*self.reads, *self.loops], set()
         while pending:
-            name = pending.pop()
-            for value in values.pop(name, ()):
-                shown = "_" if name in blank else name
+            if (name := pending.pop()) in seen:
+                continue
+            seen.add(name)
+            shown, given = "_" if name in blank else name, values.get(name, ())
+            if stored[name] > len(given):  # a literal in its place would be the answer instead of the question
+                self.facts[f"with {shown} computed"] += 1
+            for value in given:
                 if name in self.reads or not isinstance(value, _SEVERAL):
                     self.fact(f"{shown} = ", value)
                 else:
@@ -188,7 +203,8 @@ class _Checks:
                 each.type is None or _words(each.type) & _BROAD for each in node.handlers):
             return {"body": "try: "}
         if isinstance(node, ast.With | ast.AsyncWith) and any(
-                "suppress" in (words := _words(item.context_expr)) and words & _BROAD for item in node.items):
+                (words := _words(item.context_expr)) & {"suppress", "raises"} and words & _BROAD
+                for item in node.items):
             return {"body": "try: "}
         return {}
 
@@ -206,6 +222,8 @@ class _Checks:
                 self.walk(node.body, _short(where + ("for: " if followed else f"for {self.text(node.iter)}: ")))
                 if self.found > before and followed:  # without a check inside, the cases are only an input
                     self.several(node.iter, f"{where}for ")
+                elif self.found > before:
+                    self.loops |= _words(node.iter)
                 self.walk(node.orelse, where)
             else:
                 if (name := _named(node)) and all(isinstance(each, _LITERAL) for each in ast.walk(node.value)):
@@ -244,18 +262,19 @@ class _Module:
         self.skips: dict[str, Counter[str]] = {"": Counter()}
         self.constants: dict[str, ast.expr] = {}
         self.visit(self.tree.body, "", [])
+        self.skips = {name: _few(lines) for name, lines in self.skips.items()}
 
     def visit(self, statements: Iterable[ast.stmt], prefix: str, around: list[str]) -> None:
         for node in statements:
             if isinstance(node, _FUNCTIONS):
                 self.functions[prefix + node.name], self.around[prefix + node.name] = node, around
             elif isinstance(node, ast.ClassDef):
-                name = f"{prefix}{node.name}::"
+                name = f"{prefix}{_short(node.name, _MANY)}::"
                 self.classes[name] = node.decorator_list
                 self.skips[name] = Counter(ast.unparse(each) for each in node.decorator_list if _skipping(each))
                 hidden = not (node.name.startswith("Test") or node.bases) or any(
                     isinstance(each, _FUNCTIONS) and each.name == "__init__" for each in node.body)
-                self.visit(node.body, name, [*around, *[f"class {node.name} is not collected"] * hidden])
+                self.visit(node.body, name, [*around, *[f"class {_short(node.name)} is not collected"] * hidden])
             elif isinstance(node, ast.If):
                 test = _short(ast.unparse(node.test))
                 self.visit(node.body, prefix, [*around, f"if {test}"])
@@ -274,8 +293,11 @@ class _Module:
         """The functions that are no tests and check something, themselves or through another one."""
         users: dict[str, list[str]] = {}
         found = []
-        for node in ast.walk(self.tree):
-            if isinstance(node, _FUNCTIONS):
+        todo: list[tuple[ast.AST, int]] = [(self.tree, 0)]
+        while todo:
+            node, depth = todo.pop()
+            todo += [(each, depth + isinstance(node, _FUNCTIONS)) for each in ast.iter_child_nodes(node)]
+            if isinstance(node, _FUNCTIONS) and depth < 3:  # what is deeper counts for the ones around it
                 words = _words(node) - _stored(node)
                 if any(isinstance(each, ast.Assert) for each in ast.walk(node)) or any(map(_CHECK.fullmatch, words)):
                     found.append(node.name)
@@ -302,7 +324,9 @@ class _Module:
                                                               for each in node.decorator_list)
             if not same:
                 unnamed = copy.copy(node)
-                unnamed.name = "_"
+                unnamed.name, unnamed.args = "_", copy.copy(node.args)
+                if unnamed.args.args and unnamed.args.args[0].arg == "self":  # it can move into a class
+                    unnamed.args.args = unnamed.args.args[1:]
                 part.body = _hash(ast.unparse(unnamed))
             found[name] = part
         for name, decorators in self.classes.items():
@@ -354,13 +378,16 @@ def _whole(function: Any, helpers: set[str]) -> set[str]:
 _JS_STRING = r"""("(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|`(?:\\.|[^`\\])*`?)"""
 _JS_COMMENT = re.compile(_JS_STRING + r"|//[^\n]*|/\*.*?(?:\*/|\Z)", re.S)
 _JS_TOKEN = re.compile(_JS_STRING + r"|([(\[{])|([)\]}])|;|\n", re.S)
+_JS_COMMA = re.compile(_JS_STRING + r"|([(\[{])|([)\]}])|,", re.S)
 _JS_GOES_ON = re.compile(r"\s*\??\.")
 _JS_TEST = re.compile(r"(?<![\w.$])[xf]?(?:test|it)((?:\.\w+)*)\s*(?=[(`])")
 _JS_NAME = re.compile(r"""\s*\(\s*(?:(["'`])((?:\\.|(?!\1).)*)\1|([\w.$]+))""", re.S)
 _JS_CHECK = re.compile(r"(?<![\w.$])(?:expect|assert)\b(?=\s*[(.])")
 _JS_VALUE = re.compile(r"""(?<![\w.$])(?:const|let|var)\s+([\w$]+)\s*=\s*(?=["'`\d\[{-]|(?:true|false|null)\b)""")
-_JS_SKIP = re.compile(r"(?<![\w.$])(?:(?:test|it|describe|suite)(?:\.\w+)*\.(?:skip|only|todo|fixme|fails|failing)\w*"
-                      r"|[xf](?:it|describe|test)(?=\s*\()|this\.skip\b)")
+_JS_SKIP = re.compile(r"(?<![\w.$])(?:(?:test|it|describe|suite)(?:\.\w+)*\.(?:(?:skip|run)If\s*\([^()\n]{0,200}"
+                      r"|(?:skip|only|todo|fixme|fails|failing)\w*)|[xf](?:it|describe|test)(?=\s*\()|this\.skip\b)")
+_JS_FIRST = re.compile(r"\.(?:each|for|skipIf|runIf)\b")  # takes something before the title
+_JS_WORD = re.compile(r"[\w$]+")
 _JS_LONGEST = 5000  # characters of one statement
 
 
@@ -387,42 +414,75 @@ def _js_statements(pattern: re.Pattern[str], text: str) -> Iterator[tuple[re.Mat
     at = 0
     while found := pattern.search(text, at):
         at = max(_js_end(text, found.start()), found.end())
-        yield found, _js_plain(text[found.start():at])
+        yield found, text[found.start():at]
 
 
-def _js_parts(text: str) -> tuple[dict[str, _Part], set[str], list[tuple[str, str, str]]]:
-    """Its tests, the names that their checks use, and its constants as ``(test, name, statement)``."""
+def _js_rows(table: str) -> list[str]:
+    """The cases of a table: the lines of a template, or the elements of the first array."""
+    if table.startswith("`"):
+        return table.splitlines()[1:]
+    rows, depth, at = [], 0, table.find("[") + 1
+    for token in _JS_COMMA.finditer(table, at - 1) if at else ():
+        depth += bool(token[2]) - bool(token[3])
+        if depth < 1 or depth == 1 and token[0] == ",":
+            rows.append(table[at:token.start()])
+            at = token.end()
+        if depth < 1:
+            break
+    return rows
+
+
+@dataclass
+class _Script:
+    parts: dict[str, _Part]
+    reads: set[str] = field(default_factory=set)   # names that its checks use
+    tables: set[str] = field(default_factory=set)  # names that its tables of cases use
+    values: list[tuple[str, str, str, list[str]]] = field(default_factory=list)  # test, constant, statement, elements
+
+
+def _js_parts(text: str) -> _Script:
     text = _JS_COMMENT.sub(lambda found: found[1] or " ", text)
-    parts = {"": _Part(skips=Counter(found[0] for found in _JS_SKIP.finditer(text)))}
+    parts = {"": _Part(skips=_few(Counter(_js_plain(found[0]) for found in _JS_SKIP.finditer(text))))}
+    script = _Script(parts)
     starts, bodies, names, at = [], {}, Counter(), 0
     for found in _JS_TEST.finditer(text):
         if found.start() < at:  # inside the table of the one before
             continue
-        at = _js_end(text, found.end(), group=True) if ".each" in found[1] else found.end()
+        at = _js_end(text, found.end(), group=True) if _JS_FIRST.search(found[1]) else found.end()
         title = _JS_NAME.match(text, at)
         name = _short(" ".join((title[2] or title[3] or "").split()), 200) if title else "?"
         names[name] += 1  # the same name in another ``describe``
-        starts.append((found.start(), at, f"{name} ({names[name]})" if names[name] > 1 or not name else name))
-    for (start, begin, name), following in zip(starts, [*starts[1:], (len(text), 0, "")], strict=False):
-        rows = Counter(f"case {_short(row)}" for line in text[start:begin].splitlines()[1:] if (row := _js_plain(line)))
-        parts[name] = _Part(rows, test=True, body=_hash(_js_plain(text[begin:following[0]].partition(",")[2])))
+        starts.append((found.start(), text[found.end():at], at, title.end() if title else at,
+                       f"{name} ({names[name]})" if names[name] > 1 or not name else name))
+    for (_start, table, begin, titled, name), following in zip(starts, [*starts[1:], (len(text),)], strict=False):
+        rows = Counter(f"case {_short(row)}" for each in _js_rows(table) if (row := _js_plain(each)))
+        parts[name] = _Part(rows, outer=[parts[""].skips], test=True,
+                            body=_hash(_js_plain(table + text[titled:following[0]])))
         bodies[name] = text[begin:following[0]]
+        script.tables |= set(_JS_WORD.findall(table))
     bodies[""] = text[:starts[0][0]] if starts else text
-    read: set[str] = set()
     for name, body in bodies.items():
         for _found, statement in _js_statements(_JS_CHECK, body):
-            parts[name].facts[_short(statement)] += 1
-            read |= set(re.findall(r"[\w$]+", statement))
-    return parts, read, [(name, found[1], _short(statement)) for name, body in bodies.items()
-                         for found, statement in _js_statements(_JS_VALUE, body)]
+            parts[name].facts[_short(_js_plain(statement))] += 1
+            script.reads |= set(_JS_WORD.findall(statement))
+        for found, statement in _js_statements(_JS_VALUE, body):
+            value = statement[found.end() - found.start():]
+            script.values.append((name, found[1], _short(_js_plain(statement)),
+                                  [f"{found[1]}: {_short(_js_plain(each))}" for each in _js_rows(value)]
+                                  if value.startswith("[") else []))
+    return script
 
 
 def _javascript(before: str, after: str) -> tuple[dict[str, _Part], dict[str, _Part]]:
-    (was, old, values), (now, new, others) = _js_parts(before), _js_parts(after)
-    for parts, constants in ((was, values), (now, others)):
-        for test, name, statement in constants:
-            parts[test].facts[statement] += name in old | new
-    return was, now
+    old, new = _js_parts(before), _js_parts(after)
+    reads, tables = old.reads | new.reads, old.tables | new.tables
+    for script in (old, new):
+        for test, name, statement, elements in script.values:
+            if name in reads or name in tables and not elements:
+                script.parts[test].facts[statement] += 1
+            elif name in tables:  # only a list of cases: one more is no finding
+                script.parts[test].facts.update(elements)
+    return old.parts, new.parts
 
 
 # --- which tests run ------------------------------------------------------------------------------------------
@@ -433,7 +493,8 @@ _CONFIG_LINE = re.compile(r"(?<!la)test|jest|cov|continue-on-error|\|\|\s*(?:tru
 _RELAXES = re.compile(r"testpaths|python_(?:files|classes|functions)|norecursedirs|addopts|filterwarnings|xfail|skip"
                       r"|(?<![\w-])-k\b|\s-m\s+[\"']?not\b|[\"']-m[\"'](?!\s*,\s*[\"'](?:pytest|unittest))"
                       r"|ignore|deselect|collection_modifyitems|continue-on|\|\|\s*(?:true|:)|\bexit\s+0\b"
-                      r"|fail.?under|threshold|maxfail|no-cov|passWithNoTests|exclude|omit|if:\s*false", re.I)
+                      r"|exitstatus|fail.?under|threshold|maxfail|no-cov|passWithNoTests|exclude|omit"
+                      r"|if:\s*false", re.I)
 
 
 def _hooks(text: str) -> Iterator[str]:
@@ -469,11 +530,12 @@ def _config_lines(path: str, text: str) -> Counter[str] | None:
 # --- the comparison ---------------------------------------------------------------------------------------------
 
 _Reader = Callable[[str, str], tuple[dict[str, _Part], dict[str, _Part]]]
+_COLLECTED = re.compile(r"test_.*\.py|.*_test\.py|tests?\.py")
 
 
 def _reader(path: str) -> _Reader | None:
     name, parts = PurePosixPath(path).name, PurePosixPath(path).parts
-    if re.fullmatch(r"test_.*\.py|.*_test\.py|tests?\.py|conftest\.py", name) or (
+    if _COLLECTED.fullmatch(name) or name == "conftest.py" or (
             name.endswith(".py") and {"test", "tests"} & set(parts)):
         return _python
     script = re.search(r"\.[cm]?[jt]sx?$", name)
@@ -511,7 +573,13 @@ def _tests(files: dict[str, tuple[str, str]]) -> Iterator[dict[str, Any]]:
             line = f"{type(error).__name__}, line {getattr(error, 'lineno', None) or '?'}"
             yield _finding("unreadable", path, "", Counter(), Counter([line]), of=[_hash(text) for text in texts])
             continue
-        old, new = old if texts[0] else {}, new if texts[1] else {}  # a new file can say when it runs
+        name = PurePosixPath(path).name
+        collected = not name.endswith(".py") or bool(_COLLECTED.fullmatch(name))
+        for part in () if collected else (*old.values(), *new.values()):
+            if part.test:
+                part.skips["pytest does not collect this file"] += 1
+        # A new test file can say when it runs. A new conftest.py says it for the tests that were there.
+        old, new = old if texts[0] or name == "conftest.py" else {}, new if texts[1] else {}
         for name, part in old.items():
             if name in new:
                 yield from _differences(path, name, part, new[name])
@@ -521,7 +589,7 @@ def _tests(files: dict[str, tuple[str, str]]) -> Iterator[dict[str, Any]]:
             reads |= part.reads
             if name not in old:
                 fresh[path, name] = part
-                if part.setup and part.skips:  # it runs before tests that were there
+                if part.setup and part.skips and (texts[0] or not collected):  # it runs before tests that were there
                     yield _finding("skip_added", path, name, Counter(), part.skips)
     yield from _missing(files, missing, fresh, reads)
 

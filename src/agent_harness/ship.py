@@ -337,6 +337,8 @@ def _ship(settings: Settings, run_meta: dict[str, Any], *, executor: str, merge:
     accepted = {item["id"] for item in run_meta.get("changed_tests") or [] if item["accepted"]}
     # The nodes of a goal were compared one by one, so only what came after its verified head can be new.
     since = run_meta.get("verified_head") or base
+    if "changed_tests" not in run_meta:  # it ended in a version that did not compare
+        since = base
     if unread := [item for item in integrity.changed_tests(settings, worktree, since) if item["id"] not in accepted]:
         policy = "manual"  # a CI fix changed a test: nobody was asked for the reason
         for item in unread:

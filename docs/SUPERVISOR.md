@@ -1169,12 +1169,14 @@ Deviations from the design above:
   around it. The literals that a check reads count too: a local one with its test, a constant of the module or class
   once, under its own name. Cases of `parametrize` and of a loop over a literal count one by one. What keeps a test
   from running is a skip: a mark that is not one of pytest's own, a skip in a setup method or an automatic fixture,
-  an early `return`, an `if` around the test, a class that pytest does not collect.
+  an early `return`, an `if` around the test, a class or a file that pytest does not collect.
+- A name that a check reads counts as computed, so a literal in place of a call (`result = 3`) is a finding.
+- A new `conftest.py` is compared with an empty one: it can switch off tests that were there.
 - A renamed local variable, new assertions and new cases are no finding. Neither is a renamed or moved test: a new
   test with the same body, and each new test stands for one old one.
-- JavaScript and TypeScript are compared as text without comments and white space, `test.each` tables line by line.
-- The files are an agent's work. Every step takes time in proportion to their size, and a file that cannot be read
-  is a finding of its own; the others are compared all the same.
+- JavaScript and TypeScript are compared as text without comments and white space, `test.each` tables case by case.
+- The files are an agent's work. No step takes the square of their size, and a file that cannot be read is a finding
+  of its own; the others are compared all the same.
 - `pipeline.execute` does this for the whole branch after every round. Findings go into the review prompt, and the
   schema asks for `changed_tests: [{id, accepted, reason}]` in the same call. The harness decides: a missing,
   refused or empty answer is a blocking issue. An accepted id is not asked again, also after a resume. Without
@@ -1187,8 +1189,9 @@ Deviations from the design above:
   - There is no stored manifest. The base commit is one: it cannot change and the goal records it.
   - The reviewer that reads the diff answers; there is no second reviewer call.
   - Nothing is collected or run, so `collected_drop` and `mock_added` are not detected. Neither are another input
-    for the same assertion, an expected value that a call or another file gives, helpers outside the test
+    for the same assertion, a value that a call, a fixture or another file gives, helpers outside the test
     directories, and in JavaScript an early `return` or an `if` around an assertion.
+  - A renamed helper or constant is a finding in each test that uses it.
   - `assert_changed` replaces `assert_weakened`: whether a change is weaker is the reviewer's question.
   - The goal is not compared as a whole: a test that one node renames and the next one changes would look deleted.
 
